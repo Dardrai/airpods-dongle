@@ -128,9 +128,14 @@ cmake --build build --parallel 2
 
 The output is `build/airpods_dongle.uf2`. The SDK helper pins Pico SDK 2.3.1
 and verifies the radio transport patches. Run `python3 tools/test.py --sanitize`
-for native regression checks. Add `docs/releases/<version>.md` when bumping the
-firmware version. [Firmware CI](https://github.com/Ripthulhu/airpods-dongle/actions/workflows/firmware.yml) ·
+for native regression checks. [Firmware CI](https://github.com/Ripthulhu/airpods-dongle/actions/workflows/firmware.yml) ·
 [Developer documentation](docs/README.md)
+
+When bumping the firmware version, add `docs/releases/<version>.md` with a
+short account of what changed since the previous release and why it matters
+in use. Link directly to technical details when helpful. The publisher adds
+the build configuration, validation summary, attached files and source commit.
+[0.1.72 release notes](https://github.com/Ripthulhu/airpods-dongle/releases/tag/v0.1.72-6bfc536268f6)
 
 ## Attribution
 
