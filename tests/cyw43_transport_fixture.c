@@ -19,6 +19,7 @@
 #define HCI_ACL_CHUNK_SIZE_ALIGNMENT 4
 #define HCI_INCOMING_PRE_BUFFER_SIZE 4
 #define HCI_INCOMING_PACKET_BUFFER_SIZE 2048
+#define PICO_BTSTACK_CYW43_MAX_HCI_PROCESS_LOOP_COUNT 4
 #define HCI_EVENT_TRANSPORT_PACKET_SENT 0x6e
 #define HCI_EVENT_PACKET 4
 #define HCI_ACL_DATA_PACKET 2
@@ -63,6 +64,7 @@ static unsigned writes, commits, events, prints, polls, timer_adds, timer_remove
 static uint32_t now;
 static int ensure_error;
 static bool have_rx, close_on_rx, queue_on_sent, close_on_sent;
+static unsigned burst_remaining, rx_seen, rx_seen_at_commit;
 static bool fragment_chain;
 static btstack_timer_source_t *armed_timer;
 static jmp_buf panic_jump;
@@ -86,6 +88,10 @@ static stack_t stack, *hci_stack=&stack;
 static hci_connection_t connection;
 static bool hci_is_le_connection(hci_connection_t *c) { (void)c;return false; }
 static uint16_t little_endian_read_16(const uint8_t *p,unsigned at) { return p[at]|((uint16_t)p[at+1]<<8); }
+static uint32_t big_endian_read_32(const uint8_t *p,unsigned at) {
+    return (uint32_t)p[at]<<24 | (uint32_t)p[at+1]<<16 | (uint32_t)p[at+2]<<8 | p[at+3];
+}
+static uint32_t time_us_32(void) { return now * 1000u; }
 static void little_endian_store_16(uint8_t *p,unsigned at,uint16_t value) { p[at]=value;p[at+1]=value>>8; }
 static void hci_dump_packet(int kind,int dir,uint8_t *p,int size) { (void)kind;(void)dir;(void)p;(void)size; }
 static void hci_release_packet_buffer(void) { CHECK(false); }
@@ -100,14 +106,19 @@ static void cybt_get_bt_buf_index(cybt_fw_membuf_index_t *p) { *p=indices; }
 static void cybt_mem_write_idx(int kind,uint32_t offset,const uint8_t *data,uint32_t size) {
     (void)kind;CHECK(offset+size<=4096);memcpy(committed+offset,data,size);++writes;committed_size+=size;
 }
-static void cybt_reg_write_idx(int kind,uint32_t value) { (void)kind;indices.host2bt_in_val=value;++commits; }
+static void cybt_reg_write_idx(int kind,uint32_t value) { (void)kind;indices.host2bt_in_val=value;++commits;rx_seen_at_commit=rx_seen; }
 static void cybt_toggle_bt_intr(void) {}
 static void cybt_bus_request(void) {}
 static void cybt_bus_release(void) {}
 static int cyw43_ensure_bt_up(cyw43_t *state) { (void)state;return ensure_error; }
 static int cyw43_bluetooth_hci_init(void) { return 0; }
 static int cyw43_bluetooth_hci_read(uint8_t *buf,uint32_t max,uint32_t *len) {
-    (void)max;*len=0;if(have_rx){buf[3]=HCI_EVENT_PACKET;buf[4]=0;buf[5]=0;*len=6;have_rx=false;}return 0;
+    (void)max;*len=0;
+    if(have_rx || burst_remaining){
+        buf[3]=HCI_EVENT_PACKET;buf[4]=0;buf[5]=0;*len=6;have_rx=false;
+        ++rx_seen;if(burst_remaining)--burst_remaining;
+    }
+    return 0;
 }
 static void cyw43_hal_get_mac(int index,uint8_t *address) { (void)index;memset(address,0,6); }
 static void hci_set_chipset(void *chipset) { (void)chipset; }
@@ -141,12 +152,45 @@ static void setup(void) {
     memset(first,0x55,sizeof(first));memset(second,0xaa,sizeof(second));
     indices=(cybt_fw_membuf_index_t){0};writes=commits=events=prints=polls=timer_adds=timer_removes=panics=0;
     now=0;ensure_error=0;have_rx=close_on_rx=queue_on_sent=close_on_sent=fragment_chain=false;armed_timer=NULL;committed_size=0;
+    burst_remaining=rx_seen=rx_seen_at_commit=0;
     transport_api=hci_transport_cyw43_instance();CHECK(transport_api->can_send_packet_now!=NULL);
     transport_api->init(NULL);transport_api->register_packet_handler(callback);CHECK(transport_api->open()==0);
     memset(&stack,0,sizeof(stack));connection=(hci_connection_t){0};stack.hci_transport=transport_api;
     stack.hci_packet_buffer=first+4;stack.acl_data_packet_length=1021;
 }
 static void submit(void) { CHECK(transport_api->send_packet(2,first+4,644)==0);CHECK(!transport_api->can_send_packet_now(1)); }
+static void trace_one_media_commit(void) {
+    uint8_t *acl=first+4;
+    uint32_t accepted, committed_at;
+    setup();
+    memset(acl,0,32);
+    acl[1]=0x20;acl[2]=28;acl[4]=24;acl[6]=0x41;acl[8]=0x80;acl[9]=0x60;acl[15]=23;
+    CHECK(transport_api->send_packet(HCI_ACL_DATA_PACKET,acl,32)==0);
+    CHECK(!hci_transport_cyw43_watch_rtp(second+4,23,24));
+    CHECK(!hci_transport_cyw43_watch_rtp(acl,22,24));
+    CHECK(!hci_transport_cyw43_watch_rtp(acl,23,25));
+    acl[1]=0x10;CHECK(!hci_transport_cyw43_watch_rtp(acl,23,24));acl[1]=0x20;
+    CHECK(hci_transport_cyw43_watch_rtp(acl,23,24));
+    CHECK(!hci_transport_cyw43_rtp_times(&accepted,&committed_at) && accepted==0);
+    indices.host2bt_in_val=4092;now=3;
+    hci_transport_cyw43_process();
+    CHECK(!hci_transport_cyw43_rtp_times(&accepted,&committed_at));
+    indices.host2bt_out_val=4092;now=9;
+    hci_transport_cyw43_process();
+    CHECK(hci_transport_cyw43_rtp_times(&accepted,&committed_at) && accepted==0 && committed_at==9000);
+    hci_transport_cyw43_forget_rtp();
+    now=10;CHECK(transport_api->send_packet(HCI_ACL_DATA_PACKET,acl,32)==0);
+    CHECK(hci_transport_cyw43_watch_rtp(acl,23,24));
+    transport_api->close();transport_api->open();submit();hci_transport_cyw43_process();
+    CHECK(!hci_transport_cyw43_rtp_times(&accepted,&committed_at) && accepted==10000);
+}
+static void incoming_burst_allows_output(void) {
+    setup();burst_remaining=9;submit();
+    hci_transport_cyw43_process();
+    CHECK(commits==1 && rx_seen_at_commit==1 && rx_seen==4 && polls==2);
+    hci_transport_cyw43_process();hci_transport_cyw43_process();
+    CHECK(rx_seen==9 && !burst_remaining && commits==1);
+}
 static void expire_timer(void) { CHECK(armed_timer);btstack_timer_source_t *t=armed_timer;armed_timer=NULL;now=t->timeout;t->handler(t); }
 static void sco_backpressure_preserves_packet(void) {
     setup();indices.host2bt_in_val=4092;
@@ -182,6 +226,8 @@ static void stalled_queue_is_bounded(void) {
     puts("stalled queue: deadline and clock wrap fail without packet loss or false completion; ready queue still commits");
 }
 int main(void) {
+    trace_one_media_commit();
+    incoming_burst_allows_output();
     stalled_queue_is_bounded();
     sco_backpressure_preserves_packet();
     setup();submit();CHECK(!writes&&!events);hci_transport_cyw43_process();CHECK(commits==1&&events==1);CHECK(!pending_packet);

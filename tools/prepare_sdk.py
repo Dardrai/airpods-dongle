@@ -37,11 +37,14 @@ def check(sdk, apply=False):
         hashes = {name: sha256(base / name) for name in spec["original"]}
         if hashes == spec["patched"]:
             continue
+        source = spec
         if hashes != spec["original"]:
-            raise ValueError(f"Unknown {library} patch state; refusing to overwrite local changes")
+            source = spec.get("upgrade")
+            if not source or hashes != source["original"]:
+                raise ValueError(f"Unknown {library} patch state; refusing to overwrite local changes")
         if not apply:
             raise ValueError(f"Missing {library} patch; run tools/prepare_sdk.py --sdk {sdk}")
-        patch = ROOT / "patches" / spec["patch"]
+        patch = ROOT / "patches" / source["patch"]
         git(base, "apply", "--check", str(patch))
         pending.append((base, patch, spec))
     for base, patch, spec in pending:

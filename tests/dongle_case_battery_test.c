@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include "../src/btstack/btstack_ble_scan.c"
 #include "../src/btstack/dongle_case_battery.c"
+void dongle_bud_proximity_report(const ble_scan_report_t *r) {(void)r;}
 
 static uint64_t now;
 static uint8_t peer[6]={1,2,3,4,5,6}, key_fixture[16];

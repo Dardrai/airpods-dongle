@@ -5,6 +5,10 @@
 static uint32_t now;
 static uint32_t program_stamp;
 static bool standby_watch;
+static bool scan_observing=true;
+static bool cold_scan;
+bool ble_scan_observing(void) {return scan_observing;}
+void ble_scan_cold_window(bool wanted) {cold_scan=wanted;}
 bool dongle_playback_auto_standby(const uint8_t peer[6]) {return peer && standby_watch;}
 uint32_t dongle_playback_return_signal(const uint8_t peer[6],uint32_t time) {
     assert(peer);
@@ -52,8 +56,8 @@ hci_connection_t *hci_connection_for_bd_addr_and_type(const uint8_t *addr,unsign
 unsigned gap_security_level(uint16_t handle) {assert(handle==fixture_acl.con_handle);return fixture_security;}
 static const uint8_t local_host[6] = {10,11,12,13,14,15};
 static unsigned ownership_changes, route_claims, route_media, route_hijacks, can_send_requests;
-static unsigned automatic_completions;
-void dongle_playback_automatic_returned(void) { ++automatic_completions; }
+static unsigned handoff_completions;
+void dongle_playback_handoff_returned(void) { ++handoff_completions; }
 void gap_local_bd_addr(bd_addr_t address) {memcpy(address,local_host,6);}
 void dongle_playback_ownership_changed(bool owned) {(void)owned;++ownership_changes;}
 static unsigned connect_requests;
@@ -196,7 +200,7 @@ static void fixture(void) {
     connects = disconnects = sends = starts = stops = decoded = resets = 0;
     modern_init_sends=legacy_init_sends=capability_sends=0;
     setting_sends = 0;
-    ownership_changes=route_claims=route_media=route_hijacks=can_send_requests=automatic_completions=0;
+    ownership_changes=route_claims=route_media=route_hijacks=can_send_requests=handoff_completions=0;
     atomic_store(&audio_authority,true); // Existing capture fixtures assume a resolved sole host.
     buffer_send_callbacks = 0;
     create_result = send_result = 0;
@@ -1419,19 +1423,141 @@ static void test_solicited_source_snapshot_and_topology(void) {
     assert(source_read.queued);standby_watch=false;program_stamp=0;drain();
     assert(source_read.count==1 && !source_read.queued); // Release/pause before actual transmission.
 }
+static void test_cold_bud_idle(void) {
+    const uint8_t phone[]={20,21,22,23,24,25};
+    for (unsigned interrupt=0;interrupt<18;++interrupt) {
+        cold_read_fixture();route_devices(true);route_source(local_host,0);
+        for (unsigned i=0;i<=20;++i) {
+            now+=200;program_stamp=now+1;
+            if (interrupt==3 && i==18) program_stamp=0;
+            if (interrupt==10 && i<20) continue; // A single observation cannot qualify.
+            if (interrupt==11 && i>=8 && i<=16) continue; // Receiver lost several advertisements.
+            uint8_t activity=4;
+            if (interrupt==4 && i==16) activity=7; // Late ringing after provisional idle.
+            if (interrupt==5) activity=5;
+            if (interrupt==6) activity=6;
+            if (interrupt==7) activity=9;
+            if (interrupt==8) activity=0xff;
+            aacp_bud_activity(activity,interrupt==9 ? 0x44 : 0x2a);
+            if (i!=20) route_steps();
+        }
+        assert(!route_claims && !route_media && !route_hijacks);
+        if (interrupt==13) { now+=BUD_FRESH_MS+1;program_stamp=now+1; }
+        // Ask for a new source snapshot, after the pre-intent response expired.
+        route_steps();assert(source_read.awaiting);
+        route_source(local_host,0);aacp_poll();
+        if (interrupt==1) route_source(phone,1);
+        if (interrupt==2) aacp_bud_activity(5,0x2a);
+        if (interrupt==12) scan_observing=false;
+        if (interrupt==14) route_devices(false);
+        if (interrupt==15) { now+=BUD_FRESH_MS+1;program_stamp=now+1; }
+        if (interrupt==16) aacp_media_disconnected();
+        drain();route_steps();scan_observing=true;
+        bool sent=interrupt==0 || interrupt==3 || interrupt==17; // A brief PC gap does not erase peer-idle evidence.
+        assert(route_claims==sent && !route_media && !route_hijacks);
+        if (sent) {
+            pc_play_for(300);assert(routing.stage==3 && !route_hijacks && !route_media && !aacp_audio_owned());
+            if (interrupt==17) {
+                pc_play_for(SOURCE_REPLY_MS);route_owned(true);route_steps();
+                assert(!routing.pending && !aacp_audio_owned());
+            } else { route_owned(true);route_steps();assert(aacp_audio_owned() && routing.automatic_returns==1); }
+        }
+    }
+}
+
+static void test_two_host_bud_idle(void) {
+    const uint8_t phone[]={20,21,22,23,24,25};
+    enum { WAIT, CLAIM, CALL_BEFORE_SEND, WEAR_BEFORE_SEND };
+    const struct { uint8_t first,wear,last,last_wear;bool scan;unsigned outcome; } examples[]={
+        {8,0x0b,8,0x0b,true,CLAIM}, {8,0x2b,8,0x2b,true,CLAIM},
+        {8,0x0b,8,0x0b,true,CALL_BEFORE_SEND}, {8,0x2b,8,0x2b,true,WEAR_BEFORE_SEND},
+        {8,0x2a,8,0x2a,false,WAIT}, {8,0x15,8,0x15,false,WAIT},
+        {10,0x0b,10,0x0b,false,WAIT}, {11,0x2b,11,0x2b,false,WAIT},
+        {4,0x0b,8,0x0b,true,WAIT}, {8,0x0b,4,0x0b,true,WAIT},
+        {8,0x0b,8,0x2b,true,WAIT},
+    };
+    for (unsigned e=0;e<sizeof(examples)/sizeof(examples[0]);++e) {
+        cold_read_fixture();route_devices(true);route_source(local_host,0);
+        for (unsigned i=0;i<=20;++i) {
+            now+=200;program_stamp=now+1;
+            aacp_bud_activity(i<10 ? examples[e].first : examples[e].last,
+                              i<10 ? examples[e].wear : examples[e].last_wear);
+            route_steps();
+            if (!i) assert(cold_scan==examples[e].scan);
+        }
+        assert(source_read.awaiting && !route_claims);
+        route_source(local_host,0);aacp_poll();
+        assert(routing.pending==(examples[e].outcome!=WAIT));
+        if (routing.pending) {
+            assert(!cold_scan);
+            if (examples[e].outcome==CALL_BEFORE_SEND) route_source(phone,1);
+            if (examples[e].outcome==WEAR_BEFORE_SEND) aacp_bud_activity(8,0x0b);
+        }
+        drain();route_steps();
+        if (examples[e].outcome==CLAIM) {
+            assert(route_claims==1 && !aacp_audio_owned());
+            route_owned(true);route_steps();
+            assert(aacp_audio_owned());
+        } else assert(!routing.pending && !route_claims);
+        assert(!route_hijacks && !route_media);
+    }
+}
+
+static void test_cold_idle_through_pc_quiet(void) {
+    cold_read_fixture();program_stamp=0;route_devices(true);
+    for (unsigned i=0;i<26;++i) {
+        now+=200;aacp_bud_activity(8,0x0b);route_steps();
+        assert(!cold_scan && !route_claims);
+    }
+    assert(bud_activity.collecting && !bud_activity.pc_active);
+    // An idle history before Play cannot grant immediate ownership. The PC then
+    // plays speech with a 400 ms gap while the advertised state remains steady.
+    for (unsigned i=0;i<21;++i) {
+        now+=200;
+        program_stamp=(i==9 || i==10 || i==20)?0:now+1;
+        aacp_bud_activity(8,0x0b);route_steps();
+        if (source_read.awaiting) route_source(local_host,0);
+        assert(!route_claims && cold_scan==(program_stamp!=0));
+    }
+    // Four seconds have elapsed, but the most recent PCM is quiet.
+    assert(!cold_proven(now) && bud_activity.collecting);
+    now+=200;program_stamp=now+1;aacp_bud_activity(8,0x0b);route_steps();
+    if (source_read.awaiting) route_source(local_host,0);
+    route_steps();
+    assert(route_claims==1 && !route_media && !route_hijacks);
+
+    cold_read_fixture();route_devices(true);
+    for (unsigned i=0;i<20;++i) {
+        now+=200;program_stamp=now+1;aacp_bud_activity(8,0x0b);route_steps();
+    }
+    // A real pause expires the PC intent even while the independent, continuous
+    // earbud history grows. Fresh PC audio must start its own four-second clock.
+    program_stamp=0;
+    for (unsigned i=0;i<6;++i) {
+        now+=200;aacp_bud_activity(8,0x0b);route_steps();
+    }
+    assert(!bud_activity.pc_active && bud_activity.collecting && !cold_scan);
+    for (unsigned i=0;i<20;++i) {
+        now+=200;program_stamp=now+1;aacp_bud_activity(8,0x0b);route_steps();
+        if (source_read.awaiting) route_source(local_host,0);
+        assert(!route_claims && !cold_proven(now));
+    }
+    assert(bud_activity.gap_ms==200);
+}
+
 static void test_automatic_multipoint(void) {
     const uint8_t phone[6]={20,21,22,23,24,25}, unknown[6]={40,41,42,43,44,45};
     fixture();ready();route_devices(true);route_source(phone,2);route_source(NULL,0);
     pc_play_for(161);assert(!route_claims);route_source(phone,2);pc_play_for(600);
     assert(!route_claims && routing.remote==REMOTE_ACTIVE); // Lock sound during the first quiet interval.
     route_source(NULL,0);pc_play_for(AUTO_IDLE_SETTLE_MS);assert(route_claims==1 && !route_hijacks && !route_media);
-    assert(!automatic_completions);
+    assert(!handoff_completions);
     pc_play_for(83);route_owned(true);route_steps();assert(aacp_audio_owned() && !route_hijacks && !route_media);
-    assert(automatic_completions==1);
+    assert(handoff_completions==1);
     pc_play_for(78);route_source(phone,2);assert(!aacp_audio_owned() && !routing.pending);
     route_source(NULL,0);pc_play_for(AUTO_IDLE_SETTLE_MS);assert(route_claims==2 && !route_hijacks && !route_media);
     route_owned(true);route_steps();assert(aacp_audio_owned() && routing.automatic_returns==2);
-    assert(automatic_completions==2);
+    assert(handoff_completions==2);
     fixture();ready();route_devices(true);route_source(phone,2);route_source(NULL,0);pc_play_for(AUTO_IDLE_SETTLE_MS);
     pc_play_for(249);assert(route_claims==1 && !route_media && !route_hijacks);
     pc_play_for(1);assert(route_media==1 && route_hijacks==1 && routing.stage==3); // Bounded fallback.
@@ -1538,13 +1664,18 @@ static void test_source_none_is_known_without_ownership(void) {
     assert(aacp_takeover_request(peer));route_steps();
     assert(routing.stage==3 && routing.pending && route_claims==1 && !aacp_audio_owned());
     route_owned(true);aacp_poll();assert(aacp_audio_owned());
-    assert(!automatic_completions);
+    assert(!handoff_completions);
+
+    const uint8_t phone[6]={20,21,22,23,24,25};
+    route_source(phone,2);assert(!aacp_audio_owned());
+    assert(aacp_takeover_request(peer));route_steps();
+    assert(!handoff_completions);route_owned(true);route_steps();
+    assert(handoff_completions==1 && aacp_audio_owned());
 
     fixture();ready();before=sends;changes=ownership_changes;
     route_source(NULL,0);route_steps();
     assert(routing.known && aacp_audio_owned() && !routing.pending && sends==before && ownership_changes==changes);
 
-    const uint8_t phone[6]={20,21,22,23,24,25};
     fixture();ready();route_source(phone,1);changes=ownership_changes;before=sends;
     route_source(NULL,0);route_steps();
     assert(routing.known && !foreign_call && routing.relinquished && !aacp_audio_owned() && !routing.pending);
@@ -1903,6 +2034,9 @@ static void test_preopen_l2cap_is_retired_only_after_the_stack_completes(void) {
 int main(void) {
     test_pause_soon_after_same_phone_media_snapshot();
     test_solicited_source_snapshot_and_topology();
+    test_cold_bud_idle();
+    test_two_host_bud_idle();
+    test_cold_idle_through_pc_quiet();
     test_preopen_l2cap_is_retired_only_after_the_stack_completes();
     test_cold_link_attaches_without_claiming_the_only_listed_phone();
     test_automatic_multipoint();

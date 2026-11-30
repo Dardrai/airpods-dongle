@@ -87,6 +87,35 @@ class SdkTests(unittest.TestCase):
             prepare_sdk.check(self.sdk, apply=True)
         self.assertEqual((self.sdk / "lib/btstack/input.c").read_bytes(), b"old\n")
 
+    def test_upgrade_accepts_only_the_complete_previous_patch(self):
+        base = self.sdk / "lib/btstack"
+        path = self.root / "patches/sdk.json"
+        manifest = json.loads(path.read_text())
+        spec = manifest["btstack"]
+        for state in ("original", "patched"):
+            spec[state]["other.c"] = spec[state]["input.c"]
+        previous = hashlib.sha256(b"previous\n").hexdigest()
+        spec["upgrade"] = {"patch": "upgrade.patch", "original": dict.fromkeys(spec["original"], previous)}
+        path.write_text(json.dumps(manifest))
+        upgrade = self.root / "patches/upgrade.patch"
+        upgrade.write_text("".join(f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-previous\n+new\n"
+                                   for name in spec["original"]), newline="\n")
+
+        (base / "other.c").write_bytes(b"previous\n")
+        for mixed in (b"old\n", b"new\n", b"edited\n"):
+            (base / "input.c").write_bytes(mixed)
+            with self.assertRaisesRegex(ValueError, "Unknown btstack patch state"):
+                prepare_sdk.check(self.sdk, apply=True)
+            self.assertEqual((base / "input.c").read_bytes(), mixed)
+            self.assertEqual((base / "other.c").read_bytes(), b"previous\n")
+
+        (base / "input.c").write_bytes(b"previous\n")
+        with self.assertRaisesRegex(ValueError, "Missing btstack patch"):
+            prepare_sdk.check(self.sdk)
+        prepare_sdk.check(self.sdk, apply=True)
+        prepare_sdk.check(self.sdk)
+        prepare_sdk.check(self.sdk, apply=True)
+
     def test_unsupported_sdk(self):
         self.revision = "unsupported-build"
         with self.assertRaisesRegex(ValueError, "Unsupported pico-sdk revision"):

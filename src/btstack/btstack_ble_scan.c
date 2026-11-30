@@ -9,6 +9,8 @@ static ble_scan_snapshot_t scan_state;
 static bool scan_initialized;
 static uint64_t uptime_ms;
 static uint32_t diagnostic_started;
+static bool cold_window, cold_window_used;
+static uint32_t cold_window_since;
 
 uint64_t dongle_uptime_ms(void) {
     uint32_t now=btstack_run_loop_get_time_ms();
@@ -29,8 +31,26 @@ static void scan_update(void) {
         gap_set_scan_duplicate_filter(false);
         gap_start_scan();
     } else {
+        if (cold_window) cold_window_since=btstack_run_loop_get_time_ms();
+        cold_window=false;
         gap_stop_scan();
     }
+}
+
+void ble_scan_cold_window(bool wanted) {
+    uint32_t now=btstack_run_loop_get_time_ms();
+    // A full burst gets ten seconds of ordinary scanning before retrying.
+    // A veto during a burst returns to ordinary scanning immediately.
+    if (cold_window_used && !cold_window && now-cold_window_since>=10000u) cold_window_used=false;
+    if (!wanted && cold_window) cold_window_used=false;
+    bool raise=wanted && scan_state.stats.scan_requested &&
+               (!cold_window_used || (cold_window && now-cold_window_since<10000u));
+    if (raise==cold_window) return;
+    cold_window=raise;
+    cold_window_since=now;
+    if (raise) cold_window_used=true;
+    // BTstack schedules the HCI scan parameter change. Both profiles remain passive.
+    gap_set_scan_params(0,raise?96:480,raise?80:48,0);
 }
 
 void ble_scan_controller_ready(bool ready) {
@@ -82,6 +102,7 @@ void ble_scan_visit(void (*visit)(const ble_scan_report_t *,unsigned,void *),voi
 void ble_scan_get_stats(ble_scan_stats_t *stats) {
     if (stats != NULL) *stats = scan_state.stats;
 }
+bool ble_scan_observing(void) { return scan_state.stats.scan_requested; }
 
 #define SCAN_DATA_VALID 1u
 #define SCAN_DATA_APPLE 2u
@@ -180,6 +201,7 @@ static void scan_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *
     }
     scan_state.reports[slot] = report;
     scan_state.stats.accepted++;
+    dongle_bud_proximity_report(&report);
 }
 
 void ble_scan_init(void) {

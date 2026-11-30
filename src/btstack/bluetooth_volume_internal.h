@@ -10,7 +10,7 @@
 typedef struct {
     uint32_t generation, set_revision;
     uint32_t readback_after, readback_since, physical_generation, acknowledged_generation;
-    uint32_t changed_generation, change_revision, change_epoch;
+    uint32_t changed_generation, change_revision, change_epoch, standby_generation;
     uint16_t cid;
     uint8_t target_level, host_level;
     bool host_pending, target_known, readback_pending;

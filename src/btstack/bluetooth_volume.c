@@ -330,6 +330,16 @@ static void bt_volume_relay_poll(uint32_t now) {
             usb_volume_relay.host_pending=false;
         }
     }
+    if (usb_volume_relay.standby_generation) {
+        // A confirmed gain observed on this same AVRCP link can update Windows after takeover.
+        if (usb_volume_relay.standby_generation==dongle_control_client_generation(DONGLE_CLIENT_USB) &&
+            bt_volume_usb_owned() && !usb_volume_relay.host_pending && !sink_volume.pending && !sink_volume.inflight) {
+            sink_volume.known=true;
+            bt_volume_observed();
+            bt_volume_publish();
+        }
+        usb_volume_relay.standby_generation=0;
+    }
     bt_volume_command_done();
     if (usb_volume_relay.readback_pending && (uint32_t)(now-usb_volume_relay.readback_since)>=500u &&
         !usb_volume_relay.change_pending && !sink_volume.pending && !sink_volume.inflight) {
@@ -342,17 +352,16 @@ static void bt_volume_notification(uint16_t cid,uint8_t ctype,uint8_t level,uint
     uint32_t now=btstack_run_loop_get_time_ms();
     bt_volume_trace(VOLUME_TRACE_NOTIFY,ctype,label,level,sink_volume.confirmed,(uint8_t)epoch);
     if (!epoch || level>127 || cid!=sink_volume.cid) return;
-    if (!aacp_audio_owned()) {
-        if (ctype==AVRCP_CTYPE_RESPONSE_CHANGED_STABLE) ++volume_changed_reports;
-        else ++volume_interim_reports;
-        sink_volume.known=false;
-        return; // Standby observations cannot authorize gain or host-key changes.
-    }
     if (ctype==AVRCP_CTYPE_RESPONSE_CHANGED_STABLE) {
         ++volume_changed_reports;
         if (usb_volume_relay.physical_generation && (int32_t)(epoch-usb_volume_relay.physical_generation)<0) return;
         if (usb_volume_relay.changed_generation && (int32_t)(epoch-usb_volume_relay.changed_generation)<=0) return;
         usb_volume_relay.changed_generation=epoch;
+        usb_volume_relay.standby_generation=0;
+        if (!aacp_audio_owned()) {
+            sink_volume.known=false;
+            return;
+        }
         if (sink_volume.pending || sink_volume.inflight || usb_volume_relay.change_pending) {
             usb_volume_relay.change_pending=true;
             usb_volume_relay.change_interim=false;
@@ -371,6 +380,17 @@ static void bt_volume_notification(uint16_t cid,uint8_t ctype,uint8_t level,uint
         (int32_t)(epoch-usb_volume_relay.acknowledged_generation)<=0) return;
     if ((usb_volume_relay.physical_generation && (int32_t)(epoch-usb_volume_relay.physical_generation)<=0) ||
         (usb_volume_relay.readback_pending && (int32_t)(epoch-usb_volume_relay.readback_after)<=0)) return;
+    if (usb_volume_relay.changed_generation && (int32_t)(epoch-usb_volume_relay.changed_generation)<=0) return;
+    usb_volume_relay.standby_generation=0;
+    if (!aacp_audio_owned()) {
+        sink_volume.known=false;
+        if (!bt_volume_host_managed() && !sink_volume.inflight && !usb_volume_relay.host_pending) {
+            sink_volume.confirmed=level;
+            usb_volume_relay.physical_generation=epoch;
+            usb_volume_relay.standby_generation=dongle_control_client_generation(DONGLE_CLIENT_USB);
+        }
+        return;
+    }
     // Keep receive order: a later accepted SET ACK supersedes this observation.
     bool known=sink_volume.known;
     uint8_t previous=sink_volume.confirmed;
@@ -439,6 +459,7 @@ bool bt_volume_controller_event(const uint8_t *packet,uint16_t size) {
             bool overlap=usb_volume_relay.change_pending && usb_volume_relay.change_wait_ack;
             if (connection && volume_sync_response(&sink_volume,sink_volume.cid,connection->controller_last_confirmed_transaction_id,
                     packet[5]==AVRCP_CTYPE_RESPONSE_ACCEPTED,packet[6])) {
+                usb_volume_relay.standby_generation=0;
                 if (overlap) {
                     usb_volume_relay.change_wait_ack=false;
                     usb_volume_relay.change_accepted=packet[5]==AVRCP_CTYPE_RESPONSE_ACCEPTED;

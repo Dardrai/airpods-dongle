@@ -95,6 +95,9 @@ def playback_lifecycle_sources(directory):
         (lifecycle if "close(" in signature or "defer_configuration(" in signature else encoder).append(source[start:end])
     (directory / "playback_encoder_job.inc").write_text("\n".join(encoder))
     (directory / "playback_encoder_lifecycle.inc").write_text("\n".join(lifecycle))
+    start=source.index("bool dongle_playback_probe_armed(void) {")
+    end=source.index("\nuint16_t dongle_playback_trace(", start)
+    (directory / "playback_late_packet.inc").write_text(source[start:end])
     bitrate_functions = []
     for signature in ["static int playback_eld_rate_update(", "static bool playback_eld_steady_route(",
                       "static bool playback_bitrate_eligible(", "void dongle_playback_airpods_credits(",
@@ -234,7 +237,7 @@ def playback_lifecycle_sources(directory):
     (directory / "playback_accept.inc").write_text(source[start:end])
     for name in ("playback_timing", "playback_bitrate", "playback_idle", "playback_lifecycle"):
         path = directory / (name + ".inc")
-        prefix = '#include "playback_work_metrics.inc"\n'
+        prefix = '' if name == "playback_timing" else '#include "playback_work_metrics.inc"\n'
         if name != "playback_lifecycle":
             prefix += '#include "playback_work_cancel.inc"\n'
         path.write_text(prefix + path.read_text())
@@ -244,7 +247,7 @@ def usb_game_verification_sources(directory):
     source = (ROOT / "src/btstack/btstack_avdtp_source.c").read_text()
     functions=[]
     for signature in ["static void playback_media_sent(void)", "static bool playback_usb_verify_scope(",
-                      "void dongle_playback_automatic_returned(",
+                      "void dongle_playback_handoff_returned(",
                       "static void playback_usb_verify_cancel(", "static void playback_usb_verify_started(",
                       "static bool playback_usb_verify_poll(", "static void playback_usb_verify_sent("]:
         match=re.search(r"(?m)^"+re.escape(signature)+r"[^;]*?\{",source)
@@ -270,7 +273,7 @@ def main_button_sources(directory):
     start=source.index("bool usb_timer_callback(")
     end=source.index("\n}",start)+2
     (directory/"main_usb_timer.inc").write_text(source[start:end])
-    start=source.index("static bool bootsel_busy(void)")
+    start=source.index("bool dongle_audio_busy(void)")
     end=source.index("\n}",start)+2
     busy=source[start:end]
     start=source.index("        bool fully_idle =")
@@ -279,6 +282,9 @@ def main_button_sources(directory):
         raise ValueError("Idle policy must be sampled while the Bluetooth lock is held")
     (directory/"main_idle_policy.inc").write_text(busy+"\nstatic bool main_fully_idle(mic_decoder_lifecycle_t decoder) {\n"+
         source[start:end]+"\n    return fully_idle;\n}\n")
+    playback = (ROOT / "src/btstack/btstack_avdtp_source.c").read_text()
+    start = playback.index("uint16_t dongle_playback_diagnostics(")
+    (directory / "playback_performance.inc").write_text(playback[start:playback.index("\n}", start) + 2])
     start=source.index("// Keep Bluetooth actions in thread context")
     end=source.index("// ---------- parameters",start)
     (directory/"main_button_actions.inc").write_text(source[start:end])

@@ -82,10 +82,12 @@ enum {
     GAME_UNSUPPORTED=DONGLE_AUDIO_PROFILE_GAME_MODE_STATE_UNSUPPORTED,
     GAME_RESTORING=DONGLE_AUDIO_PROFILE_GAME_MODE_STATE_RESTORING,
 };
+enum { GAME_HANDOFF_NONE, GAME_HANDOFF_RETURNED, GAME_HANDOFF_RESTORE, GAME_HANDOFF_RETRY,
+       GAME_HANDOFF_VERIFY_RESTART };
 typedef struct {
-    bool requested, changed, failed, restore_failed, active, returning_to_usb;
-    bool waiting_tx, waiting_report, low_latency_confirmed, restore_admitting;
-    uint8_t phase;
+    bool requested, changed, failed, restore_failed, active;
+    bool waiting_tx, waiting_report, low_latency_confirmed, restore_admitting, initial_normal;
+    uint8_t phase, handoff;
     uint16_t target;
     uint32_t active_since, sent_since, tx_revision, report_revision, usb_start_revision;
 } playback_game_t;
@@ -100,12 +102,13 @@ static inline void playback_game_request(playback_game_t *s, bool enabled) {
     if (!enabled && (s->failed || s->restore_failed) && !s->waiting_tx && !s->waiting_report) {
         // A local clock fault can follow a valid normal-buffer report; remeasure on retry.
         s->requested=s->failed=s->restore_failed=s->restore_admitting=false;
+        s->handoff=GAME_HANDOFF_NONE;
         if (!s->changed) s->target=0;
         s->phase=GAME_RESTORING;
         return;
     }
     if (s->requested==enabled) return;
-    s->returning_to_usb=false;
+    s->handoff=GAME_HANDOFF_NONE;
     s->requested=enabled;
     if (enabled) {
         bool retry_restore=s->restore_failed && s->changed;
@@ -117,6 +120,7 @@ static inline void playback_game_request(playback_game_t *s, bool enabled) {
 }
 static inline void playback_game_queued(playback_game_t *s, uint16_t target,
                                          uint32_t now, uint32_t tx_revision) {
+    s->initial_normal=target==150 && !s->requested && !s->changed && !s->target;
     s->restore_admitting=false;
     s->target=target; s->changed=true; s->waiting_tx=true; s->waiting_report=false;
     if (target!=60) s->low_latency_confirmed=false;
@@ -132,7 +136,7 @@ static inline void playback_game_observe_send(playback_game_t *s, uint32_t now,
     s->phase=s->target==60 ? GAME_SENT : GAME_RESTORING;
 }
 static inline void playback_game_session_lost(playback_game_t *s) {
-    s->returning_to_usb=false;
+    s->handoff=GAME_HANDOFF_NONE;
     s->low_latency_confirmed=s->restore_admitting=false;
     s->waiting_tx=s->waiting_report=false;
     if (s->changed) s->phase=GAME_RESTORING;
@@ -144,6 +148,7 @@ static inline uint16_t playback_game_queue_restore(playback_game_t *s, uint32_t 
     if ((uint32_t)(now-s->sent_since)<2000u) return 150;
     s->restore_admitting=false;
     s->failed=s->restore_failed=true;
+    s->handoff=GAME_HANDOFF_NONE;
     s->phase=GAME_FAILED;
     return 0;
 }
@@ -166,6 +171,7 @@ static inline uint16_t playback_game_step(playback_game_t *s, bool available,
     }
     if ((s->waiting_tx || s->waiting_report) && (uint32_t)(now-s->sent_since)>=2000) {
         s->waiting_tx=s->waiting_report=false; s->failed=true;
+        s->handoff=GAME_HANDOFF_NONE;
         if (s->target==150) s->restore_failed=true;
         s->phase=GAME_FAILED;
     }

@@ -62,6 +62,7 @@ typedef struct {
     bool streaming;
     uint8_t codec_ready_to_send;
     uint32_t time_audio_data_sent, samples_ready, acc_num_missed_samples, rtp_timestamp;
+    uint16_t usb_trim_credit;
     uint64_t sample_debt;
     btstack_timer_source_t audio_timer;
 } a2dp_media_sending_context_t;

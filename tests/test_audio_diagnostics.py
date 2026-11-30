@@ -39,6 +39,7 @@ class FakeHid:
         self.report = data[:]
         if data[7] == 7:
             assert ((data[20] == 1 and data[22] in (5, 9, 11, 13, 15, 19)) or
+                    (data[20] == 2 and data[22] == 11 and data[23] in (1, 2)) or
                     (data[20] == 2 and data[22] == 18 and data[23] in (0, 1)))
             self.report[21] = 1
             struct.pack_into('<H', self.report, 18, data[20])
@@ -56,6 +57,17 @@ class FakeHid:
 
 
 class AudioDiagnosticsTests(unittest.TestCase):
+    def test_streaming_performance_keeps_audio_counts_with_unavailable_heap(self):
+        audio, perf = bytearray(20), bytearray(64)
+        audio[0] = perf[0] = 1
+        struct.pack_into('<I', perf, 28, 1234)
+        struct.pack_into('<4I', perf, 48, 253968, 0xffffffff, 0xffffffff, 0xffffffff)
+        with patch.object(diagnostics, 'feature', side_effect=[audio, perf]):
+            data = diagnostics.sample(None, trace=False)['performance']
+        self.assertEqual((data['encoded_units'], data['heap_capacity']), (1234, 253968))
+        for field in ('heap_allocated', 'heap_remaining', 'heap_arena'):
+            self.assertIsNone(data[field])
+
     def test_radio_read_is_cached_bounded_and_preserves_signed_units(self):
         data=bytearray(128);data[:4]=bytes((1,128,7,31));data[64:68]=bytes((1,9,3,0))
         struct.pack_into('<IIH',data,4,10000,7,0x123)
@@ -197,6 +209,28 @@ class AudioDiagnosticsTests(unittest.TestCase):
         data[2] = 25
         with self.assertRaises(RuntimeError):
             diagnostics.decode_trace(data)
+
+    def test_late_packet_snapshot(self):
+        data = bytearray(76)
+        data[:2] = bytes((1, 1))
+        self.assertEqual(diagnostics.decode_late_packet(data), {'state': 'armed'})
+        fake = FakeHid(data)
+        self.assertEqual(diagnostics._transaction(fake, bytes((11, 2))), data)
+        self.assertEqual(fake.writes[0][22:24], bytes((11, 2)))
+        data[1] = 2
+        struct.pack_into('<7I', data, 12, 0xfffff000, 0xfffff600, 0xfffff800, 0, 200, 26000, 26100)
+        result = diagnostics.decode_late_packet(data)
+        self.assertEqual(result['send_gap_us'], 30196)
+        self.assertEqual(result['time_us_wrapped']['encode_finish'], 0)
+        self.assertIsNone(result['time_us_wrapped']['bus_accepted'])
+        data[52] = 1
+        self.assertEqual(diagnostics.decode_late_packet(data)['time_us_wrapped']['bus_accepted'], 0)
+        self.assertIsNone(diagnostics.decode_late_packet(data)['time_us_wrapped']['bus_committed'])
+        data[52] = 3
+        self.assertEqual(diagnostics.decode_late_packet(data)['time_us_wrapped']['bus_committed'], 0)
+        data[52] = 2
+        with self.assertRaises(RuntimeError):
+            diagnostics.decode_late_packet(data)
 
     def test_usb_recovery_extension(self):
         data = bytearray(512)

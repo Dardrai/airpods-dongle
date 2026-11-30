@@ -106,6 +106,10 @@ uint16_t dongle_playback_trace(uint8_t *out,uint16_t cap) {
     if(cap<512)return 0;
     memset(out,0,512);out[0]=1;return 512;
 }
+uint16_t dongle_playback_late_packet(bool arm,uint8_t *out,uint16_t cap) {
+    if (cap<76) return 0;
+    memset(out,0,76);out[0]=1;out[1]=arm?1:2;return 76;
+}
 uint8_t dongle_finder_start(uint8_t client) {assert(client==1);starts++;return result;}
 uint8_t dongle_finder_stop(uint8_t client) {assert(client==1);stops++;return result;}
 uint16_t dongle_finder_snapshot(uint8_t client,uint8_t *out,uint16_t cap) {
@@ -174,6 +178,14 @@ int main(void) {
     uint8_t trace[512];p[0]=11;
     assert(dongle_features_request(1,p,1,trace,511,&n)==7 && !n);
     assert(dongle_features_request(1,p,1,trace,512,&n)==0 && n==512 && trace[0]==1);
+    for (unsigned selector=1;selector<=2;++selector) {
+        p[1]=(uint8_t)selector;
+        assert(dongle_features_request(1,p,2,trace,512,&n)==7 && !n);
+        assert(dongle_features_request(0,p,2,trace,75,&n)==7 && !n);
+        assert(dongle_features_request(0,p,2,trace,76,&n)==0 && n==76 && trace[1]==3-selector);
+    }
+    p[1]=0;
+    assert(dongle_features_request(0,p,2,trace,76,&n)==1 && !n);
     const uint8_t scan_off[]={12,0},scan_on[]={12,1},bad_scan[]={12,2};
     assert(dongle_features_request(1,scan_off,2,out,64,&n)==0 && !n && diagnostic_scan_paused);
     assert(dongle_features_request(1,scan_on,2,out,64,&n)==0 && !diagnostic_scan_paused);

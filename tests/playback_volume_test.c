@@ -311,6 +311,29 @@ static uint8_t host_authority_request(uint8_t client,uint8_t action,uint32_t tok
  if(result==DONGLE_ACCEPTED)assert(length==24);
  return result;
 }
+static void standby_volume_on_handoff(void) {
+ fixture(87,FRACTIONAL_HOST,true);
+ audio_owned=false;advance(2);changed(63);advance(20);
+ assert(!sink_volume.known && host_db256==bt_volume_to_usb(87) && !absolute_sets);
+ audio_owned=true;advance(20);
+ assert(sink_volume.known && host_db256==bt_volume_to_usb(63) && !absolute_sets);
+ changed(55);advance(20);assert(host_db256==bt_volume_to_usb(55));
+ host_set(59);advance(20);assert(physical==59 && absolute_sets==1);
+
+ fixture(87,FRACTIONAL_HOST,true);audio_owned=false;changed(63);advance(20);
+ // A newer CHANGED without its corresponding INTERIM invalidates the observation.
+ drop_interim=true;changed(55);advance(20);audio_owned=true;advance(20);
+ assert(!sink_volume.known && host_db256==bt_volume_to_usb(87) && !absolute_sets);
+
+ fixture(87,FRACTIONAL_HOST,true);audio_owned=false;changed(63);advance(20);
+ host_set(47);advance(20);audio_owned=true;advance(20);
+ assert(physical==47 && host_db256==bt_volume_to_usb(47) && absolute_sets==1);
+
+ fixture(87,FRACTIONAL_HOST,true);audio_owned=false;changed(63);advance(20);
+ ++control_generation;audio_owned=true;advance(20);
+ assert(!sink_volume.known && host_db256==bt_volume_to_usb(87) && !absolute_sets);
+ assert_native_volume();
+}
 static uint32_t acquire_host_authority(void) {
  uint8_t out[24];assert(host_authority_request(0,0,0,0,out)==DONGLE_ACCEPTED);
  assert((out[1]&8) && dongle_u32(out+8));return dongle_u32(out+8);
@@ -433,7 +456,7 @@ int main(void) {
  accessory_steps_remain_authoritative();host_requests_preserve_exact_db_and_actual_clamps();
  native_observations_keep_receive_order();accepted_set_fences_pending_interim();
  absent_or_stale_readback_never_restores_gain();newer_host_requests_and_stale_receipts();
- pause_reconnect_and_ownership_do_not_replay_gain();explicit_host_bridge_remains_isolated();
+ pause_reconnect_and_ownership_do_not_replay_gain();standby_volume_on_handoff();explicit_host_bridge_remains_isolated();
  overlapping_host_and_accessory_intents();
  authority_scope_and_validation();target_requests_are_not_physical_gain();trace_and_reports_remain_passive();
  puts("Native USB volume: accessory steps, UAC readback, exact host dB, epochs, pause/reconnect and leased host bridge passed; no HID volume or anchor repair");

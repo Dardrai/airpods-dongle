@@ -8,6 +8,11 @@
 static uint8_t selected_peer[6]={1,2,3,4,5,6};
 static uint8_t key_fixture[16]={0x79,4,0x65,0x1e,0xe2,0xcc,0xd9,0x26,0xf2,0x6e,0x20,0xee,0x3e,0xcc,0xde,0x79};
 static bool identity=true;
+static bool standby=true;
+static unsigned activities;
+bool aacp_bud_activity_wanted(void) {return standby;}
+bool aacp_secure_control_peer(const uint8_t addr[6]) {return !memcmp(addr,selected_peer,6);}
+void aacp_bud_activity(uint8_t state,uint8_t wear) {assert(state==4 && wear==0x2a);++activities;}
 static uint64_t now=100;
 static ble_scan_stats_t scan={.controller_ready=true,.le_supported=true,.scan_requested=true};
 static ble_scan_report_t records[8];static unsigned record_count;
@@ -44,6 +49,14 @@ int main(void){
     identity=false;assert(dongle_finder_start(0)==DONGLE_UNSUPPORTED);identity=true;
     assert(dongle_finder_start(0)==DONGLE_ACCEPTED);assert(dongle_finder_start(1)==DONGLE_BUSY);
     report(0,0x5a,-70);
+    ble_scan_report_t bud=records[0];
+    bud.data[7]=0x27;bud.data[8]=0x20;bud.data[9]=0x2a;bud.data[14]=4;
+    dongle_bud_proximity_report(&bud);assert(activities==1);
+    standby=false;dongle_bud_proximity_report(&bud);standby=true;
+    bud.address[5]^=1;dongle_bud_proximity_report(&bud);bud.address[5]^=1;
+    bud.data[6]=6;dongle_bud_proximity_report(&bud);bud.data[6]=1;
+    bud.data[7]=0x24;dongle_bud_proximity_report(&bud);bud.data[7]=0x27;
+    bud.data_length--;dongle_bud_proximity_report(&bud);assert(activities==1);
 #ifdef FINDER_REAL_AES
     const uint8_t capod_fixture[]={0x5a,0x16,0x2b,0x91,0xd1,0xcd};assert(!memcmp(records[0].address,capod_fixture,6));
 #endif

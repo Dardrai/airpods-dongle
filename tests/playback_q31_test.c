@@ -136,10 +136,35 @@ static void inspect_keeps_its_q15_contract(void) {
     assert(inspect.stats[4]==7 && inspect.stats[5]==6 && !inspect.stats[6] && inspect.stats[7]==124);
 }
 
-// Per-frame scalar convolution is the oracle for reusing one phase across a block.
-static void transition_filter_equivalence(void) {
-    static playback_q31_t wide[960];
-    static int16_t narrow[960];
+// Original per-frame convolution supplies the reference for the optimized renderers.
+static void check_filter_equivalence(void) {
+    static playback_q31_t wide[2048];
+    static int16_t narrow[2048];
+    const uint32_t denominator=655360u;
+    unsigned filter=work.rate>denominator+denominator/20u;
+    playback_pcm_render_q31(&work,wide);
+    playback_pcm_render(&work,narrow);
+    for(unsigned frame=0;frame<work.frames;++frame) {
+        uint32_t position=work.fraction+frame*work.rate;
+        unsigned center=PLAYBACK_FILTER_TAPS+position/denominator;
+        unsigned phase=(position%denominator)*PLAYBACK_FILTER_PHASES;
+        unsigned bin=phase/denominator;
+        float blend=(float)(phase%denominator)/denominator;
+        for(unsigned ch=0;ch<2;++ch) {
+            float sample=0;
+            if(!filter && !phase) sample=work.samples[2*(center-PLAYBACK_FILTER_DELAY)+ch];
+            else for(unsigned tap=0;tap<PLAYBACK_FILTER_TAPS;++tap) {
+                float c=playback_filter[filter][bin][tap]+blend*
+                    (playback_filter[filter][bin+1][tap]-playback_filter[filter][bin][tap]);
+                sample+=c*work.samples[2*(center-tap)+ch];
+            }
+            assert(wide[2*frame+ch]==playback_pcm_quantize_q31(sample));
+            assert(narrow[2*frame+ch]==playback_pcm_quantize(sample));
+        }
+    }
+}
+
+static void filter_equivalence(void) {
     unsigned seed=101;
     for(unsigned i=0;i<sizeof(work.samples)/sizeof(work.samples[0]);++i) {
         seed=seed*1664525u+1013904223u;
@@ -147,32 +172,23 @@ static void transition_filter_equivalence(void) {
     }
     work.frames=480;
     const unsigned phases[]={0,1,327680,634880,655359};
-    const uint32_t denominator=655360u;
     for(unsigned consumed=384;consumed<=528;consumed+=3) {
         work.rate=consumed/3u*4096u;
-        unsigned filter=work.rate>denominator+denominator/20u;
         for(unsigned f=0;f<sizeof(phases)/sizeof(phases[0]);++f) {
             work.fraction=phases[f];
-            playback_pcm_render_q31(&work,wide);
-            playback_pcm_render(&work,narrow);
-            for(unsigned frame=0;frame<work.frames;++frame) {
-                uint32_t position=work.fraction+frame*work.rate;
-                unsigned center=PLAYBACK_FILTER_TAPS+position/denominator;
-                unsigned phase=(position%denominator)*PLAYBACK_FILTER_PHASES;
-                unsigned bin=phase/denominator;
-                float blend=(float)(phase%denominator)/denominator;
-                for(unsigned ch=0;ch<2;++ch) {
-                    float sample=0;
-                    if(!filter && !phase) sample=work.samples[2*(center-PLAYBACK_FILTER_DELAY)+ch];
-                    else for(unsigned tap=0;tap<PLAYBACK_FILTER_TAPS;++tap) {
-                        float c=playback_filter[filter][bin][tap]+blend*
-                            (playback_filter[filter][bin+1][tap]-playback_filter[filter][bin][tap]);
-                        sample+=c*work.samples[2*(center-tap)+ch];
-                    }
-                    assert(wide[2*frame+ch]==playback_pcm_quantize_q31(sample));
-                    assert(narrow[2*frame+ch]==playback_pcm_quantize(sample));
-                }
-            }
+            check_filter_equivalence();
+        }
+    }
+    const unsigned sizes[]={1,7,8,9,480,1024};
+    for(unsigned direction=0;direction<2;++direction) {
+        work.rate=direction?656000u:654720u;
+        for(unsigned phase=0;phase<1024;++phase) {
+            work.fraction=phase*640u;
+            work.frames=sizes[phase%(sizeof(sizes)/sizeof(sizes[0]))];
+            check_filter_equivalence();
+        }
+        for(unsigned f=0;f<sizeof(phases)/sizeof(phases[0]);++f) {
+            work.fraction=phases[f];work.frames=480;check_filter_equivalence();
         }
     }
 }
@@ -246,7 +262,7 @@ static void raw_shortage(void) {
 
 int main(void) {
     numeric_boundaries();rounding_neighbors();ring_and_channels();fractional_precision();inspect_keeps_its_q15_contract();
-    wrapped_history();resampled_history();raw_shortage();transition_filter_equivalence();
+    wrapped_history();resampled_history();raw_shortage();filter_equivalence();
     puts("Q31 PCM: precision, stereo, priming, FIR, scratch bound and retained FIR history and transition phase reuse passed");
     return 0;
 }

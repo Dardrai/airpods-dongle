@@ -3,6 +3,13 @@
 #include "playback_timing_test.c"
 #undef playback_prepare_packet
 #include "playback_encoder_lifecycle.inc"
+#include "../src/tinyusb/dongle_protocol.h"
+static bool bus_committed;
+static void hci_transport_cyw43_forget_rtp(void) {bus_committed=false;}
+static bool hci_transport_cyw43_rtp_times(uint32_t *accepted,uint32_t *committed) {
+    *accepted=112010;*committed=112250;return bus_committed;
+}
+#include "playback_late_packet.inc"
 
 static void ready_job(void) {
     initialize(4,480,324,10,986);
@@ -194,9 +201,14 @@ static void cumulative_output_work(void) {
     assert(playback_work_metrics.aac_jobs==2 && playback_work_metrics.aac_job_us==10000);
     send_failures=1;now+=2;a2dp_demo_send_media_packet();
     assert(!playback_work_metrics.sent_packets && !playback_work_metrics.send_wait_us);
+    media_tracker.samples_ready=480;
     now+=3;a2dp_demo_send_media_packet();
     assert(playback_work_metrics.sent_packets==1 && playback_work_metrics.sent_samples==960);
     assert(playback_work_metrics.send_wait_us==5000 && !playback_work_metrics.cancelled_waits);
+    now+=2;
+    assert(fill_aac_audio_buffer(&media_tracker)==480);
+    assert(playback_work_metrics.usb_due_jobs==1 && playback_work_metrics.usb_due_us==2000);
+    run_unlocked();dongle_playback_encode_complete();
 
     media_tracker.codec_ready_to_send=2;media_tracker.send_wait_start=UINT32_MAX-1u;now=1;
     playback_work_metrics.cancelled_waits=UINT32_MAX;
@@ -211,7 +223,52 @@ static void cumulative_output_work(void) {
     assert(!playback_work_metrics.aac_calls && !playback_work_metrics.aac_us);
     assert(playback_work_metrics.aac_jobs==1 && playback_work_metrics.aac_job_us==4000);
 }
+static void submit_at(unsigned start_ms, unsigned grant_ms) {
+    now=start_ms;
+    media_tracker.samples_ready=480;
+    assert(fill_aac_audio_buffer(&media_tracker)==480);
+    run_unlocked();dongle_playback_encode_complete();
+    assert(media_tracker.codec_ready_to_send);
+    now=grant_ms;a2dp_demo_send_media_packet();
+    assert(!media_tracker.codec_ready_to_send);
+}
+static void late_usb_packet_latches_first_gap(void) {
+    initialize(4,480,324,10,986);
+    is_usb_streaming=true;encode_hook=three_ms_encode;
+    uint8_t snapshot[PLAYBACK_LATE_PACKET_SIZE];
+    assert(!dongle_playback_late_packet(true,snapshot,sizeof(snapshot)-1) && !dongle_playback_probe_armed());
+    assert(dongle_playback_late_packet(true,snapshot,sizeof(snapshot))==sizeof(snapshot) && snapshot[1]==1);
+    media_tracker.avdtp_cid=42;media_tracker.local_seid=5;
+    submit_at(7,10);
+    submit_at(34,38); // 28 ms is below the trigger.
+    assert(late_packet.state==LATE_PACKET_ARMED);
+    ++usb_playback_revision;
+    now=79;dongle_playback_probe_phase(1);
+    submit_at(80,83); // A new USB stream may legitimately start after a long pause.
+    assert(late_packet.state==LATE_PACKET_ARMED);
+    submit_at(101,112);
+    assert(late_packet.state==LATE_PACKET_CAPTURED && late_packet.bus_watched);
+    assert(late_packet.rtp==1440 && late_packet.previous_us==83000 && late_packet.prepare_us==101000);
+    assert(late_packet.encode_start_us==101000 && late_packet.encode_end_us==104000);
+    assert(late_packet.request_us==104000 && late_packet.callback_us==112000 && late_packet.submitted_us==112000);
+    assert(late_packet.longest_us==29000 && late_packet.longest_start_us==83000 && late_packet.longest_phase==1);
+    submit_at(330,390);
+    assert(dongle_playback_late_packet(false,snapshot,sizeof(snapshot))==sizeof(snapshot));
+    assert(snapshot[1]==2 && snapshot[6]==5 && dongle_u32(snapshot+12)==83000 &&
+           dongle_u32(snapshot+36)==112000 && snapshot[52]==1 && !dongle_u32(snapshot+60));
+    bus_committed=true;
+    assert(dongle_playback_late_packet(false,snapshot,sizeof(snapshot))==sizeof(snapshot));
+    assert(snapshot[52]==3 && dongle_u32(snapshot+56)==112010 && dongle_u32(snapshot+60)==112250);
+    assert(dongle_u32(snapshot+72)==29000 && snapshot[64]==1);
+    assert(dongle_playback_late_packet(true,snapshot,sizeof(snapshot))==sizeof(snapshot));
+    assert(snapshot[1]==1 && !snapshot[52] && !dongle_u32(snapshot+36) && !late_packet.previous_valid);
+    submit_at(4294947,4294950);
+    submit_at(4294974,4294979);
+    assert(late_packet.previous_us>late_packet.submitted_us && late_packet.state==LATE_PACKET_CAPTURED);
+    assert(late_packet.submitted_us-late_packet.previous_us==29000);
+}
 int main(void) {
+    late_usb_packet_latches_first_gap();
     cumulative_output_work();
     prepare_run_commit_is_one_unit();
     cancellation_fences_every_scope();

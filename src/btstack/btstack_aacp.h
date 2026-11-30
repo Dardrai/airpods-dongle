@@ -41,6 +41,8 @@ bool aacp_is_connected(void);
 // Audio authority is separate from the retained control connection. Unknown or
 // relinquished ownership cannot start media or change physical volume.
 bool aacp_audio_owned(void);
+void aacp_bud_activity(uint8_t connection,uint8_t wear);
+bool aacp_bud_activity_wanted(void);
 // Explicit button/app Connect intent, bound to the selected saved AirPods peer.
 // Bounded transmission is not a remote acknowledgment; repeated presses coalesce.
 bool aacp_takeover_request(const uint8_t peer[6]);

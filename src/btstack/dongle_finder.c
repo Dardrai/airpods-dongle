@@ -50,29 +50,46 @@ uint8_t dongle_finder_stop(uint8_t client) {
     clear();return DONGLE_ACCEPTED;
 }
 void dongle_finder_disconnect(uint8_t client) { if(active && owner==client)clear(); }
-static bool proximity(const ble_scan_report_t *r) {
+static const uint8_t *proximity(const ble_scan_report_t *r) {
+    const uint8_t *record=NULL;
     for(unsigned at=0;at<r->data_length;){
         unsigned n=r->data[at++];
-        if(!n || n>r->data_length-at)return false;
+        if (!n) {
+            while (at<r->data_length) if (r->data[at++]) return NULL;
+            break;
+        }
+        if(n>r->data_length-at)return NULL;
         if(n>=3 && r->data[at]==0xff && r->data[at+1]==0x4c && r->data[at+2]==0){
             for(unsigned p=at+3;p<at+n;){
-                if(at+n-p<2)return false;
+                if(at+n-p<2)return NULL;
                 unsigned size=r->data[p+1];
-                if(size>at+n-p-2)return false;
-                if(r->data[p]==7 && size==25 && r->data[p+2]==1)return true;
+                if(size>at+n-p-2)return NULL;
+                if(r->data[p]==7) {
+                    if (record || size!=25 || r->data[p+2]!=1) return NULL;
+                    record=r->data+p;
+                }
                 p+=size+2;
             }
         }
         at+=n;
     }
-    return false;
+    return record;
 }
-static bool resolves(const ble_scan_report_t *r) {
+static bool resolves(const ble_scan_report_t *r,const uint8_t identity[16]) {
     if((r->address_type!=1 && r->address_type!=3) || (r->address[0]&0xc0)!=0x40)return false;
     uint8_t key[16],input[16]={0},output[16];
-    for(unsigned i=0;i<16;i++)key[i]=irk[15-i];
+    for(unsigned i=0;i<16;i++)key[i]=identity[15-i];
     memcpy(input+13,r->address,3);btstack_aes128_calc(key,input,output);
     return !memcmp(output+13,r->address+3,3);
+}
+void dongle_bud_proximity_report(const ble_scan_report_t *report) {
+    if (!aacp_bud_activity_wanted()) return;
+    const uint8_t *p=proximity(report);
+    if (!p || p[3]!=0x27 || p[4]!=0x20) return; // Pro 3 bud layout, excluding the separate case advertisement.
+    uint8_t address[6],key[16];
+    if (selected_key(address,key) && aacp_secure_control_peer(address) && resolves(report,key))
+        aacp_bud_activity(p[10],p[5]);
+    memset(key,0,sizeof(key));
 }
 static void observe(const ble_scan_report_t *r,unsigned slot,void *context) {
     uint64_t now=*(uint64_t *)context;
@@ -81,7 +98,7 @@ static void observe(const ble_scan_report_t *r,unsigned slot,void *context) {
     if(s->valid && s->count==r->reports && s->at==r->received_ms && !memcmp(s->address,r->address,6))return;
     s->valid=true;s->count=r->reports;s->at=r->received_ms;memcpy(s->address,r->address,6);
     if(!r->rssi_valid || r->rssi < -126 || r->rssi > 20 ||
-        now-r->received_ms>RECENT_MS || !proximity(r) || !resolves(r))return;
+        now-r->received_ms>RECENT_MS || !proximity(r) || !resolves(r,irk))return;
     if(heard && r->received_ms<heard_at)return;
     if(!heard || r->received_ms-heard_at>10000)clear_readings();
     readings[reading_next]=r->rssi;reading_next=(reading_next+1)%7;

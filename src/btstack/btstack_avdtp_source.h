@@ -22,6 +22,8 @@ void audio_slot_push_float(const float *src, uint16_t stereo_pair_count);
 void audio_slot_usb_reset(void);
 
 bool check_is_streaming();
+// Sample under the Bluetooth lock. Includes pending audio routes and transitions.
+bool dongle_audio_busy(void);
 bool dongle_playback_transitioning(void);
 // Capture startup waits for normal buffering; cleanup requires a confirmed media restart.
 bool dongle_playback_mic_ready(void);
@@ -65,7 +67,7 @@ bool dongle_playback_priority_scope(uint16_t *media_cid);
 bool dongle_playback_game_timing(void);
 uint16_t dongle_playback_status(uint8_t *out, uint16_t capacity);
 void dongle_playback_connect_requested(void);
-void dongle_playback_automatic_returned(void);
+void dongle_playback_handoff_returned(void);
 uint16_t dongle_routing_snapshot(uint8_t *out, uint16_t capacity);
 uint8_t dongle_routing_request(uint8_t action, uint32_t expected, uint32_t nonce);
 uint8_t dongle_reconnect_policy(bool set, bool automatic, bool *current);
@@ -74,6 +76,10 @@ uint16_t dongle_playback_adaptive_snapshot(uint8_t *out, uint16_t capacity);
 // Main thread under the Bluetooth lock; cumulative diagnostics for an explicit w request.
 void dongle_playback_work_report(void);
 uint16_t dongle_playback_trace(uint8_t *out, uint16_t capacity);
+uint16_t dongle_playback_late_packet(bool arm, uint8_t *out, uint16_t capacity);
+enum { DONGLE_PLAYBACK_WORK_NONE, DONGLE_PLAYBACK_WORK_CONTROL, DONGLE_PLAYBACK_WORK_CDC };
+bool dongle_playback_probe_armed(void);
+void dongle_playback_probe_phase(uint8_t group);
 uint16_t dongle_playback_inspect(uint8_t *out, uint16_t capacity);
 void dongle_playback_inspect_enable(bool enabled);
 void dongle_playback_usb_packet(uint32_t us, uint16_t frames, uint8_t format, uint8_t error);

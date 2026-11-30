@@ -15,7 +15,32 @@ enum {
     TRACE_STAT_COUNT
 };
 enum { TRACE_DROP=1, TRACE_ZERO, TRACE_LATE, TRACE_SEND_WAIT, TRACE_RECOVERY,
-       TRACE_FLUSH, TRACE_USB_ERROR, TRACE_FORMAT, TRACE_GAME, TRACE_CREDIT_GAP };
+       TRACE_FLUSH, TRACE_USB_ERROR, TRACE_FORMAT, TRACE_GAME, TRACE_CREDIT_GAP,
+       TRACE_USB_ELD_GAP };
+#define PLAYBACK_LATE_PACKET_US 29000u
+#define PLAYBACK_LATE_PACKET_SIZE 76u
+enum { LATE_PACKET_IDLE, LATE_PACKET_ARMED, LATE_PACKET_CAPTURED };
+typedef struct {
+    uint32_t previous_us, previous_epoch, previous_usb_revision, previous_session, previous_rtp;
+    uint32_t prepare_us, encode_start_us, encode_end_us, request_us, callback_us, submitted_us;
+    uint32_t usb_frames, debt_frames, rtp;
+    uint32_t phase_start_us, longest_start_us, longest_us;
+    uint16_t pcm_used, avdtp_cid;
+    uint8_t state, seid, game_phase, adjusting;
+    uint8_t phase, longest_phase;
+    bool previous_valid, bus_watched;
+} playback_late_packet_t;
+
+static inline void playback_late_work_until(playback_late_packet_t *p, uint32_t now) {
+    if (!p->phase || !p->previous_valid) return;
+    uint32_t duration=now-p->phase_start_us, interval=now-p->previous_us;
+    if (duration>interval) duration=interval;
+    if (duration>p->longest_us) {
+        p->longest_us=duration;
+        p->longest_start_us=now-duration;
+        p->longest_phase=p->phase;
+    }
+}
 #define PLAYBACK_TRACE_EVENTS 24u
 #define PLAYBACK_TRACE_SIZE 512u
 typedef struct { uint32_t us, kind, a, b; } playback_trace_event_t;

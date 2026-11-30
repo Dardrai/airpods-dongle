@@ -272,6 +272,40 @@ after a late subscription. The dongle leaves this response window clear before
 sending the captured six-byte `04 00 04 00 0d 00` source read. Subsequent reads
 are at least four seconds apart and require fresh, meaningful PC audio waiting
 for ownership. Source reads and notification subscription do not request ownership.
+When Pro 3 buds name the PC in a solicited NONE reply on a two-host connection,
+Automatic can also resolve a cold PC start from their own proximity advertisements.
+The dongle tracks PC playback and bud advertisements on separate four-second
+clocks. Short gaps in speech can preserve PC playback intent. A full second
+without a fresh PC audio indication expires that intent. Receiving idle bud
+advertisements alone never starts PC audio. The gap between consecutive
+advertisements must stay within 1.5 s. State `04`
+qualifies with the buds out of their case. State `08` also qualified as an idle
+candidate on the two-host Pro 3 bench with both buds worn (wear `0b` or `2b`).
+A change in either byte restarts the four-second series. The two-host `08`
+case still needs a physical incoming and outgoing call test.
+Only Apple type `07`, subtype `01`, length 25 and model `27 20` from a private
+address resolving with the selected pair's IRK qualify. The encrypted case record
+is a different format. At send time, the newest idle report must be at most
+500 ms old, the local NONE reply under 800 ms old, and the PC must still be
+playing. Music (`05`), call (`06`), ringing (`07`), hanging up (`09`), an
+unknown state, or a change in routing scope breaks the idle series. Four seconds
+allows for the observed delay between phone call or stream setup and its first
+busy advertisement. The dongle asks for ownership once. After 250 ms of
+continued idle evidence it can negotiate a single signaling-only Start. The
+attempt expires 800 ms after the ownership request. Media packets and timers
+require positive ownership; there is no peer-directed MEDIA or HIJACK fallback.
+The `r` diagnostic includes the latest matched state, age, idle series length,
+the gap between the last two matched advertisements, and the age of the PC
+playback intent. Its `guard` bitmap reports eligible routing scope (1), fresh
+PC audio (2), active PC intent (4), qualifying bud series (8), and fresh
+solicited local NONE (16).
+The first matched idle sample while PC audio is waiting permits up to ten seconds
+of higher-duty passive scanning, from 30 ms per 300 ms to 50 ms per 60 ms.
+Busy evidence, an audio pause or submitting the claim restores ordinary scanning.
+After a full ten-second burst, a waiting PC can retry after ten seconds of
+ordinary scanning. Background
+scanning still pauses during active Game Mode playback.
+
 If phone audio resumes during Start, a rejected Start or crossed Suspend can
 leave the media channel established in BTstack's OPENED state. On a verified
 unowned standby link, the dongle parks that channel for the next eligible Start.

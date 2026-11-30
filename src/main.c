@@ -421,8 +421,8 @@ typedef struct {
     bool pending;
 } bootsel_request_t;
 
-static bool bootsel_busy(void) {
-    return get_usb_streaming() || usb_mic_requested() || phone_sink_active() || phone_sink_start_pending() ||
+bool dongle_audio_busy(void) {
+    return check_is_streaming() || get_usb_streaming() || usb_mic_requested() || phone_sink_active() || phone_sink_start_pending() ||
         phone_call_active() || aacp_mic_requested() || aacp_mic_active() ||
         dongle_playback_transitioning();
 }
@@ -627,6 +627,8 @@ int main() {
             aacp_mic_requested(), phone_sink_decoder_released());
         if (prepared == MIC_DECODER_FAILED) printf("Microphone decoder unavailable; reopen recording to retry\n");
         aacp_mic_dec_poll();
+        bool measuring = dongle_playback_probe_armed();
+        if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_CONTROL);
         runtime_watch_set(WATCH_CONTROL);
         tinyusb_control_task();
         bt_volume_poll();
@@ -639,16 +641,33 @@ int main() {
         dongle_control_poll();
         runtime_watch_set(WATCH_RPC);
         dongle_rpc_poll();
+        if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_NONE);
         runtime_watch_set(WATCH_FEATURES);
         dongle_features_poll();
         phone_control_poll();
-        if (debug_cdc_take_timing_request()) { ble_diagnostics_task();realtime_metrics_print();phone_sink_report();phone_call_report();bt_volume_report();aacp_routing_report(); }
-        if (!debug_cdc_output_pending() && debug_cdc_take_work_request()) realtime_work_print();
-        if (!debug_cdc_output_pending() && debug_cdc_take_route_request()) aacp_route_history_report();
+        bool timing = debug_cdc_take_timing_request();
+        bool work = !timing && !debug_cdc_output_pending() && debug_cdc_take_work_request();
+        bool route = !timing && !work && !debug_cdc_output_pending() && debug_cdc_take_route_request();
+        if (timing || work || route) {
+            if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_CDC);
+            if (timing) {
+                ble_diagnostics_task();
+                realtime_metrics_print();
+                phone_sink_report();
+                phone_call_report();
+                bt_volume_report();
+                aacp_routing_report();
+            } else if (work) {
+                realtime_work_print();
+            } else {
+                aacp_route_history_report();
+            }
+            if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_NONE);
+        }
         volume_trace_console_poll(&volume_console, now_ms);
         bool enter_bootsel = bootsel_request_poll(&bootsel, now_ms);
         // Snapshot under the Bluetooth lock; USB ingress keeps running in its IRQ.
-        bool fully_idle = !check_is_streaming() && !bootsel_busy() &&
+        bool fully_idle = !dongle_audio_busy() &&
             !decoder.start_pending && !decoder.releasing && !debug_cdc_terminal_connected();
         realtime_metric_record(&bluetooth_main_metric, bluetooth_started, time_us_32(), UINT32_MAX);
         runtime_watch_set(WATCH_UNLOCK);

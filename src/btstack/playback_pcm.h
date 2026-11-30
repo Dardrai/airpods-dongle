@@ -277,10 +277,65 @@ static inline void playback_pcm_render_phase(const playback_resample_t *work,voi
         playback_pcm_store(dst,2*frame+1,right,wide);
     }
 }
+// Groups of four let Cortex-M33 keep both channels' accumulators in registers.
+_Static_assert(PLAYBACK_FILTER_PHASES==128u,"Eight drift phases per FIR row");
+static inline void playback_pcm_render_drift_group(const float *input,const float (*rows)[PLAYBACK_FILTER_TAPS],
+        unsigned phase,bool rising,unsigned count,void *dst,unsigned frame,bool wide) {
+    float blend[4],left[4]={0},right[4]={0};
+    for (unsigned i=0;i<count;++i) blend[i]=(float)(rising?phase+i:phase-i)*0.125f;
+    for (unsigned tap=0;tap<PLAYBACK_FILTER_TAPS;++tap) {
+        float base=rows[0][tap],delta=rows[1][tap]-base;
+        const float *samples=input-2u*tap;
+        for (unsigned i=0;i<count;++i) {
+            float c=base+blend[i]*delta;
+            left[i]+=c*samples[2u*i];
+            right[i]+=c*samples[2u*i+1u];
+        }
+    }
+    for (unsigned i=0;i<count;++i) {
+        playback_pcm_store(dst,2u*(frame+i),left[i],wide);
+        playback_pcm_store(dst,2u*(frame+i)+1u,right[i],wide);
+    }
+}
+// The two steady USB corrections advance or retreat one of 1024 phases per
+// frame. Up to eight consecutive output frames share the same two FIR rows.
+static inline void playback_pcm_render_drift(const playback_resample_t *work,void *dst,bool wide) {
+    const bool rising=work->rate>655360u;
+    unsigned position=work->fraction/640u;
+    for (unsigned frame=0;frame<work->frames;) {
+        unsigned phase=position%1024u, center=PLAYBACK_FILTER_TAPS+position/1024u;
+        if (!phase) {
+            unsigned index=2u*(center-PLAYBACK_FILTER_DELAY);
+            playback_pcm_store(dst,2u*frame,work->samples[index],wide);
+            playback_pcm_store(dst,2u*frame+1u,work->samples[index+1u],wide);
+            ++frame;
+            position+=rising?1025u:1023u;
+            continue;
+        }
+        unsigned bin=phase/8u, offset=phase%8u;
+        unsigned count=rising?8u-offset:offset+1u;
+        if (!rising && !bin) count=offset; // Phase zero uses the exact delayed sample.
+        const float *input=work->samples+2u*center;
+        const float (*rows)[PLAYBACK_FILTER_TAPS]=&playback_filter[0][bin];
+        if (count>=4 && work->frames-frame>=4) {
+            count=4;
+            playback_pcm_render_drift_group(input,rows,offset,rising,4,dst,frame,wide);
+        } else {
+            count=1;
+            playback_pcm_render_drift_group(input,rows,offset,rising,1,dst,frame,wide);
+        }
+        frame+=count;
+        position+=count*(rising?1025u:1023u);
+    }
+}
 static inline void playback_pcm_render_format(const playback_resample_t *work,void *dst,bool wide) {
     const uint32_t denominator=655360u;
     if(work->rate==denominator) {
         playback_pcm_render_phase(work,dst,wide,0,1,1,0);
+        return;
+    }
+    if ((work->rate==denominator+640u || work->rate==denominator-640u) && !(work->fraction%640u)) {
+        playback_pcm_render_drift(work,dst,wide);
         return;
     }
     unsigned filter=work->rate>denominator+denominator/20u?1:0;

@@ -147,6 +147,7 @@ typedef struct {
     int max_media_payload_size;
     unsigned codec_num_frames, codec_storage_count;
     uint32_t time_audio_data_sent, samples_ready, acc_num_missed_samples, send_wait_start;
+    uint16_t usb_trim_credit;
     uint64_t sample_debt;
     bool codec_ready_to_send, streaming;
     btstack_timer_source_t audio_timer;
@@ -809,6 +810,14 @@ static void automatic_return_requires_live_selected_usb_audio(void) {
     atomic_store(&usb_program_stamp,now+1);
     assert(dongle_playback_return_signal(selected_peer,now));
     assert(!dongle_playback_return_signal(selected_peer,now+150));
+    // The routing poll sampled its clock before USB interrupt arrival, even at wrap.
+    now=101;atomic_store(&usb_program_stamp,now+1);
+    assert(dongle_playback_return_signal(selected_peer,100)==102);
+    now=0;atomic_store(&usb_program_stamp,1);
+    assert(dongle_playback_return_signal(selected_peer,UINT32_MAX)==1);
+    now=150;
+    assert(!dongle_playback_return_signal(selected_peer,UINT32_MAX)); // A late poll still rejects stale data.
+    atomic_store(&usb_program_stamp,now+1);
     assert(!dongle_playback_return_signal((uint8_t[6]){0},now));
     call_in_progress=true;assert(!dongle_playback_return_signal(selected_peer,now));call_in_progress=false;
     playback_released=true;assert(!dongle_playback_return_signal(selected_peer,now));playback_released=false;

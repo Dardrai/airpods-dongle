@@ -52,9 +52,12 @@ void ble_scan_set_runtime_pauses(bool usb_suspended, bool mic, bool game_playbac
 // Temporary A/B test only; automatically resumes within two minutes.
 void ble_scan_diagnostic_pause(bool paused);
 void ble_scan_get_stats(ble_scan_stats_t *stats);
+bool ble_scan_observing(void);
+void ble_scan_cold_window(bool wanted);
 void ble_scan_snapshot(ble_scan_snapshot_t *snapshot);
 // Borrow each cache entry under the Bluetooth lock; avoid copying the whole cache.
 void ble_scan_visit(void (*visit)(const ble_scan_report_t *,unsigned,void *),void *context);
 bool ble_scan_report_has_type(const ble_scan_report_t *report, uint8_t type);
+void dongle_bud_proximity_report(const ble_scan_report_t *report);
 
 #endif

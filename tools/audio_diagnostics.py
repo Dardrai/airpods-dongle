@@ -238,7 +238,7 @@ TRACE_STATS = ('usb_packets', 'usb_frames', 'usb_gap_max_us', 'usb_bad_packets',
                'ble_scan_requested', 'usb_alternate_setting', 'encode_unit_max_us')
 TRACE_EVENTS = {1: 'drop', 2: 'zero_fill', 3: 'timer_late', 4: 'send_wait',
                 5: 'timeline_recovery', 6: 'controller_flush', 7: 'usb_error',
-                8: 'format', 9: 'game', 10: 'airpods_credit_gap'}
+                8: 'format', 9: 'game', 10: 'airpods_credit_gap', 11: 'usb_eld_gap'}
 
 
 def decode_trace(data):
@@ -260,12 +260,38 @@ def decode_trace(data):
         event = dict(time_us_wrapped=us, kind=TRACE_EVENTS.get(kind, kind), a=a, b=b)
         if kind == 10:
             event.update(gap_ms=a, completed_acl_packets=b)
+        elif kind == 11:
+            event.update(send_gap_us=a, rtp_timestamp=b)
         result['events'].append(event)
     return result
 
 
+def decode_late_packet(data):
+    if len(data) != 76 or data[0] != 1 or data[1] > 2:
+        raise RuntimeError('Unsupported late-packet snapshot')
+    state = ('idle', 'armed', 'captured')[data[1]]
+    if state != 'captured':
+        return {'state': state}
+    bus = data[52]
+    if bus not in (0, 1, 3) or data[64] > 2:
+        raise RuntimeError('Invalid late-packet flags')
+    names = ('previous_submission', 'prepare', 'encode_start', 'encode_finish',
+             'first_send_request', 'successful_send_entry', 'successful_submission')
+    times = dict(zip(names, struct.unpack_from('<7I', data, 12)))
+    times['bus_accepted'] = struct.unpack_from('<I', data, 56)[0] if bus & 1 else None
+    times['bus_committed'] = struct.unpack_from('<I', data, 60)[0] if bus & 2 else None
+    work_start, work_us = struct.unpack_from('<II', data, 68)
+    ingress, debt, occupancy = struct.unpack_from('<III', data, 40)
+    return dict(state=state, game_phase=data[2], adjusting=bool(data[3]), local_seid=data[6],
+                avdtp_cid=struct.unpack_from('<H', data, 4)[0], rtp_timestamp=struct.unpack_from('<I', data, 8)[0],
+                send_gap_us=(times['successful_submission'] - times['previous_submission']) & 0xFFFFFFFF,
+                time_us_wrapped=times, usb_ingress_frames=ingress, debt_at_prepare_frames=debt,
+                pcm_at_prepare_frames=occupancy, longest_work=('none', 'control', 'cdc')[data[64]],
+                longest_work_start_us=work_start if data[64] else None, longest_work_us=work_us)
+
+
 def _transaction(device, payload):
-    read = len(payload) == 1 and payload[0] in (5, 9, 11, 13, 15, 19)
+    read = (len(payload) == 1 and payload[0] in (5, 9, 11, 13, 15, 19)) or payload in (b'\x0b\x01', b'\x0b\x02')
     profile = len(payload) == 2 and payload[0] in (4, 12, 14, 18) and payload[1] in (0, 1)
     if not (read or profile):
         raise ValueError('Only diagnostic reads and explicit audio profiling controls are allowed')
@@ -434,6 +460,9 @@ def sample(device, trace=True, inspect=False, phone=False, radio=False):
     result = dict(time=time.time(), game_requested=bool(audio[12]), game_phase=audio[13],
                   audio_flags=audio[15], delay_tenths_ms=struct.unpack_from('<H', audio, 16)[0],
                   performance=dict(zip(names, struct.unpack_from('<15I', perf, 4))))
+    for name in ('heap_allocated', 'heap_remaining', 'heap_arena'):
+        if result['performance'][name] == 0xffffffff:
+            result['performance'][name] = None
     if trace:
         try:
             result['trace'] = decode_trace(feature(device, 11))
@@ -458,6 +487,8 @@ def main():
     parser.add_argument('--inspect', action='store_true', help='Include signal levels and the latest submitted AAC-ELD frame')
     parser.add_argument('--phone', action='store_true', help='Include phone input queue and decoder counters')
     parser.add_argument('--radio', action='store_true', help='Only cached radio and adaptive-bitrate readings, every two seconds')
+    parser.add_argument('--late-packet', choices=('arm', 'read'),
+                        help='Arm or read the first late single-unit USB AAC-ELD packet, then exit')
     args = parser.parse_args()
     if not 1 <= args.seconds <= 1800:
         parser.error('--seconds must be 1..1800')
@@ -465,10 +496,16 @@ def main():
         parser.error('--legacy cannot be combined with --inspect or --phone')
     if args.radio and (args.legacy or args.inspect or args.phone):
         parser.error('--radio is a separate lightweight capture')
+    if args.late_packet and (args.legacy or args.inspect or args.phone or args.radio):
+        parser.error('--late-packet is a separate one-shot request')
     output = open(args.output, 'x', encoding='utf-8') if args.output else sys.stdout
     device = Hid(args.serial)
     inspecting=False
     try:
+        if args.late_packet:
+            selector = 2 if args.late_packet == 'arm' else 1
+            print(json.dumps(decode_late_packet(_transaction(device, bytes((11, selector))))), file=output)
+            return
         if args.inspect:
             _transaction(device,bytes((14,1)));inspecting=True
         renewed=time.monotonic()

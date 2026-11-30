@@ -50,7 +50,7 @@ request, staged and committed exactly like ATT/AACP requests. Its first byte is:
 | 8: stop nearby finder | none | empty |
 | 9: audio profile status | none | profile status below |
 | 10: settings workflow lease | action u8, token u32 | acquire: version u8=1, token u32; renew/release: empty |
-| 11: audio trace | none | read-only 512-byte version-1 snapshot; see audio continuity document |
+| 11: audio trace | none, or USB selector 1 (read) or 2 (arm) | 512-byte version-1 event history by default. USB selectors return the 76-byte late-packet snapshot described in [Audio continuity](AUDIO-CONTINUITY.md#single-late-usb-packet). |
 | 12: diagnostic BLE scan policy | enabled u8 (0/1) | empty; disabling expires after 120 seconds |
 | 15: phone input counters | none | read-only queue/decoder snapshot: v1 52 bytes, v2 64 bytes |
 | 16: physical volume snapshot | none | 24-byte version-1 status; capability 128 |
@@ -514,7 +514,9 @@ microphone 2, phone connected 4, AACP ready 8). The remaining fields are u32:
 
 Counters accumulate from boot and wrap modulo u32. Heap remaining is linked
 heap capacity minus allocator-reported allocated bytes; it is not a stack or
-fragmentation measurement. `FFFFFFFF` means unavailable where defined.
+fragmentation measurement. During playback, microphone activity or a route transition,
+allocated bytes, remaining bytes and allocator arena report `FFFFFFFF` (unavailable).
+Read them again when audio is idle. Linked capacity and audio counters remain available.
 Snapshot reads never run a hardware self-check or acquire audio.
 
 Feature 11 adds USB ingress, source discontinuities, packet timing, controller

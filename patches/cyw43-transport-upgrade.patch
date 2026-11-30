@@ -1,0 +1,130 @@
+diff --git a/src/rp2_common/pico_cyw43_driver/btstack_hci_transport_cyw43.c b/src/rp2_common/pico_cyw43_driver/btstack_hci_transport_cyw43.c
+index fd2ba3f..83ee315 100644
+--- a/src/rp2_common/pico_cyw43_driver/btstack_hci_transport_cyw43.c
++++ b/src/rp2_common/pico_cyw43_driver/btstack_hci_transport_cyw43.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "pico.h"
++#include "pico/time.h"
+ #include <string.h>
+ #include "cyw43.h"
+ #include "btstack_config.h"
+@@ -58,6 +59,8 @@ static btstack_data_source_t transport_data_source;
+ static bool hci_transport_ready;
+ static uint8_t *pending_packet;
+ static uint32_t pending_size, pending_since;
++static uint32_t pending_us, watched_accept_us, watched_commit_us;
++static bool watching_commit, watched_committed;
+ static btstack_timer_source_t retry_timer;
+ static bool retry_armed;
+ static hci_transport_cyw43_stats_t transport_stats;
+@@ -66,6 +69,34 @@ static void counter_inc(uint32_t *value) {
+     if (*value != UINT32_MAX) ++*value;
+ }
+ 
++void hci_transport_cyw43_forget_rtp(void) {
++    CYW43_THREAD_LOCK_CHECK
++    watching_commit = watched_committed = false;
++    watched_accept_us = watched_commit_us = 0;
++}
++
++bool hci_transport_cyw43_watch_rtp(const uint8_t *acl, uint32_t timestamp, uint16_t rtp_size) {
++    CYW43_THREAD_LOCK_CHECK
++    hci_transport_cyw43_forget_rtp();
++    // BTstack uses the same backing buffer for commands, ACL fragments and RTP.
++    if (!pending_packet || acl != pending_packet + CYW43_PACKET_HEADER_SIZE ||
++        pending_packet[3] != HCI_ACL_DATA_PACKET || rtp_size < 12 ||
++        pending_size != (uint32_t)rtp_size + 8 + CYW43_PACKET_HEADER_SIZE ||
++        (acl[1] & 0x30) == 0x10 || little_endian_read_16(acl, 2) != rtp_size + 4u ||
++        little_endian_read_16(acl, 4) != rtp_size || acl[8] != 0x80 || (acl[9] & 0x7f) != 0x60 ||
++        big_endian_read_32(acl, 12) != timestamp) return false;
++    watched_accept_us = pending_us;
++    watching_commit = true;
++    return true;
++}
++
++bool hci_transport_cyw43_rtp_times(uint32_t *accepted_us, uint32_t *committed_us) {
++    CYW43_THREAD_LOCK_CHECK
++    *accepted_us = watched_accept_us;
++    *committed_us = watched_commit_us;
++    return watched_committed;
++}
++
+ static void hci_transport_retry(btstack_timer_source_t *timer) {
+     (void) timer;
+     retry_armed = false;
+@@ -135,6 +166,7 @@ static int hci_transport_cyw43_close(void) {
+     hci_transport_ready = false;
+     hci_transport_cancel_retry();
+     if (pending_packet) counter_inc(&transport_stats.cancelled);
++    watching_commit = false;
+     pending_packet = NULL;
+ 
+     return 0;
+@@ -158,6 +190,7 @@ static int hci_transport_cyw43_send_packet(uint8_t packet_type, uint8_t *packet,
+     pending_size = (uint32_t)size + CYW43_PACKET_HEADER_SIZE;
+     pending_packet[3] = packet_type;
+     pending_since = btstack_run_loop_get_time_ms();
++    pending_us = time_us_32();
+     counter_inc(&transport_stats.accepted);
+     btstack_run_loop_poll_data_sources_from_irq();
+     return 0;
+@@ -187,6 +220,11 @@ static void hci_transport_cyw43_try_send(void) {
+     uint32_t elapsed = btstack_run_loop_get_time_ms() - pending_since;
+     if (elapsed > transport_stats.max_pending_ms) transport_stats.max_pending_ms = elapsed;
+     counter_inc(&transport_stats.committed);
++    if (watching_commit) {
++        watched_commit_us = time_us_32();
++        watched_committed = true;
++        watching_commit = false;
++    }
+     pending_packet = NULL;
+     hci_transport_cancel_retry();
+     // The callback may immediately submit another packet or close the transport.
+@@ -218,6 +256,7 @@ static void hci_transport_cyw43_process(void) {
+     if (!hci_transport_ready) return;
+     uint32_t len = 0;
+     bool has_work;
++    bool attempted_send = false;
+ #ifdef PICO_BTSTACK_CYW43_MAX_HCI_PROCESS_LOOP_COUNT
+     uint32_t loop_count = 0;
+ #endif
+@@ -231,14 +270,20 @@ static void hci_transport_cyw43_process(void) {
+         } else {
+             has_work = false;
+         }
++        // Give queued output a turn after servicing incoming link events, even during an RX burst.
++        if (pending_packet && !attempted_send) {
++            attempted_send = true;
++            hci_transport_cyw43_try_send();
++            if (!hci_transport_ready) return;
++        }
+ // PICO_CONFIG: PICO_BTSTACK_CYW43_MAX_HCI_PROCESS_LOOP_COUNT, limit the max number of iterations of the hci processing loop, type=int, advanced=true, group=pico_btstack
+ #ifdef PICO_BTSTACK_CYW43_MAX_HCI_PROCESS_LOOP_COUNT
+         if (++loop_count >= PICO_BTSTACK_CYW43_MAX_HCI_PROCESS_LOOP_COUNT) {
++            if (has_work) btstack_run_loop_poll_data_sources_from_irq();
+             break;
+         }
+ #endif
+     } while (has_work);
+-    hci_transport_cyw43_try_send();
+ }
+ 
+ // This is called from cyw43_poll_func.
+diff --git a/src/rp2_common/pico_cyw43_driver/include/pico/btstack_hci_transport_cyw43.h b/src/rp2_common/pico_cyw43_driver/include/pico/btstack_hci_transport_cyw43.h
+index 1d4bdc5..2a82215 100644
+--- a/src/rp2_common/pico_cyw43_driver/include/pico/btstack_hci_transport_cyw43.h
++++ b/src/rp2_common/pico_cyw43_driver/include/pico/btstack_hci_transport_cyw43.h
+@@ -36,6 +36,11 @@ typedef struct {
+ } hci_transport_cyw43_stats_t;
+ void hci_transport_cyw43_get_stats(hci_transport_cyw43_stats_t *stats);
+ 
++// Call under the CYW43 lock immediately after successful RTP submission. Only a
++// matching complete pending packet is observable. Committed means written to the shared bus.
++bool hci_transport_cyw43_watch_rtp(const uint8_t *acl_packet, uint32_t timestamp, uint16_t rtp_size);
++bool hci_transport_cyw43_rtp_times(uint32_t *accepted_us, uint32_t *committed_us);
++void hci_transport_cyw43_forget_rtp(void);
+ 
+ #ifdef __cplusplus
+ }

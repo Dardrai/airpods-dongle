@@ -208,6 +208,17 @@ static struct {
     uint32_t since, own_sent;
 } routing;
 static uint32_t routing_revision = 1, routing_nonce;
+// An outgoing call may advertise idle briefly before the first ringing report.
+#define BUD_IDLE_MS 4000u
+#define BUD_GAP_MS 1500u
+#define BUD_FRESH_MS 500u
+#define PC_QUIET_MS 1000u
+static struct {
+    bool seen, collecting, local_none, claiming, attempted, unlisted_busy, pc_active;
+    uint8_t state, wear;
+    uint16_t gap_ms;
+    uint32_t first, last, count, none_at, pc_since, pc_last;
+} bud_activity;
 // Only routing changes are recorded. Formatting happens on a dedicated CDC read.
 static struct route_event {uint32_t ms; char kind; uint8_t a,b;} route_events[8];
 static uint32_t route_sequence;
@@ -237,6 +248,7 @@ static void control_reset(void) {
     head_motion_reset();
 #endif
     ++control_session;
+    memset(&bud_activity,0,sizeof(bud_activity));
     route_event('e',0,0);
     dongle_readback_clear(&control_readback);
     settings_reset(&settings);
@@ -448,6 +460,8 @@ static bool aacp_startup_enqueue(bool legacy) {
 }
 
 static void routing_cancel(void) {
+    bool cold=bud_activity.claiming;
+    bud_activity.collecting=bud_activity.local_none=bud_activity.claiming=false;
     unsigned kept = 0;
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
         aacp_pkt_t packet = aacp_tx_queue[(aacp_tx_head + i) % AACP_TX_QUEUE_LEN];
@@ -456,7 +470,7 @@ static void routing_cancel(void) {
     }
     aacp_tx_count = (uint8_t)kept;
     routing.pending = routing.queued = routing.confirmed = false;
-    if (routing.remote == REMOTE_RETURNING) routing.remote = REMOTE_CONSUMED;
+    if (routing.remote == REMOTE_RETURNING) routing.remote = cold ? REMOTE_UNKNOWN : REMOTE_CONSUMED;
     routing.stage = 0;
 }
 
@@ -485,6 +499,7 @@ static bool routing_request_takeover(const uint8_t peer[6],bool automatic) {
     if (routing.pending && !aacp_takeover_pending(routing.peer)) routing_cancel();
     if (routing.pending && memcmp(peer, routing.peer, 6)) return false;
     source_read.awaiting=source_read.directed=source_read.busy_seen=false;
+    bud_activity.claiming=false;
     routing.remote = automatic ? REMOTE_RETURNING : REMOTE_CONSUMED;
     if (!++routing_revision) ++routing_revision;
     routing_nonce=0; routing_action=0;
@@ -504,10 +519,53 @@ static bool routing_request_takeover(const uint8_t peer[6],bool automatic) {
 }
 bool aacp_takeover_request(const uint8_t peer[6]) { return routing_request_takeover(peer,false); }
 
+bool aacp_bud_activity_wanted(void) {
+    return routing.topology==TOPO_BOTH && !aacp_audio_owned() && aacp_control_ready();
+}
+
+static bool cold_scope(void) {
+    return aacp_bud_activity_wanted() && ble_scan_observing() && !foreign_call && !bud_activity.unlisted_busy &&
+           (bud_activity.claiming || (!routing.pending && !bud_activity.attempted && routing.remote==REMOTE_UNKNOWN)) &&
+           dongle_playback_auto_standby(aacp_addr);
+}
+static bool cold_waiting(uint32_t now) {
+    return cold_scope() && dongle_playback_return_signal(aacp_addr,now);
+}
+
+void aacp_bud_activity(uint8_t connection,uint8_t wear) {
+    uint32_t now=btstack_run_loop_get_time_ms();
+    // Only newly received packets count. A reread of the scan cache never extends this window.
+    // The paired Pro 3 also advertises 08 with two hosts paused and both buds worn.
+    bool idle=((connection==4 && !(wear&0x44)) ||
+               (connection==8 && (wear==0x0b || wear==0x2b))) && cold_scope();
+    uint32_t gap=bud_activity.seen ? now-bud_activity.last : 0;
+    bud_activity.gap_ms=(uint16_t)(gap>UINT16_MAX ? UINT16_MAX : gap);
+    bool continuous=bud_activity.collecting && bud_activity.state==connection &&
+                    bud_activity.wear==wear && gap<=BUD_GAP_MS;
+    if (idle && !continuous) bud_activity.first=now;
+    bud_activity.collecting=idle;
+    bud_activity.state=connection;bud_activity.wear=wear;bud_activity.seen=true;
+    bud_activity.last=now;++bud_activity.count;
+    if (bud_activity.claiming && (!idle || !continuous)) routing_cancel();
+}
+
+static bool cold_proven(uint32_t now) {
+    return bud_activity.pc_active && now-bud_activity.pc_since>=BUD_IDLE_MS &&
+           bud_activity.collecting && bud_activity.last-bud_activity.first>=BUD_IDLE_MS &&
+           now-bud_activity.last<=BUD_FRESH_MS && bud_activity.local_none &&
+           now-bud_activity.none_at<SOURCE_REPLY_MS && cold_waiting(now);
+}
+
 bool aacp_takeover_pending(const uint8_t peer[6]) {
-    return peer && routing.pending && !(foreign_call && !memcmp(peer,aacp_addr,6)) && !memcmp(peer, routing.peer, 6) &&
-           (routing.remote != REMOTE_RETURNING || dongle_playback_return_signal(peer, btstack_run_loop_get_time_ms())) &&
-           (uint32_t)(btstack_run_loop_get_time_ms() - routing.since) < AACP_TAKEOVER_MS;
+    uint32_t now=btstack_run_loop_get_time_ms();
+    if (!peer || !routing.pending || (foreign_call && !memcmp(peer,aacp_addr,6)) || memcmp(peer,routing.peer,6) ||
+        now-routing.since>=AACP_TAKEOVER_MS) return false;
+    if (bud_activity.claiming) {
+        if (!routing.stage) return cold_proven(now);
+        return cold_waiting(now) && bud_activity.collecting && now-bud_activity.last<=BUD_GAP_MS &&
+               now-routing.own_sent<SOURCE_REPLY_MS && (routing.stage!=3 || routing.confirmed || cold_proven(now));
+    }
+    return routing.remote!=REMOTE_RETURNING || dongle_playback_return_signal(peer,now);
 }
 
 aacp_routing_state_t aacp_routing_state(void) {
@@ -555,6 +613,24 @@ static void routing_source_poll(uint32_t now) {
 }
 static void routing_poll(uint32_t now) {
     routing_source_poll(now);
+    if (bud_activity.attempted && !dongle_playback_return_signal(aacp_addr,now)) bud_activity.attempted=false;
+    bool scope=cold_scope();
+    bool playing=scope && dongle_playback_return_signal(aacp_addr,now);
+    if (playing) {
+        if (!bud_activity.pc_active || now-bud_activity.pc_last>=PC_QUIET_MS) bud_activity.pc_since=now;
+        bud_activity.pc_active=true;
+        bud_activity.pc_last=now;
+    } else if (!scope || now-bud_activity.pc_last>=PC_QUIET_MS) bud_activity.pc_active=false;
+    if (!scope)
+        bud_activity.collecting=bud_activity.local_none=false;
+    ble_scan_cold_window(playing && bud_activity.collecting && !bud_activity.claiming);
+    if (bud_activity.claiming && !aacp_takeover_pending(aacp_addr)) routing_cancel();
+    if (!routing.pending && cold_proven(now) && routing_request_takeover(aacp_addr,true)) {
+        ble_scan_cold_window(false);
+        bud_activity.claiming=bud_activity.attempted=true;
+        routing.relinquished=true; // A late grant after this short-lived request is not an acquisition.
+        ++routing.automatic_returns;
+    }
     if (routing.remote == REMOTE_IDLE && !routing.pending && !aacp_audio_owned() &&
         aacp_control_ready() && !memcmp(routing.peer, aacp_addr, 6)) {
         uint32_t signal = dongle_playback_return_signal(aacp_addr, now);
@@ -579,13 +655,18 @@ static void routing_poll(uint32_t now) {
     if (routing.remote==REMOTE_RETURNING && routing.pending && routing.stage && routing.stage<3) {
         if (routing.confirmed) routing.stage=3;
         else if (now-routing.own_sent<250u) return;
+        else if (bud_activity.claiming) {
+            if (!cold_proven(now)) return;
+            routing.stage=3; // Permit one signaling Start, without a peer-directed media or hijack message.
+        }
     }
     if (routing.pending && routing.stage >= 3) {
         if (routing.confirmed || aacp_audio_owned()) {
-            routing.pending = routing.relinquished = false;
+            if (routing.remote == REMOTE_RETURNING || (routing.relinquished && routing.have_other))
+                dongle_playback_handoff_returned();
+            routing.pending = routing.relinquished = bud_activity.claiming = bud_activity.attempted = false;
             if (routing.remote == REMOTE_RETURNING) {
                 routing.remote = REMOTE_CONSUMED;
-                dongle_playback_automatic_returned();
             }
             bool already_owned = aacp_audio_owned();
             routing_authority(true);
@@ -616,6 +697,7 @@ static void routing_poll(uint32_t now) {
 }
 
 static void routing_remote_changed(enum remote_playback remote) {
+    bud_activity.collecting=bud_activity.local_none=false;
     if (routing.remote == REMOTE_RETURNING) routing_cancel();
     if (remote == REMOTE_IDLE && routing.remote != REMOTE_IDLE)
         routing.idle_since = btstack_run_loop_get_time_ms();
@@ -642,6 +724,7 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
             if (routing.pending) routing.confirmed = routing.stage != 0;
             else if (!routing.relinquished) routing_authority(true);
         } else {
+            if (bud_activity.claiming) routing_cancel();
             // Current owner reports can lag the explicit OWN/MEDIA/HIJACK sequence.
             if (routing.pending && !aacp_takeover_pending(routing.peer)) routing_cancel();
             routing.confirmed = false;
@@ -653,7 +736,7 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         bool changed = memcmp(other, routing.other, 6) != 0;
         bool peer_left = sole && routing_peer_listed() &&
             (routing.remote == REMOTE_ACTIVE || routing.remote == REMOTE_IDLE || routing.remote == REMOTE_HANDOFF);
-        bool sole_claim = sole && routing.pending && routing.stage;
+        bool sole_claim = sole && routing.pending && routing.stage && !bud_activity.claiming;
         if (changed && routing.have_other && routing.pending) {
             if (!sole_claim && !aacp_audio_owned()) routing.relinquished = true;
             routing_cancel(); // Drop any packet still addressed to the vanished/replaced host.
@@ -668,8 +751,13 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         route_event('d',packet[8],local_member);
         // A controls-only dongle need not be listed as an audio host. In that
         // case only an observed source transition on this named peer can qualify idle.
+        enum route_topology previous=routing.topology;
         routing.topology = sole ? TOPO_LOCAL : packet[8] == 2 ? TOPO_BOTH :
             packet[8] == 1 && routing.have_other ? TOPO_FOREIGN_ONLY : TOPO_UNKNOWN;
+        if (previous!=routing.topology || changed) {
+            bud_activity.collecting=bud_activity.local_none=false;
+            if (bud_activity.claiming) routing_cancel();
+        }
         if (peer_left || (sole && routing.relinquished && routing.remote == REMOTE_UNKNOWN))
             routing_remote_changed(REMOTE_IDLE);
         else if (changed || routing.topology==TOPO_UNKNOWN) routing_remote_changed(REMOTE_UNKNOWN);
@@ -683,6 +771,7 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         bool anonymous = !memcmp(source, (uint8_t[6]){0}, 6);
         uint8_t source_class=anonymous ? SOURCE_ANONYMOUS : from_local ? SOURCE_LOCAL :
             from_other ? SOURCE_PEER : aacp_route_address_valid(source) ? SOURCE_OTHER : SOURCE_INVALID;
+        if (type) bud_activity.unlisted_busy=source_class==SOURCE_OTHER;
         route_event('s',type,source_class);
         bool fresh=routing_source_fresh(btstack_run_loop_get_time_ms());
         if (!type && fresh && source_read.busy_seen) return; // A late reply cannot end a newer call or stream.
@@ -696,6 +785,9 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         if (fresh && source_read.awaiting) {
             source_read.awaiting=false;
             if (source_read.count) source_read.reply_class=source_class;
+            if (source_read.count && from_local && !type && cold_waiting(btstack_run_loop_get_time_ms())) {
+                bud_activity.local_none=true;bud_activity.none_at=btstack_run_loop_get_time_ms();
+            }
             if ((type || source_read.count) &&
                 (from_other || (!from_local && aacp_route_address_valid(source) && routing.topology==TOPO_UNKNOWN)) &&
                 (!foreign_call || type || !memcmp(source,routing.call_host,6))) {
@@ -779,6 +871,15 @@ void aacp_route_history_report(void) {
         printf("%s%lu:%c:%u:%u",i?",":"",(unsigned long)event->ms,event->kind,event->a,event->b);
     }
     printf("\n");
+    uint32_t now=btstack_run_loop_get_time_ms();
+    unsigned guard=cold_scope() | (!!dongle_playback_return_signal(aacp_addr,now)<<1) |
+        (bud_activity.pc_active<<2) | (bud_activity.collecting<<3) |
+        ((bud_activity.local_none && now-bud_activity.none_at<SOURCE_REPLY_MS)<<4);
+    printf("[PROX] count=%lu state=%u wear=%u age_ms=%lu idle_span_ms=%lu cold=%u gap_ms=%u pc_ms=%lu guard=%u\n",
+        (unsigned long)bud_activity.count,bud_activity.seen?bud_activity.state:255,bud_activity.wear,
+        (unsigned long)(bud_activity.seen ? now-bud_activity.last : UINT32_MAX),
+        (unsigned long)(bud_activity.collecting ? bud_activity.last-bud_activity.first : 0), bud_activity.claiming,
+        bud_activity.gap_ms,(unsigned long)(bud_activity.pc_active ? now-bud_activity.pc_since : 0),guard);
 }
 bool aacp_control_ready(void) { return aacp_connected && aacp_got_control && aacp_init_sent; }
 bool aacp_secure_control_peer(const uint8_t addr[6]) {
@@ -825,6 +926,8 @@ bool aacp_pair_case_key(uint8_t address[6], uint8_t key[16]) {
     return true;
 }
 static void pair_keys_report(const uint8_t *p, uint16_t n) {
+    if (bud_activity.claiming) routing_cancel();
+    bud_activity.seen=bud_activity.collecting=bud_activity.local_none=false;
     pair_irk_known=false;
     memset(pair_irk,0,sizeof(pair_irk));
     memset(pair_advertising_key,0,sizeof(pair_advertising_key));
@@ -1150,7 +1253,7 @@ static void aacp_handle_can_send_now(void) {
         return;
     }
     if (p.data==routing.tx && !aacp_takeover_pending(aacp_addr)) {
-        bool pc_paused = routing.remote == REMOTE_RETURNING && now-routing.since<AACP_TAKEOVER_MS &&
+        bool pc_paused = !bud_activity.claiming && routing.remote == REMOTE_RETURNING && now-routing.since<AACP_TAKEOVER_MS &&
             !dongle_playback_return_signal(aacp_addr,now);
         if (!aacp_audio_owned()) routing.relinquished=true;
         routing_cancel();

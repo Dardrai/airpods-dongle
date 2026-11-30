@@ -189,7 +189,7 @@
     {"name": "stop_nearby_finder", "value": 8, "request_size": 1},
     {"name": "read_audio_profile", "value": 9, "request_size": 1},
     {"name": "settings_workflow_lease", "value": 10, "request_size": 6},
-    {"name": "read_audio_trace", "value": 11, "request_size": 1},
+    {"name": "read_audio_trace", "value": 11, "request_size": [1, 2]},
     {"name": "set_diagnostic_ble_scan", "value": 12, "request_size": 2},
     {"name": "read_aac_eld_inspection", "value": 13, "request_size": 1},
     {"name": "enable_aac_eld_inspection", "value": 14, "request_size": 2},

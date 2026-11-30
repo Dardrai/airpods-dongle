@@ -258,7 +258,7 @@ see [AAC-ELD bandwidth and precision](../aac-eld-apple.md#encoder-bandwidth-and-
 
 ## Trace protocol
 
-Report-3 typed feature 11 returns exactly 512 bytes. All integers are little-endian.
+Report-3 typed feature 11 without a selector returns exactly 512 bytes. All integers are little-endian.
 It does not reset counters, drain event history or alter playback. Features 5
 and 9 retain their existing layouts. The response fits the existing 512-byte RPC
 storage and uses normal 42-byte paging; command 10 remains the settings lease.
@@ -297,6 +297,47 @@ measurement can establish when the corresponding audio was delivered.
 Microseconds and counters wrap
 modulo u32. History retains the last 24 events across serial wrap. No audio
 payloads, Bluetooth keys or personal profiles are exported.
+
+### Single late USB packet
+
+To measure uninterrupted PC playback, arm the probe just before the passage.
+Read it afterward, ideally after pausing. Neither command starts an audio stream.
+
+```shell
+python tools/audio_diagnostics.py --serial SERIAL --late-packet arm
+python tools/audio_diagnostics.py --serial SERIAL --late-packet read
+```
+
+The Pico retains the first interval of at least 29,000 µs between consecutive
+single-unit USB AAC-ELD packets in the same encoder, USB and AirPods session.
+It adds event 11 (gap µs, RTP timestamp) to the usual ring. The separate snapshot
+survives ring rollover, suspend and repeated reads until rearmed or rebooted.
+The first eligible submission after arming or a stream change establishes the
+baseline. Each control or CDC duration covers a single uninterrupted visit to
+the instrumented group, clipped to the interval between submissions.
+
+Feature 11 with one selector byte returns a 76-byte snapshot on USB only.
+Selector 1 reads it, selector 2 rearms it. The one-byte feature request still
+returns the existing 512-byte event history. All counters and microsecond
+timestamps wrap as unsigned 32-bit integers.
+
+| Offset | Contents |
+| --- | --- |
+| 0..3 | Version 1, state (0 idle, 1 armed, 2 captured), Game Mode phase, clock adjustment running |
+| 4..7 | Little-endian AVDTP CID, local SEID, reserved |
+| 8 | Submitted RTP timestamp |
+| 12..36 | Seven timestamps: previous successful submission, PCM preparation start, encoder start, encoder return, first send request, successful send call entry, successful send return |
+| 40..48 | USB input frames received, scheduling debt and PCM queue occupancy, sampled at preparation (all in stereo frames) |
+| 52..55 | Bit 0 identifies a matching controller-facing packet and makes the acceptance timestamp valid. Bit 1 makes the commit timestamp valid. Remaining bits and bytes reserved |
+| 56, 60 | Controller-facing bus acceptance and commit timestamps. Reading later can reveal an asynchronous commit |
+| 64..67 | Longest overlapping group (0 none, 1 control/HID, 2 serial diagnostics) and three reserved bytes |
+| 68, 72 | Clipped group start and duration in microseconds |
+
+Failed requests retained for retry are included between the first send request
+and the successful call. A successful submission measures Bluetooth stack
+acceptance. A matching bus commit measures transfer to the radio. Neither
+timestamp measures playback at the ear. A missing bus match leaves these
+fields unavailable. Idle and armed replies have no captured timing fields.
 
 Typed feature 12 takes `enabled` 0/1 and returns empty. Zero pauses background
 BLE scans for at most 120 seconds. One clears only that diagnostic pause. Normal

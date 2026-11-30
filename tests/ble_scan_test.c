@@ -9,8 +9,10 @@ _Static_assert(sizeof(ble_scan_report_t) <= 56, "Keep advertisements without red
 _Static_assert(sizeof(ble_scan_stats_t) <= 28, "Aggregate diagnostics must not copy report payloads");
 
 static unsigned registrations, starts, stops, params, duplicate_calls;
+static uint16_t scan_window;
 static uint32_t now;
 static bool supports_le;
+void dongle_bud_proximity_report(const ble_scan_report_t *r) {(void)r;}
 static btstack_packet_callback_registration_t *callback;
 
 void hci_add_event_handler(btstack_packet_callback_registration_t *registration) {
@@ -18,7 +20,8 @@ void hci_add_event_handler(btstack_packet_callback_registration_t *registration)
     callback = registration;
 }
 void gap_set_scan_params(uint8_t type, uint16_t interval, uint16_t window, uint8_t policy) {
-    assert(type == 0 && interval == 480 && window == 48 && policy == 0);
+    assert(type == 0 && ((interval==480 && window==48) || (interval==96 && window==80)) && policy == 0);
+    scan_window=window;
     params++;
 }
 void gap_set_scan_duplicate_filter(bool enabled) { assert(!enabled); duplicate_calls++; }
@@ -30,6 +33,7 @@ uint32_t btstack_run_loop_get_time_ms(void) { return now; }
 static void reset(void) {
     memset(&scan_state, 0, sizeof(scan_state));
     scan_initialized = false;
+    cold_window=cold_window_used=false;
     uptime_ms = 0;
     registrations = starts = stops = params = duplicate_calls = now = 0;
     supports_le = true;
@@ -96,6 +100,24 @@ static void lifecycle(void) {
     supports_le = true;
     ble_scan_controller_ready(true);
     assert(starts == 4 && scan_state.stats.scan_requested && scan_state.stats.le_supported);
+}
+
+static void cold_start_scan(void) {
+    reset();unsigned initial=params;
+    ble_scan_cold_window(true);ble_scan_cold_window(true);
+    assert(params==initial+1 && scan_window==80 && starts==1 && !stops);
+    now+=10000;ble_scan_cold_window(true);ble_scan_cold_window(true);
+    assert(params==initial+2 && scan_window==48 && starts==1 && !stops);
+    now+=9999;ble_scan_cold_window(false);ble_scan_cold_window(true);
+    assert(params==initial+2 && scan_window==48);
+    now++;ble_scan_cold_window(true);assert(params==initial+3 && scan_window==80);
+    ble_scan_set_runtime_pauses(false,false,true);assert(!ble_scan_observing());
+    ble_scan_cold_window(true);assert(!cold_window && stops==1 && starts==1);
+    ble_scan_set_runtime_pauses(false,false,false);ble_scan_cold_window(true);
+    assert(scan_window==48 && starts==2 && !cold_window);
+    now+=10000;ble_scan_cold_window(false);ble_scan_cold_window(true);assert(scan_window==80);
+    ble_scan_cold_window(false);
+    assert(scan_window==48 && !cold_window);
 }
 
 static void game_pause_respects_other_scan_users(void) {
@@ -242,6 +264,7 @@ static void bounded_cache_and_wrap(void) {
 
 int main(void) {
     lifecycle();
+    cold_start_scan();
     game_pause_respects_other_scan_users();
     retain_exact_reports();
     reject_malformed();

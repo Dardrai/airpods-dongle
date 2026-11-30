@@ -8,9 +8,17 @@
 // Retain 40 ms of send stalls plus encoding and one scheduler-phase unit.
 #define PLAYBACK_USB_ACTIVE_LIMIT 3840u
 #define PLAYBACK_USB_DEBT_LIMIT 2880u
-typedef struct { int32_t fill_q8; uint32_t rate_q16; } playback_usb_clock_t;
+typedef struct { int32_t fill_q8; uint32_t rate_q16; bool catching_up; } playback_usb_clock_t;
 static inline void playback_usb_clock_reset(playback_usb_clock_t *s) {
-    s->fill_q8=PLAYBACK_USB_RESERVE*256; s->rate_q16=65536;
+    s->fill_q8=PLAYBACK_USB_RESERVE*256; s->rate_q16=65536; s->catching_up=false;
+}
+static inline uint32_t playback_usb_clock_render_rate(playback_usb_clock_t *s,
+    uint32_t queued, uint32_t frames) {
+    // Repay a complete late packet before spending a deadline correcting less
+    // than half a source frame. Keep the FIR phase and the drift estimate.
+    if (queued>=frames) s->catching_up=true;
+    else if (queued<=frames/4) s->catching_up=false;
+    return s->catching_up?65536u:s->rate_q16;
 }
 static inline uint32_t playback_usb_clock_update(playback_usb_clock_t *s,
     uint32_t remaining, uint32_t frames, bool frozen) {

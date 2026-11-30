@@ -10,6 +10,7 @@ static bool terminal = true, requested, output_pending, irq_disabled;
 static unsigned ready_replies, resets, guard_queries, reset_owners;
 static uint32_t terminal_generation;
 static bool get_usb_streaming(void) { ++guard_queries; return usb; }
+static bool check_is_streaming(void) { return false; }
 static bool usb_mic_requested(void) { return usb_mic; }
 static bool phone_sink_active(void) { return phone; }
 static bool phone_sink_start_pending(void) { return phone_start_pending; }
@@ -54,7 +55,7 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(owners) / sizeof(owners[0]); ++i) {
         uint32_t start=1000u+i*200u;
         *owners[i] = true; requested = true;
-        assert(bootsel_busy()); // Audio still keeps the normal main loop at its active cadence.
+        assert(dongle_audio_busy()); // Audio still keeps the normal main loop at its active cadence.
         unsigned queried=guard_queries;
         assert(!bootsel_request_poll(&state, start) && state.pending);
         assert(!bootsel_request_poll(&state, start+19u));
@@ -64,7 +65,7 @@ int main(void) {
         assert(guard_queries==queried); // An explicit update never waits for an audio owner to close.
         *owners[i] = false;
     }
-    assert(ready_replies==8 && !bootsel_busy());
+    assert(ready_replies==8 && !dongle_audio_busy());
     for(unsigned i=0;i<sizeof(owners)/sizeof(*owners);++i)*owners[i]=true;
     unsigned queried=guard_queries;
     for(unsigned i=3000;i<4000;++i)assert(!bootsel_request_poll(&state,i));

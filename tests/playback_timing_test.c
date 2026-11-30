@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include "playback_work_metrics.inc"
 #include "../src/btstack/playback_eld.h"
 #include "../src/btstack/playback_continuity.h"
 #include "../src/btstack/playback_adjust.h"
@@ -97,6 +98,7 @@ typedef struct {
     bool streaming;
     int max_media_payload_size;
     uint32_t send_wait_start, rtp_timestamp;
+    uint16_t usb_trim_credit;
     uint8_t codec_storage[986];
     uint16_t codec_storage_count, codec_num_frames;
     uint8_t codec_ready_to_send;
@@ -106,6 +108,7 @@ static void playback_adjust_cancel_stream(a2dp_media_sending_context_t *,uint32_
 static bool a2dp_is_connected_flag = true;
 #ifndef PLAYBACK_PIPELINE
 static bool is_usb_streaming;
+static struct { uint16_t used; } playback_pcm;
 static unsigned playback_pcm_lock;
 static void critical_section_enter_blocking(void *p) {
     (void)p;assert(bt_locked);if(pcm_lock_hook)pcm_lock_hook();
@@ -147,6 +150,13 @@ static int btstack_sbc_encoder_sbc_buffer_length(void) { return (int)frame_size;
 static uint8_t *btstack_sbc_encoder_sbc_buffer(void) { static uint8_t bytes[128]; return bytes; }
 static void btstack_sbc_encoder_process_data(void *a) { (void)a; }
 static unsigned time_us_32(void) { return now*1000u; }
+static uint8_t test_acl_buffer[4];
+static uint8_t *hci_get_outgoing_packet_buffer(void) { return test_acl_buffer; }
+static bool hci_transport_cyw43_watch_rtp(const uint8_t *acl,uint32_t rtp,uint16_t size) {
+    assert(acl==test_acl_buffer && rtp==media_tracker.rtp_timestamp &&
+           size==12u+media_tracker.codec_storage_count);
+    return true;
+}
 static void playback_encode_measured(unsigned a) { (void)a; }
 #ifndef PLAYBACK_PIPELINE
 static uint16_t audio_pcm_read(uint16_t frames) {
@@ -345,6 +355,7 @@ static void drain(void) {
 }
 static void initialize(unsigned codec, unsigned samples, unsigned bytes, unsigned interval, unsigned mtu) {
     memset(&encoder_job, 0, sizeof(encoder_job));
+    memset(&late_packet, 0, sizeof(late_packet));
     atomic_init(&encoder_job.epoch, 1);
     atomic_init(&encoder_job.state, ENCODE_IDLE);
     accessory_duck_enabled=false;playback_accessory.epoch=1;
