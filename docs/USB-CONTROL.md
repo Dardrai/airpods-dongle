@@ -57,8 +57,9 @@ Treat a generation change as a discontinuity. Use the AirPods timestamp to
 track sample spacing and a host monotonic clock to detect when reports stop.
 The dongle queues only the newest sample and discards it after 100 ms.
 The Windows renderer owns pose calibration, recentering and HRTF processing.
-The Windows virtual endpoint will accept multichannel audio and render it to
-the dongle's existing stereo endpoint.
+On Windows, NTPods takes the surround mix from Steam Streaming Speakers and
+renders it to the dongle’s stereo endpoint.
+[Windows setup](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/PICO-DONGLE.md#spatial-audio)
 
 ## Stem volume
 

@@ -1,8 +1,7 @@
 # AirPods command line
 
 Use a checkout of `main`, or [download the CLI ZIP](https://github.com/Ripthulhu/airpods-dongle/releases/latest/download/airpods-cli.zip)
-and open a terminal in its extracted `airpods-cli` directory. This repository is
-private; GitHub sign-in with repository access is required for downloads.
+and open a terminal in its extracted `airpods-cli` directory.
 
 Run from the repository root with Python 3.10 or newer. The CLI uses the existing
 USB HID protocol through Windows' built-in HID driver or Linux/Android `hidraw`.
@@ -76,7 +75,7 @@ music attenuation/restoration on USB and relay input. It does not change host or
 AirPods volume settings. Known dongle call/microphone paths suspend automatic
 behavior. Generic USB does not identify a host call using the host's own
 microphone; its audio can receive the same processing as music.
-See the [current release notes](releases/0.1.66.md) for validation limits and
+See the [0.1.66 release notes](releases/0.1.66.md) for validation limits and
 the fix for initial wear reports arriving before connection setup finishes.
 
 ## Pairing and connections
