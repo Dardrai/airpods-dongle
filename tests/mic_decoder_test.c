@@ -16,9 +16,13 @@ static UINT last_flags;
 static uint8_t expected_au;
 static bool reset_in_decode;
 static bool release_in_decode, decoder_live;
+static uint32_t test_time_us;
 
 static int checked_printf(const char *format, ...) {
     assert(core == 0); // No worker access to the single-core CDC producer.
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    if (strncmp(format, "[MIC_QUEUE]", 11) == 0) return 0;
+#endif
     (void)format;
     ++logs;
     return 0;
@@ -85,7 +89,7 @@ CStreamInfo *aacDecoder_GetStreamInfo(HANDLE_AACDECODER decoder) {
     assert(core == 1 && decoder == &info && decoder_live);
     return no_info ? NULL : &info;
 }
-uint32_t time_us_32(void) { static uint32_t now; return ++now; }
+uint32_t time_us_32(void) { return ++test_time_us; }
 
 static bool step(void) {
     core = 1;
@@ -181,15 +185,64 @@ int main(void) {
     assert(step() && aacp_mic_pcm_read(pcm, 480) == 480);
     assert(pcm[0] == 1 && pcm[479] == 480);
 
-    // Queue exhaustion drops the generation; it does not grow or decode stale work.
-    for (unsigned i = 0; i < MIC_INPUT_FRAMES; ++i) enqueue();
     uint8_t au[] = {37};
+    // At 64 kHz a 30 ms SDU supplies four 480-sample AUs. With five still
+    // queued, its fourth AU can be refused, but previously admitted audio is valid.
+    enqueue();
+    assert(step() && aacp_mic_pcm_read(pcm, 64) == 64);
+    uint32_t live_generation = atomic_load(&generation);
+    unsigned clears = reset_count;
     before = decoded;
     done = aacp_mic_dec_completed();
+    uint32_t overruns = atomic_load(&queue_overruns);
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    aacp_mic_dec_begin_sdu(5000);
+    test_time_us = 10000;
+    aacp_mic_dec_begin_sdu(test_time_us);
+#endif
+    for (uint8_t id = 1; id <= 5; ++id) assert(aacp_mic_dec_submit(&id, 1));
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    test_time_us = 13000;
+    aacp_mic_dec_begin_sdu(test_time_us);
+#endif
+    for (uint8_t id = 6; id <= 9; ++id) assert(aacp_mic_dec_submit(&id, 1) == (id < 9));
+    uint8_t tenth = 10;
+    assert(!aacp_mic_dec_submit(&tenth, 1));
+    assert(atomic_load(&queue_overruns) == overruns + 2);
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    assert(mic_queue_timing.count == 2 && mic_queue_timing.at_us == 13001);
+    assert(mic_queue_timing.gap_us == 3000 && mic_queue_timing.previous_gap_us == 5000);
+    assert(mic_queue_timing.oldest_us == 3001 && mic_queue_timing.dequeue_age_us >= 3001);
+    assert(mic_queue_timing.pending_at_sdu == 5 && mic_queue_timing.rejected_au == 4);
+#endif
+    assert(atomic_load(&generation) == live_generation && aacp_mic_dec_reset_done());
+    assert(aacp_mic_pcm_read(pcm, 480) == 416 && pcm[0] == 65 && pcm[415] == 480);
+    for (expected_au = 1; expected_au <= 8; ++expected_au) {
+        assert(step() && last_flags == 0 && reset_count == clears);
+        assert(aacp_mic_pcm_read(pcm, 480) == 480);
+        if (expected_au == 1 || expected_au == 2) {
+            uint8_t next = 10 + expected_au;
+            assert(aacp_mic_dec_submit(&next, 1));
+        }
+    }
+    expected_au = 11;
+    assert(step() && last_flags == AACDEC_CLRHIST && reset_count == clears + 1);
+    expected_au = 12;
+    assert(step() && last_flags == 0 && reset_count == clears + 1);
+    assert(aacp_mic_pcm_read(pcm, 960) == 960);
+    assert(!step() && decoded == before + 10 && aacp_mic_dec_completed() == done + 10);
+
+    // A real owner/route reset supersedes an unconsumed input gap.
+    for (unsigned i = 0; i < MIC_INPUT_FRAMES; ++i) enqueue();
     assert(!aacp_mic_dec_submit(au, sizeof(au)));
+    done = aacp_mic_dec_completed();
+    clears = reset_count;
+    assert(aacp_mic_dec_reset());
     drain();
-    assert(decoded == before && aacp_mic_dec_completed() == done);
-    assert(aacp_mic_dec_reset_done());
+    assert(aacp_mic_dec_completed() == done && aacp_mic_dec_reset_done());
+    enqueue();
+    assert(step() && last_flags == AACDEC_CLRHIST && reset_count == clears + 1);
+    assert(aacp_mic_pcm_read(pcm, 480) == 480);
 
     // Wrong format, fill/decode failures and malformed input discard all old PCM.
     int *fields[] = {&info.numChannels, &info.frameSize, &info.sampleRate, &info.aot};
@@ -222,15 +275,29 @@ int main(void) {
     assert(!aacp_mic_dec_submit(au, 256));
     drain();
 
-    // Slow/closed USB cannot cause an unbounded output backlog.
+    // Drop only the decoded frame that cannot fit. Keep queued PCM and codec history.
+    live_generation = atomic_load(&generation);
+    uint32_t output_overruns = stats.output_overruns;
     for (unsigned i = 0; i < MIC_OUTPUT_FRAMES; ++i) {
         enqueue();
         assert(step());
     }
+    clears = reset_count;
     enqueue();
     done = aacp_mic_dec_completed();
+    uint32_t valid_before = aacp_mic_dec_valid_frames();
     assert(step() && aacp_mic_dec_completed() == done);
-    assert(aacp_mic_pcm_read(pcm, 960) == 0);
+    assert(aacp_mic_dec_valid_frames() == valid_before + 1);
+    assert(atomic_load(&generation) == live_generation && stats.output_overruns == output_overruns + 1);
+    assert(reset_count == clears);
+    for (unsigned i = 0; i < MIC_OUTPUT_FRAMES; ++i) {
+        assert(aacp_mic_pcm_read(pcm, 480) == 480);
+        assert(pcm[0] == 1 && pcm[479] == 480);
+    }
+    assert(aacp_mic_pcm_read(pcm, 480) == 0);
+    enqueue();
+    assert(step() && aacp_mic_dec_completed() == done + 1);
+    assert(aacp_mic_pcm_read(pcm, 480) == 480);
     drain();
 
     // Cursor wrap and generation wrap retain the same ownership rules.

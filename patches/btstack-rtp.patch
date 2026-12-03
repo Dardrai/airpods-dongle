@@ -1,0 +1,108 @@
+diff --git a/src/classic/avdtp_source.c b/src/classic/avdtp_source.c
+--- a/src/classic/avdtp_source.c
++++ b/src/classic/avdtp_source.c
+@@ -187,31 +187,45 @@
+     big_endian_store_32(media_packet, pos, ssrc); // only used for multicast
+ }
+ 
++uint8_t avdtp_source_stream_send_media_payload_rtp_with_skip(uint16_t avdtp_cid, uint8_t local_seid, uint8_t marker, uint32_t timestamp,
++                                           const uint8_t *payload, uint16_t payload_size, uint16_t skip) {
++
++    avdtp_stream_endpoint_t * stream_endpoint = avdtp_get_stream_endpoint_for_seid(local_seid);
++    if (!stream_endpoint) {
++        log_error("avdtp source: no stream_endpoint with seid %d", local_seid);
++        return ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER;
++    }
++
++    if (stream_endpoint->l2cap_media_cid == 0 || !stream_endpoint->connection ||
++        stream_endpoint->connection->avdtp_cid != avdtp_cid){
++        log_error("avdtp source: no media connection for seid %d", local_seid);
++        return ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER;
++    }
++
++    uint32_t buffer_size = l2cap_get_remote_mtu_for_local_cid(stream_endpoint->l2cap_media_cid);
++    uint32_t packet_size = AVDTP_MEDIA_PAYLOAD_HEADER_SIZE + payload_size;
++    if (packet_size > buffer_size || packet_size > l2cap_max_mtu()) return ERROR_CODE_MEMORY_CAPACITY_EXCEEDED;
++    if (stream_endpoint->rtp_sending || !l2cap_can_send_packet_now(stream_endpoint->l2cap_media_cid)) return BTSTACK_ACL_BUFFERS_FULL;
++    l2cap_reserve_packet_buffer();
++    uint8_t * media_packet = l2cap_get_outgoing_buffer();
++    uint16_t sequence = (uint16_t)(stream_endpoint->sequence_number + skip);
++    avdtp_source_setup_media_header(media_packet, marker, sequence, timestamp);
++    (void)memcpy(&media_packet[AVDTP_MEDIA_PAYLOAD_HEADER_SIZE], payload, payload_size);
++    // A synchronous transport may run callbacks, including resetting or replacing this endpoint.
++    stream_endpoint->rtp_sending = true;
++    uint8_t status = l2cap_send_prepared_owned(stream_endpoint->l2cap_media_cid, (uint16_t) packet_size);
++    stream_endpoint = avdtp_get_stream_endpoint_for_seid(local_seid);
++    if (stream_endpoint != NULL && stream_endpoint->rtp_sending){
++        stream_endpoint->rtp_sending = false;
++        if (status == ERROR_CODE_SUCCESS) stream_endpoint->sequence_number = (uint16_t)(sequence + 1u);
++    }
++    return status;
++}
++
+ uint8_t avdtp_source_stream_send_media_payload_rtp(uint16_t avdtp_cid, uint8_t local_seid, uint8_t marker, uint32_t timestamp,
+                                            const uint8_t *payload, uint16_t payload_size) {
+-    UNUSED(avdtp_cid);
+-
+-    avdtp_stream_endpoint_t * stream_endpoint = avdtp_get_stream_endpoint_for_seid(local_seid);
+-    if (!stream_endpoint) {
+-        log_error("avdtp source: no stream_endpoint with seid %d", local_seid);
+-        return 0;
+-    }
+-
+-    if (stream_endpoint->l2cap_media_cid == 0){
+-        log_error("avdtp source: no media connection for seid %d", local_seid);
+-        return 0;
+-    }
+-
+-    uint32_t buffer_size = l2cap_get_remote_mtu_for_local_cid(stream_endpoint->l2cap_media_cid);
+-    uint32_t packet_size = AVDTP_MEDIA_PAYLOAD_HEADER_SIZE + payload_size;
+-    if (packet_size > buffer_size) return ERROR_CODE_MEMORY_CAPACITY_EXCEEDED;
+-    if (!l2cap_can_send_packet_now(stream_endpoint->l2cap_media_cid)) return BTSTACK_ACL_BUFFERS_FULL;
+-    l2cap_reserve_packet_buffer();
+-    uint8_t * media_packet = l2cap_get_outgoing_buffer();
+-    avdtp_source_setup_media_header(media_packet, marker, stream_endpoint->sequence_number, timestamp);
+-    (void)memcpy(&media_packet[AVDTP_MEDIA_PAYLOAD_HEADER_SIZE], payload, payload_size);
+-    stream_endpoint->sequence_number++;
+-    return l2cap_send_prepared(stream_endpoint->l2cap_media_cid, (uint16_t) packet_size);
++    return avdtp_source_stream_send_media_payload_rtp_with_skip(avdtp_cid, local_seid, marker, timestamp,
++                                                                payload, payload_size, 0);
+ }
+ 
+ uint8_t avdtp_source_stream_send_media_packet(uint16_t avdtp_cid, uint8_t local_seid, const uint8_t * packet, uint16_t size){
+diff --git a/src/classic/avdtp_source.h b/src/classic/avdtp_source.h
+--- a/src/classic/avdtp_source.h
++++ b/src/classic/avdtp_source.h
+@@ -260,6 +260,10 @@
+ uint8_t avdtp_source_stream_send_media_payload_rtp(uint16_t avdtp_cid, uint8_t local_seid, uint8_t marker, uint32_t timestamp,
+                                            const uint8_t *payload, uint16_t size);
+ 
++/** Like the ordinary RTP sender, skipping outer sequence numbers only upon successful submission. */
++uint8_t avdtp_source_stream_send_media_payload_rtp_with_skip(uint16_t avdtp_cid, uint8_t local_seid, uint8_t marker, uint32_t timestamp,
++                                           const uint8_t *payload, uint16_t size, uint16_t skip);
++
+ /**
+  * @brief Request to send a media packet. Packet can be then sent on reception of AVDTP_SUBEVENT_STREAMING_CAN_SEND_MEDIA_PACKET_NOW event.
+  * @param avdtp_cid         AVDTP channel identifier.
+diff --git a/src/classic/avdtp.h b/src/classic/avdtp.h
+--- a/src/classic/avdtp.h
++++ b/src/classic/avdtp.h
+@@ -682,6 +682,7 @@
+     bool  request_can_send_now;
+     uint8_t abort_stream;
+     uint8_t suspend_stream;
++    bool rtp_sending;
+     uint16_t sequence_number;
+ } avdtp_stream_endpoint_t;
+ 
+diff --git a/src/classic/avdtp_util.c b/src/classic/avdtp_util.c
+--- a/src/classic/avdtp_util.c
++++ b/src/classic/avdtp_util.c
+@@ -184,6 +184,7 @@
+     stream_endpoint->request_can_send_now = false;
+     stream_endpoint->abort_stream = 0;
+     stream_endpoint->suspend_stream = 0;
++    stream_endpoint->rtp_sending = false;
+     stream_endpoint->sequence_number = 0;
+ }
+ 

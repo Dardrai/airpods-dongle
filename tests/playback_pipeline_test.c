@@ -345,7 +345,7 @@ static void fractional_shortage_keeps_filter(void) {
         playback_pcm_render(&work,expected);
         audio_pcm_read(480);
         assert(encoder_matches_s16(expected,960));
-        assert(encoder_sample_s16(0)-last>=4 && encoder_sample_s16(0)-last<=12); // Former raw→FIR jump was -115.
+        assert(encoder_sample_s16(0)-last>=4 && encoder_sample_s16(0)-last<=12); // Former rawâ†’FIR jump was -115.
         assert(playback_metrics.pcm_underflows==1 && playback_trace.stats[TRACE_ACTIVE_ZERO]==1);
     }
 }
@@ -436,6 +436,109 @@ static void send_wait_after_encoding(void) {
     assert(playback_trace.stats[TRACE_SEND_WAIT_US]<=41000u);
     assert(encode_timer_callbacks>0); // The production callback ran during unlocked FDK work.
 }
+// Hold the worker before it prepares one unit, or hold the same unit's can-send callback.
+static void compare_eld_waits(void) {
+    for (unsigned game = 0; game <= 1; ++game) {
+        uint32_t gaps[2];
+        for (unsigned after = 0; after <= 1; ++after) {
+            fixture(0);
+            playback_game.changed = game != 0;
+            playback_game.requested = playback_game.low_latency_confirmed = game != 0;
+            playback_game.target = game ? 60 : 150;
+            playback_game.phase = game ? GAME_CONFIRMED : GAME_OFF;
+#ifdef PLAYBACK_SDK_RTP
+            // Start the outer counter near wrap; the first Apple unit is already 4095.
+            sdk_check_sequence = true;
+#endif
+            encode_cost = 4;
+            late_packet.state = LATE_PACKET_ARMED;
+            while (eld_packets < 20 && now < 300) step();
+            assert(eld_packets == 20 && late_packet.previous_valid && !send_requested);
+            while (now < media_tracker.audio_timer.timeout) advance(1);
+            assert(!playback_encoder_busy() && !media_tracker.codec_storage_count);
+            if (after) {
+                blocked_until = now + 100;
+                while (!send_requested && now < blocked_until) step();
+                assert(send_requested && media_tracker.codec_num_frames == 1);
+                blocked_until = late_packet.request_us / 1000u + 40;
+            } else {
+                advance(40); // USB input continues while the encoder worker is unscheduled.
+#ifdef PLAYBACK_SDK_RTP
+                sdk_expected_offset = 5;
+#endif
+            }
+            while (eld_packets == 20 && now < 300) step();
+            assert(eld_packets == 21 && late_packet.state == LATE_PACKET_CAPTURED);
+            uint32_t before_prepare = late_packet.prepare_us - late_packet.previous_us;
+            uint32_t after_ready = late_packet.submitted_us - late_packet.request_us;
+            gaps[after] = late_packet.submitted_us - late_packet.previous_us;
+            assert(after ? (before_prepare < 10000u && after_ready == 40000u)
+                         : (before_prepare >= 40000u && after_ready < 2000u));
+            assert(late_packet.encode_end_us - late_packet.encode_start_us == 4000u);
+            assert(late_packet.rtp - late_packet.previous_rtp == 480);
+            unsigned following = eld_packets;
+            while (eld_packets < following + 100 && now < 1500) step();
+            assert(eld_packets == following + 100 && eld_units == eld_packets);
+#ifdef PLAYBACK_SDK_RTP
+            sdk_check_sequence = false;
+#endif
+            assert(!playback_metrics.recoveries && !playback_metrics.pcm_drops);
+            printf("ELD %s 40ms %s: gap %uus, before prepare %uus, after ready %uus, "
+                   "100 following packets, %u recoveries\n",
+                   game ? "game" : "normal", after ? "after ready" : "before encode",
+                   gaps[after], before_prepare, after_ready, playback_metrics.recoveries);
+#ifdef PLAYBACK_SDK_RTP
+            printf("  Pinned SDK headers verified through wrap: %u skipped outer numbers, "
+                   "continuous Apple units and timestamps\n", sdk_expected_offset);
+#endif
+        }
+        assert(gaps[0] == gaps[1]);
+    }
+}
+#ifdef PLAYBACK_SDK_RTP
+enum retry_scope { RETRY_PROMPT, RETRY_EXPIRED, RETRY_PHONE_OPENED, RETRY_CALL_OPENED };
+static void sdk_refused_source_wait(enum retry_scope route) {
+    fixture(0);
+    encode_cost=4;
+    while (eld_packets<20 && now<300) step();
+    assert(eld_packets==20);
+    while (now<media_tracker.audio_timer.timeout) advance(1);
+    advance(40);
+    blocked_until=now+100;
+    while (!send_requested && now<blocked_until) step();
+    assert(send_requested && media_tracker.codec_num_frames==1);
+    sdk_check_sequence=true;
+    sdk_expected_offset=5;
+    send_requested=false;
+    send_failures=1;
+    a2dp_demo_send_media_packet();
+    assert(!send_failures && eld_packets==20 && media_tracker.codec_ready_to_send==2);
+    assert(rtp_source_wait.attempted && rtp_source_wait.skip==5);
+    uint16_t size;
+    const uint8_t *wire=rtp_sdk_test_last_packet(&size);
+    assert(size>=16 && ((wire[2]<<8)|wire[3])==SDK_RTP_FIRST+19);
+    if (route != RETRY_PROMPT) {
+        uint32_t timestamp=media_tracker.rtp_timestamp;
+        uint16_t apple=aaceld_frame_sequence;
+        if (route == RETRY_EXPIRED) advance(playback_game.target + 1u);
+        if (route == RETRY_PHONE_OPENED) phone_opened = true;
+        if (route == RETRY_CALL_OPENED) call_opened = true;
+        a2dp_demo_send_media_packet();
+        assert(eld_packets==20 && playback_transport_stale && playback_work_pending);
+        assert(media_tracker.rtp_timestamp==timestamp && aaceld_frame_sequence==apple);
+        assert(((wire[2]<<8)|wire[3])==SDK_RTP_FIRST+19);
+        allow_recovery=true;
+        playback_audio_work(now);
+        assert(!media_tracker.streaming && playback_metrics.recoveries==1);
+        return;
+    }
+    advance(5); // Retry the same prepared unit after the fresh-submission window has elapsed.
+    blocked_until=0;
+    while (eld_packets<121 && now<1500) step();
+    assert(eld_packets==121 && playback_metrics.send_failures==1 && !playback_metrics.recoveries);
+    sdk_check_sequence=false;
+}
+#endif
 static void seven_packets_in_a_sixty_ms_receiver_window(void) {
     for(unsigned delayed=0;delayed<2;++delayed) {
         fixture(0);encode_cost=0;
@@ -505,15 +608,348 @@ static void usb_retained_debt_can_catch_up(void) {
     assert(!playback_trace.stats[TRACE_DEBT_DROP] && !playback_metrics.recoveries);
     assert(!playback_trace.last_usb_recovery);
 }
-static void drift_work_excludes_unity_playback(void) {
+static void usb_duplex_bursts(void) {
+    const unsigned bursts[][2]={{192,3408},{288,3504},{336,3504},{480,3840}};
+    for (unsigned i=0;i<sizeof(bursts)/sizeof(*bursts);++i) {
+        fixture(0);allow_recovery=true;mic_usb_receiving=true;
+        playback_game=(playback_game_t){.target=150};
+        while(now<1100)step();
+        dongle_playback_encode_complete();
+        unsigned start_packets=eld_packets;
+        // The PC's microphone and stereo encoder are already making progress.
+        // Feed every USB sample in order, even those briefly above 4,320 frames.
+        unsigned peak=4320+bursts[i][0];
+        for(unsigned left=peak-playback_pcm.used;left;) {
+            unsigned count=left<48?left:48;
+            ingress(count);
+            left-=count;
+        }
+        assert(playback_pcm.used==peak && !usb_recovery_drops && !playback_metrics.pcm_drops);
+        media_tracker.samples_ready=bursts[i][1];
+        media_tracker.time_audio_data_sent=now;
+        unsigned credit=media_tracker.usb_trim_credit;
+        playback_audio_work(now);
+        assert(media_tracker.streaming && !playback_metrics.recoveries &&
+               media_tracker.usb_trim_credit==credit);
+        // The USB clock steers gently towards its target while it drains.
+        // Each outgoing stereo sample is still checked for chronological continuity.
+        check_sequence=false;
+        unsigned end=now+400;
+        while(now<end)step();
+        assert(eld_packets-start_packets>=40 && playback_pcm.used<PLAYBACK_USB_ACTIVE_LIMIT);
+        assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows &&
+               !playback_metrics.recoveries && !playback_trace.stats[TRACE_DEBT_DROP]);
+    }
+}
+static void usb_duplex_limits(void) {
+    enum { NO_MIC, LOW_DELAY, PRIMING, ADJUSTING, STALE, EXPIRED, RETRY,
+           NO_PCM, EXCESS_DEBT, EXCESS_INPUT };
+    for (unsigned fault=NO_MIC;fault<=EXCESS_INPUT;++fault) {
+        fixture(0);allow_recovery=true;now=100;
+        mic_usb_receiving=fault!=NO_MIC;
+        playback_game=(playback_game_t){.target=fault==LOW_DELAY?60:150};
+        playback_pcm.primed_on_wire=fault!=PRIMING;
+        if (fault==ADJUSTING) playback_adjust_request(&playback_adjust,250,60);
+        playback_transport_stale=fault==STALE;
+        media_tracker.codec_ready_to_send=fault==RETRY?2:0;
+        media_tracker.usb_trim_credit=0;
+        media_last_sent_us=time_us_32()-(fault==EXPIRED?40000u:3000u);
+        const unsigned cap=fault==PRIMING?PLAYBACK_USB_MIN_FRAMES:
+            fault>=NO_PCM?4800u:4320u;
+        unsigned peak=fault==NO_PCM?3407u:fault==EXCESS_DEBT?4800u:cap+1u;
+        for(unsigned left=peak-playback_pcm.used;left;) {
+            unsigned n=left<48?left:48;ingress(n);left-=n;
+        }
+        bool trimmed=peak>cap;
+        assert(playback_pcm.used==(trimmed?cap:peak));
+        assert(playback_metrics.pcm_drops==(trimmed?1u:0u));
+        if (fault==PRIMING) {
+            assert(!usb_recovery_drops && !playback_metrics.recoveries);
+            continue;
+        }
+        media_tracker.samples_ready=fault==EXCESS_DEBT?3841u:3408u;
+        playback_audio_work(now);
+        assert(!media_tracker.streaming && suspend_recovery_pending &&
+               playback_metrics.recoveries==1);
+    }
+}
+static void usb_duplex_deadline_slope(void) {
+    // At 48 kHz the two pre-restart captures accumulated 1,872 frames of
+    // debt in 370 ms and 2,352 in 680 ms. A service interval of 11 ms per
+    // 10 ms AU falls between them. The 7 ms encoder cost is the measured
+    // duplex mean. The other 4 ms represent aggregate pipeline and loop work.
+    for (unsigned sustained=0;sustained<2;++sustained) {
+        fixture(0);allow_recovery=true;mic_usb_receiving=true;
+        playback_game=(playback_game_t){.target=150};
+        while(now<1100)step();
+        unsigned begin=now, units=eld_units;
+        encode_cost=7;filter_cost=1;loop_cost=3;
+        while(now-begin<370 && media_tracker.streaming)step();
+        // A grouped send can leave one encoded unit waiting at the sample boundary.
+        unsigned elapsed=now-begin, produced=eld_units-units+media_tracker.codec_num_frames;
+        assert(media_tracker.streaming && !playback_metrics.recoveries);
+        assert(media_tracker.codec_num_frames<=1);
+        assert(1000u*produced>=88u*elapsed && 1000u*produced<=94u*elapsed);
+        assert(media_tracker.samples_ready>=960 && playback_pcm.used>=media_tracker.samples_ready);
+        if (sustained) {
+            // Once the FIFO clips, legitimate sample discontinuities are expected.
+            waveform_fixture=true;waveform_frames=0;
+            waveform_hz[0]=440;waveform_hz[1]=997;
+            while(now-begin<2000 && media_tracker.streaming)step();
+            assert(!media_tracker.streaming && suspend_recovery_pending &&
+                   playback_metrics.recoveries==1 && playback_trace.stats[TRACE_DEBT_DROP]);
+            waveform_fixture=false;
+        } else {
+            encode_cost=5;filter_cost=1;loop_cost=1;
+            unsigned end=now+1000;
+            while(now<end)step();
+            assert(eld_units-units>=(now-begin)/10-1 && media_tracker.samples_ready<960);
+            assert(media_tracker.streaming && !playback_metrics.recoveries &&
+                   !playback_metrics.pcm_drops && !playback_metrics.pcm_underflows);
+        }
+    }
+}
+static void usb_duplex_recovery_warm(void) {
+    fixture(0);allow_recovery=mic_usb_receiving=true;
+    playback_game=(playback_game_t){.target=150};
+    while(now<1100)step();
+    unsigned sent=eld_packets;
+    while(eld_packets==sent)step();
+    dongle_playback_encode_complete();
+    assert(media_tracker.usb_duplex_catchup);
+    // Dropped source samples cause a legitimate waveform discontinuity.
+    waveform_fixture=true;waveform_frames=0;encode_cost=0;
+    waveform_hz[0]=440;waveform_hz[1]=997;
+}
+
+static void usb_duplex_batches_only_overdue_audio(void) {
+    enum { TWO_OVERDUE, ONE_OVERDUE, MIC_CLOSED, WRONG_RECEIVER };
+    for (unsigned scenario = TWO_OVERDUE; scenario <= WRONG_RECEIVER; ++scenario) {
+        usb_duplex_recovery_warm();
+        while (playback_pcm.used < 2400) ingress(48);
+        media_tracker.samples_ready = scenario == ONE_OVERDUE ? 960 : 1440;
+        media_tracker.time_audio_data_sent = now;
+        if (scenario == MIC_CLOSED) mic_usb_receiving = false;
+        if (scenario == WRONG_RECEIVER) receiver_buffer_ms = 60;
+        playback_audio_work(now);
+        assert(media_tracker.codec_num_frames == 1);
+        unsigned units = scenario == TWO_OVERDUE ? 2 : 1;
+        if (scenario == TWO_OVERDUE) {
+            assert(!send_requested);
+            playback_audio_work(now);
+        }
+        if (!send_requested) playback_audio_work(now);
+        assert(media_tracker.codec_num_frames == units);
+        assert(send_requested);
+        uint32_t previous_rtp = media_tracker.rtp_timestamp, before = eld_packets;
+        send_requested = false;
+        a2dp_demo_send_media_packet();
+        assert(media_tracker.rtp_timestamp == previous_rtp + units * 480 && eld_packets == before + 1);
+    }
+}
+static void usb_duplex_recovery_burst(unsigned retained, unsigned lost, unsigned due) {
+    assert(retained>=playback_pcm.used);
+    for(unsigned n=retained+lost-playback_pcm.used;n;) {
+        unsigned add=n<48?n:48;ingress(add);n-=add;
+    }
+    assert(playback_pcm.used==retained && usb_recovery_drops==lost);
+    // Prior successful small trims may already have spent the ordinary allowance.
+    // The hardware trace does not publish its current value.
+    media_tracker.usb_trim_credit=0;
+    media_tracker.samples_ready=due;media_tracker.time_audio_data_sent=now;
+}
+static void usb_duplex_recovery_from_live_trace(void) {
+    // seq 682 and 2900 of the PC's duplex trace.
+    const unsigned retained[]={4800,4752}, lost[]={192,0};
+    for (unsigned i=0;i<2;++i) {
+        usb_duplex_recovery_warm();
+        unsigned before=playback_metrics.pcm_drops;
+        usb_duplex_recovery_burst(retained[i],lost[i],3888);
+        playback_audio_work(now);
+        assert(media_tracker.streaming && !suspend_recovery_pending && !playback_metrics.recoveries);
+        assert(!media_tracker.usb_duplex_catchup);
+        assert(playback_metrics.pcm_drops==before+lost[i]);
+        assert(playback_trace.stats[TRACE_DEBT_DROP]==(lost[i]?48u:0u));
+        unsigned matched=0;
+        for(unsigned j=0;j<playback_trace.count;++j) {
+            playback_trace_event_t e=playback_trace.events[j];
+            if(e.kind!=TRACE_USB_DUPLEX_CATCHUP)continue;
+            assert(e.a==lost[i] && e.b==3888);++matched;
+        }
+        assert(matched==1);
+        assert(media_tracker.samples_ready==3888u-(lost[i]?48u:0u)-480u);
+        unsigned finish=now+1200,sent=eld_packets;
+        while(now<finish)step();
+        assert(media_tracker.streaming && !playback_metrics.recoveries &&
+               !playback_metrics.pcm_underflows && eld_packets>=sent+120);
+    }
+}
+static void usb_duplex_recovery_drains_after_first_send(void) {
+    enum { DRAINING, GROWING, NEW_LOSS, EXPIRED };
+    for (unsigned scenario = DRAINING; scenario <= EXPIRED; ++scenario) {
+        usb_duplex_recovery_warm();
+        usb_duplex_recovery_burst(4800, 192, 4176);
+        playback_audio_work(now);
+        assert(media_tracker.streaming && !media_tracker.usb_duplex_catchup);
+        assert(playback_trace.stats[TRACE_DEBT_DROP] == 192);
+        playback_audio_work(now);
+        assert(send_requested && media_tracker.codec_storage_count);
+        advance(8);
+        unsigned sent = eld_packets;
+        send_requested = false;
+        a2dp_demo_send_media_packet();
+        assert(eld_packets == sent + 1);
+
+        // The live sender still owed 3936 frames after its next accepted AU.
+        unsigned owed = scenario == GROWING ? 4032u : 3936u;
+        usb_duplex_recovery_burst(4752, 0, owed);
+        if (scenario == EXPIRED) advance(40);
+        if (scenario == NEW_LOSS) {
+            ingress(48);
+            ingress(48);
+            assert(usb_recovery_drops == 48);
+        }
+        playback_audio_work(now);
+        if (scenario == DRAINING) {
+            assert(media_tracker.streaming && !playback_metrics.recoveries);
+            assert(playback_trace.stats[TRACE_DEBT_DROP] == 192);
+            assert(media_tracker.samples_ready == 3936 - 480);
+            assert(playback_metrics.pcm_drops == 192);
+            unsigned end = now + 250;
+            while (now < end) step();
+            assert(media_tracker.streaming && !playback_metrics.recoveries);
+            assert(!playback_metrics.pcm_underflows);
+        } else {
+            assert(!media_tracker.streaming && playback_metrics.recoveries == 1);
+        }
+    }
+}
+
+static void usb_duplex_recovery_requires_healthy_send(void) {
+    enum { UNHEALED, HEALED, WRONG_RECEIVER, MIC_ENDED, EXPIRED, RECONFIGURED,
+           TOO_MUCH_LOSS, TOO_MUCH_DEBT, MISSING_LOOKAHEAD, RESTORE_FAILED };
+    for (unsigned test=UNHEALED;test<=RESTORE_FAILED;++test) {
+        usb_duplex_recovery_warm();
+        if (test<=HEALED) {
+            usb_duplex_recovery_burst(4800,192,3888);
+            playback_audio_work(now);
+            assert(!media_tracker.usb_duplex_catchup && media_tracker.streaming);
+            unsigned sent=eld_packets;
+            while(eld_packets==sent)step();
+            // A radio acceptance while still deep in backlog cannot rearm it.
+            assert(!media_tracker.usb_duplex_catchup);
+            if (test==HEALED) {
+                unsigned end=now+400;
+                while(now<end && !media_tracker.usb_duplex_catchup) step();
+                assert(media_tracker.usb_duplex_catchup);
+            }
+            dongle_playback_encode_complete();
+        }
+        usb_duplex_recovery_burst(4800,test==TOO_MUCH_LOSS?481:192,
+                                 test==TOO_MUCH_DEBT?4321:3888);
+        if (test==WRONG_RECEIVER) receiver_buffer_ms=60;
+        if (test==MIC_ENDED) mic_usb_receiving=false;
+        if (test==EXPIRED) media_last_sent_us=time_us_32()-40000;
+        if (test==RECONFIGURED) ++encoder_job.epoch;
+        if (test==MISSING_LOOKAHEAD) {
+            playback_pcm_limit(&playback_pcm,480);
+            media_tracker.samples_ready=480;
+        }
+        if (test==RESTORE_FAILED) playback_game.restore_failed=true;
+        playback_audio_work(now);
+        if (test==HEALED) {
+            assert(!playback_metrics.recoveries && media_tracker.streaming);
+        } else {
+            assert(playback_metrics.recoveries==1 && !media_tracker.streaming && suspend_recovery_pending);
+        }
+    }
+}
+static void usb_duplex_unlock_send_wake(void) {
+    fixture(0);
+    mic_usb_receiving=true;
+    media_tracker.samples_ready=479;
+    assert(!dongle_playback_usb_duplex_due());
+    media_tracker.samples_ready=480;
+    assert(dongle_playback_usb_duplex_due());
+    phone_opened=true;
+    assert(!dongle_playback_usb_duplex_due());
+    phone_opened=false;
+    mic_usb_receiving=false;
+    assert(!dongle_playback_usb_duplex_due());
+
+    enum { DUE, ALREADY_PREPARED, MIC_CLOSED, YIELDED, DEBT_PAID, MISSING_LOOKAHEAD,
+           PRIMING, COLD, ORDINARY, NO_DEBT, REFUSED };
+    for(unsigned fault=DUE;fault<=REFUSED;++fault) {
+        fixture(0);mic_usb_receiving=fault!=ORDINARY;
+        playback_game=(playback_game_t){.target=150};
+        while(eld_packets<20 && now<300)step();
+        assert(eld_packets==20 && !dongle_playback_take_usb_send_wake());
+        blocked_until=now+100;
+        while(!send_requested && now<blocked_until)step();
+        assert(send_requested && media_tracker.codec_num_frames==1 && !playback_encoder_busy());
+        media_tracker.samples_ready=fault==NO_DEBT?479:960;
+        if(fault==REFUSED)send_failures=1;
+        // Simulate AVDTP's can-send callback delivered by the outer unlock
+        // after the normal locked poll has already seen an outstanding packet.
+        playback_audio_work(now);
+        send_requested=false;a2dp_demo_send_media_packet();
+        if(fault>=ORDINARY) {
+            assert(!dongle_playback_take_usb_send_wake());
+            assert(eld_packets==(fault==REFUSED?20u:21u));
+            continue;
+        }
+        assert(eld_packets==21 && atomic_load(&encoder_job.state)==ENCODE_IDLE);
+        if(fault==ALREADY_PREPARED) {
+            unsigned calls=encode_calls;
+            playback_audio_work(now);
+            assert(encode_calls==calls+1 && media_tracker.codec_num_frames==1 &&
+                   !dongle_playback_take_usb_send_wake());
+            continue;
+        }
+        assert(dongle_playback_take_usb_send_wake() && !dongle_playback_take_usb_send_wake());
+        if(fault==MIC_CLOSED)mic_usb_receiving=false;
+        if(fault==YIELDED)audio_owned=false;
+        if(fault==DEBT_PAID)media_tracker.samples_ready=0;
+        if(fault==MISSING_LOOKAHEAD)playback_pcm.used=PLAYBACK_ELD_FRAME_SAMPLES;
+        if(fault==PRIMING)playback_pcm.priming=1;
+        if(fault==COLD)playback_pcm.primed_on_wire=false;
+        unsigned calls=encode_calls;
+        dongle_playback_encode_due();
+        assert(atomic_load(&encoder_job.state)==(fault==DUE?ENCODE_PREPARED:ENCODE_IDLE));
+        bt_locked=false;dongle_playback_encode_run();bt_locked=true;
+        assert(encode_calls==calls+(fault==DUE?1u:0u) && eld_packets==21);
+    }
+}
+static void float_usb_signal_threshold(void) {
+    const uint32_t bits[] = {0, 0x80000000u, 0x7f800000u, 0xffc00001u,
+                             1, 0x80000001u, 0x39000000u, 0xb9000000u,
+                             0x39000001u, 0xb9000001u};
+    for (unsigned i = 0; i < sizeof(bits)/sizeof(bits[0]); ++i) {
+        const uint32_t stereo[] = {0, bits[i]};
+        atomic_store(&usb_signal_stamp, 0);
+        atomic_store(&usb_program_stamp, 0);
+        playback_accessory_signal(stereo, 1, true);
+        assert((atomic_load(&usb_signal_stamp) != 0) == (i >= 4));
+        assert((atomic_load(&usb_program_stamp) != 0) == (i >= 8));
+    }
+}
+
+static void measure_filter_work(void) {
     fixture(0);
     memset(&playback_work_metrics,0,sizeof(playback_work_metrics));
     filter_cost=2;
     assert(audio_pcm_read(480)==480);
     assert(!playback_work_metrics.usb_drift_jobs && !playback_work_metrics.usb_drift_us);
+    assert(!playback_work_metrics.usb_fixed_fir_jobs && !playback_work_metrics.usb_fixed_fir_us);
+    playback_pcm.fraction=327680;
+    for(unsigned packet=0;packet<10;++packet) ingress(48);
+    assert(audio_pcm_read(480)==480);
+    assert(playback_work_metrics.usb_fixed_fir_jobs==1 && playback_work_metrics.usb_fixed_fir_us==2000);
+    assert(!playback_work_metrics.usb_drift_jobs && !playback_work_metrics.usb_drift_us);
     usb_clock.rate_q16=65600;
     assert(audio_pcm_read(480)==480);
     assert(playback_work_metrics.usb_drift_jobs==1 && playback_work_metrics.usb_drift_us==2000);
+    assert(playback_work_metrics.usb_fixed_fir_jobs==1 && playback_work_metrics.usb_fixed_fir_us==2000);
 }
 static void usb_debt_recovery_is_bounded(void) {
     const struct { unsigned debt, retained, last_send_age_us; } cases[]={
@@ -1354,7 +1790,22 @@ static void losing_restore_returns_to_normal_before_receiver_underrun(bool initi
     waveform_fixture=false;
 }
 
+#ifdef PLAYBACK_SDK_RTP
+#include "rtp_source_wait_cases.inc"
+#endif
+
 int main(void) {
+    compare_eld_waits();
+#ifdef PLAYBACK_SDK_RTP
+    sdk_refused_source_wait(RETRY_PROMPT);
+    sdk_refused_source_wait(RETRY_EXPIRED);
+    sdk_refused_source_wait(RETRY_PHONE_OPENED);
+    sdk_refused_source_wait(RETRY_CALL_OPENED);
+    rtp_source_wait_cases();
+    repeated_source_waits();
+    source_wait_cutoff_and_count();
+    return 0;
+#endif
     automatic_return_refills_at_available_throughput();
     conversation_duck_reaches_actual_encoder_and_adjusted_output();
     game_transition_waveforms();
@@ -1373,8 +1824,17 @@ int main(void) {
     seven_packets_in_a_sixty_ms_receiver_window();
     timer_interrupts_respect_bluetooth_lock();
     usb_bursts_at_steady_queue_limit();
+    usb_duplex_bursts();
+    usb_duplex_batches_only_overdue_audio();
+    usb_duplex_limits();
+    usb_duplex_deadline_slope();
+    usb_duplex_recovery_from_live_trace();
+    usb_duplex_recovery_drains_after_first_send();
+    usb_duplex_recovery_requires_healthy_send();
+    usb_duplex_unlock_send_wake();
     usb_retained_debt_can_catch_up();
-    drift_work_excludes_unity_playback();
+    float_usb_signal_threshold();
+    measure_filter_work();
     late_usb_worker_reclaims_drift_time();
     usb_debt_recovery_is_bounded();
     usb_trim_preserves_progressing_eld();

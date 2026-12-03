@@ -10,6 +10,8 @@
 
 // Follow the currently selected AirPods; a peer change drops relay state.
 void bt_volume_select_peer(void);
+// Retire volume commands as soon as the AirPods yield the audio route.
+void bluetooth_volume_ownership_lost(void);
 // Controller-role volume notifications and SET ABSOLUTE VOLUME responses.
 // Returns false when the event is not a volume event for the selected peer.
 bool bt_volume_controller_event(const uint8_t *packet, uint16_t size);

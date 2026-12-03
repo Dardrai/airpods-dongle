@@ -91,7 +91,10 @@ void dongle_playback_poll(void);
 void dongle_playback_accessory_event(const uint8_t *packet,uint16_t size);
 // Main thread: complete under the CYW43 lock, run pure AAC encoding after releasing it.
 void dongle_playback_encode_complete(void);
-void dongle_playback_encode_run(void);
+bool dongle_playback_encode_run(void);
+bool dongle_playback_take_usb_send_wake(void);
+void dongle_playback_encode_due(void);
+bool dongle_playback_usb_duplex_due(void);
 uint32_t dongle_playback_encode_cancelled(void);
 // AACP routing callback under the Bluetooth lock; retain signaling/control.
 void dongle_playback_ownership_changed(bool owned);

@@ -8,8 +8,16 @@
     },
     "patched": {
       "src/hci.c": "c1e23fb529d5301b83cfe3a080e4fded81cb02bc827bd8087256a58f8e5eb8e2",
-      "src/l2cap.c": "5c7fcf0c65f4e33674195b13b1395e390e6a0015be90a9b4f16122874bd079a9",
-      "src/l2cap.h": "0e26b9b93eaa726154bed131bacb45f727b188000e9a38bd451cade81e523a68"
+      "src/l2cap.c": "3324b442c5fd8c4df30c0f32f4aa74090b5f5d53e62f1a496b6e3cffeb19bd27",
+      "src/l2cap.h": "eae531fecbe4f29748d44ea959b6439006b1e555036d1ef962991886c5be1d57"
+    },
+    "upgrade": {
+      "patch": "btstack-airpods-upgrade.patch",
+      "original": {
+        "src/hci.c": "c1e23fb529d5301b83cfe3a080e4fded81cb02bc827bd8087256a58f8e5eb8e2",
+        "src/l2cap.c": "5c7fcf0c65f4e33674195b13b1395e390e6a0015be90a9b4f16122874bd079a9",
+        "src/l2cap.h": "0e26b9b93eaa726154bed131bacb45f727b188000e9a38bd451cade81e523a68"
+      }
     }
   },
   "tinyusb": {
@@ -75,6 +83,22 @@
     },
     "patched": {
       "src/cyw43_ctrl.c": "7234e1399c7175642b49f860314410e7c431bfa9db0555f53025832fa79bba10"
+    }
+  },
+  "btstack_rtp": {
+    "library": "btstack",
+    "patch": "btstack-rtp.patch",
+    "original": {
+      "src/classic/avdtp_source.c": "60f612b8e2e8f3d5389a5004be6b1e94d295f3e0e78799d9a1d33fe93e1dd644",
+      "src/classic/avdtp_source.h": "1819a4585ee01daad2f40c5f9af64955d59080d4b33c29ff76f4818d310f03ea",
+      "src/classic/avdtp.h": "98b95f6d5ca47b8aea3f83ca387cd1a23edd6f6cb1aedce273a6195e315ca03a",
+      "src/classic/avdtp_util.c": "603b097ba9202b8ec9b8d7ad32d7f69a985b7b614405771331c23b8c9b74078b"
+    },
+    "patched": {
+      "src/classic/avdtp_source.c": "84d63afee93897b6cddcb81146cff834804b7b935d488be527a4ffa413db71e6",
+      "src/classic/avdtp_source.h": "f85d69fb5f55ec738557c805cd8fc346b1ce8b9903e31ba1af231376fe69fe99",
+      "src/classic/avdtp.h": "931efa027a4bdc4c0076458f2e484cb843cd1cdeddd2df9c1a82d9e7b222b1c9",
+      "src/classic/avdtp_util.c": "904ecbe6ec84649c8f28dcddb61a5277bf8b300c9477a028636167431c775155"
     }
   }
 }

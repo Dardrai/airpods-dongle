@@ -55,7 +55,7 @@ static playback_duck_t sbc_duck = {.gain=PLAYBACK_DUCK_UNITY, .target=PLAYBACK_D
 static bool accessory_duck_enabled;
 static bool playback_accessory_duck(void) {return accessory_duck_enabled;}
 #ifdef PLAYBACK_PIPELINE
-static void playback_accessory_signal(const void *p,uint16_t n,bool f) {(void)p;(void)n;(void)f;}
+static void playback_accessory_signal(const void *,uint16_t,bool);
 #endif
 static uint32_t aacp_control_session(void) {return control_session;}
 static void (*encode_hook)(void);
@@ -80,7 +80,12 @@ static uint32_t phone_output_recovery_since;
 static uint8_t phone_output_recovery_peer[6], cur_active_device[6];
 static bool bridge_phone_ready(void) {return phone_active;}
 static bool profile_pending, a2dp_connect_pending;
-static bool aacp_mic_active(void) {return false;}
+static bool mic_usb_receiving;
+static uint16_t receiver_buffer_ms;
+static uint16_t aacp_receive_buffer_last(void) {return receiver_buffer_ms;}
+static atomic_bool usb_send_wake;
+static bool usb_mic_requested(void) {return mic_usb_receiving;}
+static bool aacp_mic_active(void) {return mic_usb_receiving;}
 static bool allow_recovery, synchronous_request;
 static unsigned request_depth;
 static unsigned scheduled_interval, source_consumed;
@@ -99,6 +104,9 @@ typedef struct {
     int max_media_payload_size;
     uint32_t send_wait_start, rtp_timestamp;
     uint16_t usb_trim_credit;
+    uint32_t usb_duplex_catchup;
+    uint32_t usb_duplex_drain_epoch, usb_duplex_drain_start;
+    uint32_t usb_duplex_drain_send, usb_duplex_drain_debt;
     uint8_t codec_storage[986];
     uint16_t codec_storage_count, codec_num_frames;
     uint8_t codec_ready_to_send;
@@ -108,7 +116,9 @@ static void playback_adjust_cancel_stream(a2dp_media_sending_context_t *,uint32_
 static bool a2dp_is_connected_flag = true;
 #ifndef PLAYBACK_PIPELINE
 static bool is_usb_streaming;
-static struct { uint16_t used; } playback_pcm;
+static unsigned usb_recovery_drops;
+static bool playback_usb_duplex_headroom(void) {return false;}
+static struct { uint16_t used; bool primed_on_wire; } playback_pcm;
 static unsigned playback_pcm_lock;
 static void critical_section_enter_blocking(void *p) {
     (void)p;assert(bt_locked);if(pcm_lock_hook)pcm_lock_hook();
@@ -133,13 +143,10 @@ static void btstack_run_loop_remove_timer(void *a) { (void)a; }
 static void *btstack_run_loop_get_timer_context(btstack_timer_source_t *t) { return t->context; }
 static uint32_t btstack_run_loop_get_time_ms(void) { return now; }
 static unsigned a2dp_sample_rate(void) { return 48000; }
-static void a2dp_demo_timer_stop(void *a) {
-    playback_encoder_invalidate();
-    playback_continuity_reset(&phone_continuity);
-    (void)a; assert(allow_recovery); media_tracker.streaming=false;
-    media_tracker.samples_ready=media_tracker.acc_num_missed_samples=0;media_tracker.sample_debt=0;
-    media_tracker.codec_ready_to_send=media_tracker.codec_storage_count=media_tracker.codec_num_frames=0;
-}
+static bool is_streaming;
+static void playback_idle_reset(void) { playback_idle_phase = PLAYBACK_RUNNING; }
+static void playback_usb_verify_cancel(void) {}
+static void a2dp_demo_timer_stop(a2dp_media_sending_context_t *context);
 static unsigned avdtp_source_suspend(unsigned a, unsigned b) { (void)a; (void)b; assert(allow_recovery); return 0; }
 static void aacp_disconnect(void) { assert(false); }
 static void a2dp_source_disconnect(unsigned a) { (void)a; assert(false); }
@@ -179,6 +186,8 @@ static playback_trace_t playback_trace;
 #define PB_EVENT(kind,a,b) playback_trace_record(&playback_trace,time_us_32(),kind,a,b)
 static unsigned playback_pcm_lock,usb_recovery_drops,pcm_frame_samples=480;
 static bool is_usb_streaming=true;
+static bool playback_released;
+static bool aacp_mic_usb_receiving(void) {return mic_usb_receiving;}
 #ifdef PLAYBACK_REAL_PHONE
 #include "btstack_resample.h"
 #include "../src/btstack/phone_clock.h"
@@ -242,12 +251,41 @@ static void playback_media_sent(void) {
     playback_pcm_sent(&playback_pcm);
 #endif
 }
-static unsigned a2dp_source_stream_send_media_payload_rtp(unsigned a, unsigned b,
-    unsigned c, unsigned timestamp, uint8_t *packet, unsigned length) {
+#ifdef PLAYBACK_SDK_RTP
+void rtp_sdk_test_open(uint16_t next_sequence);
+void rtp_sdk_test_can_send(bool available);
+const uint8_t *rtp_sdk_test_last_packet(uint16_t *size);
+uint8_t avdtp_source_stream_send_media_payload_rtp(uint16_t,uint8_t,uint8_t,uint32_t,const uint8_t *,uint16_t);
+uint8_t avdtp_source_stream_send_media_payload_rtp_with_skip(uint16_t,uint8_t,uint8_t,uint32_t,const uint8_t *,uint16_t,uint16_t);
+enum { SDK_RTP_FIRST = 0xffea };
+static bool sdk_check_sequence;
+static unsigned sdk_expected_offset;
+#endif
+static unsigned test_submit_rtp(unsigned a, unsigned b, unsigned c, unsigned timestamp,
+    const uint8_t *packet, unsigned length, bool explicit_skip, uint16_t skip) {
     (void)a; (void)b; (void)c;
     assert(timestamp == emitted);
     assert(length <= (unsigned)media_tracker.max_media_payload_size);
+#ifdef PLAYBACK_SDK_RTP
+    rtp_sdk_test_can_send(!send_failures);
+    uint8_t status=explicit_skip ? avdtp_source_stream_send_media_payload_rtp_with_skip(a,b,c,timestamp,packet,length,skip)
+                         : avdtp_source_stream_send_media_payload_rtp(a,b,c,timestamp,packet,length);
+    if (send_failures) { --send_failures; assert(status!=0); return status; }
+    assert(status==0);
+    uint16_t size;
+    const uint8_t *rtp=rtp_sdk_test_last_packet(&size);
+    assert(size==12u+length && rtp[0]==0x80 && rtp[1]==0x60);
+    uint16_t seq=(uint16_t)((uint16_t)rtp[2]<<8 | rtp[3]);
+    if (sdk_check_sequence) {
+        assert(seq==(uint16_t)(SDK_RTP_FIRST+eld_packets+sdk_expected_offset));
+    }
+    assert(((uint32_t)rtp[4]<<24 | (uint32_t)rtp[5]<<16 | (uint32_t)rtp[6]<<8 | rtp[7])==timestamp);
+    assert(!memcmp(packet,rtp+12,length));
+    packet=rtp+12;
+#else
+    (void)explicit_skip; (void)skip;
     if (send_failures) { --send_failures; return 1; }
+#endif
     if (cur_codec == 1) {
         assert(packet[0] >= 1 && packet[0] <= 15);
         assert(length == 1 + packet[0] * frame_size);
@@ -274,6 +312,30 @@ static unsigned a2dp_source_stream_send_media_payload_rtp(unsigned a, unsigned b
 #endif
     return 0;
 }
+static unsigned a2dp_source_stream_send_media_payload_rtp(unsigned a, unsigned b, unsigned marker,
+    unsigned timestamp, uint8_t *packet, unsigned length) {
+    return test_submit_rtp(a,b,marker,timestamp,packet,length,false,0);
+}
+#ifdef PLAYBACK_PIPELINE
+static uint8_t test_submit_eld(uint16_t cid,uint8_t seid,uint8_t marker,uint32_t timestamp,
+    const uint8_t *packet,uint16_t size,uint16_t skip) {
+    return test_submit_rtp(cid,seid,marker,timestamp,packet,size,true,skip);
+}
+#define avdtp_source_stream_send_media_payload_rtp_with_skip test_submit_eld
+static atomic_uint usb_signal_stamp,usb_program_stamp;
+static bool mic_prepare_open,mic_recovery_pending;
+static bool aacp_mic_requested(void) {return mic_usb_receiving;}
+static struct {bool needed,queued;} usb_game_verification;
+#include "playback_eld_rtp.inc"
+#else
+// The small timer/encoder fixtures have no USB ingress model. The pipeline fixture exercises that policy.
+static bool playback_send_eld_rtp(a2dp_media_sending_context_t *context, uint16_t size, bool warm, uint8_t *status) {
+    (void)warm;
+    *status = test_submit_rtp(context->avdtp_cid,context->local_seid,0,context->rtp_timestamp,
+                              context->codec_storage,size,false,0);
+    return true;
+}
+#endif
 static int playback_encoder_failed(a2dp_media_sending_context_t *context) {
     assert(allow_encoder_failure);++encoder_errors;a2dp_demo_timer_stop(context);return -1;
 }
@@ -369,10 +431,22 @@ static void initialize(unsigned codec, unsigned samples, unsigned bytes, unsigne
     control_session = usb_playback_revision = 1;
     usb_ingress_frames=0;
     playback_continuity_reset(&phone_continuity);
-    phone_buffer_started=false;audio_owned=true;
+    phone_buffer_started=mic_usb_receiving=false;audio_owned=true;
+    receiver_buffer_ms=150;
+    atomic_store(&usb_send_wake,false);
     playback_adjust_cancel(&playback_adjust);
     playback_work_pending=playback_transport_stale=false;packet_oldest_us=media_last_sent_us=0;
     memset(&media_tracker, 0, sizeof(media_tracker));
+#ifdef PLAYBACK_SDK_RTP
+    rtp_sdk_test_open(SDK_RTP_FIRST);
+    media_tracker.avdtp_cid=media_tracker.local_seid=1;
+    sdk_check_sequence=false;
+    sdk_expected_offset=0;
+#endif
+    memset(&rtp_source_wait,0,sizeof(rtp_source_wait));
+#ifdef PLAYBACK_PIPELINE
+    atomic_store(&usb_program_stamp,0);
+#endif
     memset(&playback_metrics, 0, sizeof(playback_metrics));
     now = consumed = emitted = send_failures = 0;
     encode_calls=eld_packets=eld_units=0;aaceld_frame_sequence=eld_sequence=4095;

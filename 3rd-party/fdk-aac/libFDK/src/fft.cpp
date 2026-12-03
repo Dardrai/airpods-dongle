@@ -1742,6 +1742,9 @@ static inline void fft48(FIXP_DBL *pInput) {
 }
 
 #ifndef FUNCTION_fft60
+#if defined(__arm__) && defined(FDK_AIRPODS_PROFILE)
+__attribute__((section(".text.fdk_fft60")))
+#endif
 static inline void fft60(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 60, 4, 15, fft_4, fft15, RotVectorReal60,
         RotVectorImag60); /* 15,51 */

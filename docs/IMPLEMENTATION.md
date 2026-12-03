@@ -310,6 +310,14 @@ and 480 samples per frame. USB still presents the inherited 64 kHz clock.
 Calibrated duration/pitch and long-run drift checks must resolve that distinction
 before changing the rate or claiming calibrated measurements.
 
+For duplex debugging, `[DEC]` counts rejected compressed input separately from
+decoded frames that could not fit in the PCM queue. The mic watchdog follows
+valid decodes so a slow USB consumer cannot restart capture. `[MIC]` reports
+USB samples filled with silence, bytes the USB driver did not accept, and older
+bytes overwritten in its FIFO. Build with
+`-DAIRPODS_MIC_QUEUE_TIMING=ON` to capture queue depth, recent Bluetooth message
+spacing, and worker dequeue age on the first input overrun in a report interval.
+
 The phone sink advertises 48 kHz stereo LHDC v5 only after its startup check,
 alongside classic aptX and SBC. Discovery prefers LHDC, then aptX; a phone may
 initiate any available configuration. Each codec has a bounded parser, and

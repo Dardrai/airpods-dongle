@@ -64,7 +64,7 @@ tusb_desc_device_t const desc_device =
 
     .idVendor           = DONGLE_USB_VENDOR_ID,
     .idProduct          = DONGLE_USB_PRODUCT_ID_AUDIO,
-    .bcdDevice          = CFG_TUD_HID == 2 ? 0x0101 : 0x0100,
+    .bcdDevice          = AIRPODS_HEAD_TRACKING ? 0x0102 : 0x0100,
 
     .iManufacturer      = 0x01,
     .iProduct           = 0x02,
@@ -154,41 +154,46 @@ uint8_t const * tud_descriptor_device_cb(void)
 #define EPNUM_CDC_IN      0x84
 #define EPNUM_HID_IN      0x85
 
-// Separate top-level collections: Windows media keys and NTPods controls.
-static const uint8_t desc_hid_report[] = {
-    TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(1)),
-    HID_USAGE_PAGE_N(DONGLE_USB_VENDOR_USAGE_PAGE, 2),    // Usage Page (vendor FF31)
-    HID_USAGE(DONGLE_USB_VENDOR_USAGE),
-    HID_COLLECTION(HID_COLLECTION_APPLICATION),
-    HID_REPORT_ID(DONGLE_REPORT_ID)                       // Report 2: commands and status
-    HID_LOGICAL_MIN(0x00), HID_LOGICAL_MAX_N(0xff, 2),    // Logical 0..255
-    HID_REPORT_SIZE(DONGLE_USB_REPORT_SIZE_BITS), HID_REPORT_COUNT(DONGLE_USB_REPORT_COUNT), // 63 bytes + report ID
-    HID_USAGE(DONGLE_USB_REPORT_USAGE_CONTROL), HID_FEATURE(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
-    HID_REPORT_ID(DONGLE_RPC_REPORT_ID)                   // Report 3: bounded settings transactions
-    HID_USAGE(DONGLE_USB_REPORT_USAGE_RPC), HID_FEATURE(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
-    HID_COLLECTION_END
-};
+// Keep the legacy media and control report definitions identical in both personalities.
+#define HID_CONTROL_REPORTS \
+    TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(1)), \
+    HID_USAGE_PAGE_N(DONGLE_USB_VENDOR_USAGE_PAGE, 2), \
+    HID_USAGE(DONGLE_USB_VENDOR_USAGE), \
+    HID_COLLECTION(HID_COLLECTION_APPLICATION), \
+    HID_REPORT_ID(DONGLE_REPORT_ID) \
+    HID_LOGICAL_MIN(0x00), HID_LOGICAL_MAX_N(0xff, 2), \
+    HID_REPORT_SIZE(DONGLE_USB_REPORT_SIZE_BITS), HID_REPORT_COUNT(DONGLE_USB_REPORT_COUNT), \
+    HID_USAGE(DONGLE_USB_REPORT_USAGE_CONTROL), HID_FEATURE(HID_DATA | HID_VARIABLE | HID_ABSOLUTE), \
+    HID_REPORT_ID(DONGLE_RPC_REPORT_ID) \
+    HID_USAGE(DONGLE_USB_REPORT_USAGE_RPC), HID_FEATURE(HID_DATA | HID_VARIABLE | HID_ABSOLUTE)
+
+static const uint8_t desc_hid_report[] = { HID_CONTROL_REPORTS, HID_COLLECTION_END };
 
 #if AIRPODS_HEAD_TRACKING
-#define EPNUM_MOTION_IN   0x86
-static const uint8_t desc_hid_motion[] = {
+// Keep motion inside the vendor collection so HIDAPI still lists the legacy usages.
+static const uint8_t desc_hid_audio[] = {
+    HID_CONTROL_REPORTS,
     HID_USAGE_PAGE_N(DONGLE_USB_VENDOR_USAGE_PAGE, 2),
     HID_USAGE(USB_MOTION_USAGE),
-    HID_COLLECTION(HID_COLLECTION_APPLICATION),
+    HID_COLLECTION(HID_COLLECTION_LOGICAL),
     HID_LOGICAL_MIN(0), HID_LOGICAL_MAX_N(255, 2), HID_REPORT_SIZE(8),
     HID_REPORT_ID(USB_MOTION_INPUT_ID)
     HID_REPORT_COUNT(USB_MOTION_SIZE), HID_USAGE(1), HID_INPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
     HID_REPORT_ID(USB_MOTION_RATE_ID)
     HID_REPORT_COUNT(1), HID_USAGE(2), HID_FEATURE(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
+    HID_COLLECTION_END,
     HID_COLLECTION_END
 };
+#define AUDIO_HID_REPORT desc_hid_audio
+#define AUDIO_HID_PACKET_SIZE 64
+#else
+#define AUDIO_HID_REPORT desc_hid_report
+#define AUDIO_HID_PACKET_SIZE 16
 #endif
 
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
-#if AIRPODS_HEAD_TRACKING
-    if (instance == USB_MOTION_INSTANCE) return desc_hid_motion;
-#endif
-    return instance == 0 ? desc_hid_report : NULL;
+    if (instance != 0) return NULL;
+    return descriptor_audio ? AUDIO_HID_REPORT : desc_hid_report;
 }
 
 uint8_t const desc_configuration[] =
@@ -202,11 +207,7 @@ uint8_t const desc_configuration[] =
     // CDC-ACM debug console: control itf, string idx, notif EP, notif size, data OUT, data IN, data EP size
     TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 6, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, EPNUM_CDC_IN, 64),
     TUD_HID_DESCRIPTOR(ITF_NUM_HID, 7, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report), EPNUM_HID_IN, 16, 5),
-#if AIRPODS_HEAD_TRACKING
-    TUD_HID_DESCRIPTOR(ITF_NUM_MOTION, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_motion), EPNUM_MOTION_IN, 64, 5),
-#endif
+                       sizeof(AUDIO_HID_REPORT), EPNUM_HID_IN, AUDIO_HID_PACKET_SIZE, 5),
 
   };
 

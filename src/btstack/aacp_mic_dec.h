@@ -16,6 +16,9 @@ bool aacp_mic_dec_release(void);
 
 // Core0 producer: copies a complete AU; success means queued, not decoded.
 bool aacp_mic_dec_submit(const uint8_t *au, uint16_t len);
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+void aacp_mic_dec_begin_sdu(uint32_t now_us);
+#endif
 
 // Invalidate pending input/output immediately; core1 acknowledges codec reset.
 bool aacp_mic_dec_reset(void);
@@ -25,7 +28,9 @@ void aacp_mic_dec_reset_stats(void);
 // Core1 only: bounded work, no allocation, logging, Bluetooth or USB calls.
 bool aacp_mic_dec_worker_step(void);
 
-// Successful frame counter is monotonic across resets; enqueue is not progress.
+// Both counters are monotonic across resets. Valid includes frames dropped at a full PCM queue.
+uint32_t aacp_mic_dec_valid_frames(void);
+// Frames published to the PCM queue.
 uint32_t aacp_mic_dec_completed(void);
 
 // Core0 requests/retrieves a coherent statistics report without blocking core1.

@@ -39,7 +39,7 @@ class Hid:
                         self.ioctl(fd, 0x81004808, unique, True)  # HIDIOCGRAWUNIQ(256)
                         if unique.split(b'\0', 1)[0].decode('utf-8', 'replace') != serial:
                             continue
-                    # The motion interface shares the serial and report ID 2, but only controls return APDG status.
+                    # Older firmware also exposes a separate motion interface.
                     status = bytearray(64)
                     status[0] = 2
                     if self.ioctl(fd, 0xC0404807, status, True) != 64 or status[:7] != b'\x02' + HEADER:
@@ -238,7 +238,8 @@ TRACE_STATS = ('usb_packets', 'usb_frames', 'usb_gap_max_us', 'usb_bad_packets',
                'ble_scan_requested', 'usb_alternate_setting', 'encode_unit_max_us')
 TRACE_EVENTS = {1: 'drop', 2: 'zero_fill', 3: 'timer_late', 4: 'send_wait',
                 5: 'timeline_recovery', 6: 'controller_flush', 7: 'usb_error',
-                8: 'format', 9: 'game', 10: 'airpods_credit_gap', 11: 'usb_eld_gap'}
+                8: 'format', 9: 'game', 10: 'airpods_credit_gap', 11: 'usb_eld_gap',
+                12: 'usb_rtp_skip', 13: 'usb_duplex_catchup'}
 
 
 def decode_trace(data):
@@ -262,6 +263,10 @@ def decode_trace(data):
             event.update(gap_ms=a, completed_acl_packets=b)
         elif kind == 11:
             event.update(send_gap_us=a, rtp_timestamp=b)
+        elif kind == 12:
+            event.update(skipped_rtp_numbers=a, rtp_timestamp=b)
+        elif kind == 13:
+            event.update(already_dropped_usb_frames=a, pre_catchup_debt_frames=b)
         result['events'].append(event)
     return result
 

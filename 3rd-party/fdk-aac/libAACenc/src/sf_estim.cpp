@@ -163,6 +163,9 @@ static void FDKaacEnc_FDKaacEnc_CalcFormFactorChannel(
   channel
 */
 
+#if defined(__arm__) && defined(FDK_AIRPODS_PROFILE)
+__attribute__((section(".time_critical.fdk_form_factor")))
+#endif
 void FDKaacEnc_CalcFormFactor(QC_OUT_CHANNEL *qcOutChannel[(2)],
                               PSY_OUT_CHANNEL *psyOutChannel[(2)],
                               const INT nChannels) {

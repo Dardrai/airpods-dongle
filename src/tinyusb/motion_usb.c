@@ -83,7 +83,7 @@ void usb_motion_publish(uint32_t owner, const uint8_t report[USB_MOTION_SIZE]) {
 
 void usb_motion_task(void) {
     // An IRQ can publish after the empty check. The next USB tick picks it up.
-    if (!pending || !tud_hid_n_ready(USB_MOTION_INSTANCE)) return;
+    if (!pending || !tud_hid_ready()) return;
     uint8_t report[USB_MOTION_SIZE];
     uint32_t irq = save_and_disable_interrupts();
     uint32_t now = now_ms();
@@ -93,7 +93,7 @@ void usb_motion_task(void) {
     if (fresh) memcpy(report, latest, sizeof(report));
     else pending = false;
     restore_interrupts(irq);
-    if (fresh && tud_hid_n_report(USB_MOTION_INSTANCE, USB_MOTION_INPUT_ID, report, sizeof(report))) {
+    if (fresh && tud_hid_report(USB_MOTION_INPUT_ID, report, sizeof(report))) {
         irq = save_and_disable_interrupts();
         if (revision == copied) pending = false;
         restore_interrupts(irq);

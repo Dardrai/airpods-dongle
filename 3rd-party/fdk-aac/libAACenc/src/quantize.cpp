@@ -1,3 +1,6 @@
+/* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for Android.
+ * 2026-12-02: collect each band peak while writing the quantized spectrum.
+ */
 /* -----------------------------------------------------------------------------
 Software License for The Fraunhofer FDK AAC Codec Library for Android
 
@@ -113,10 +116,10 @@ amm-info@iis.fraunhofer.de
     output: quantized spectrum
 
 *****************************************************************************/
-static void FDKaacEnc_quantizeLines(INT gain, INT noOfLines,
+static INT FDKaacEnc_quantizeLines(INT gain, INT noOfLines,
                                     const FIXP_DBL *mdctSpectrum,
                                     SHORT *quaSpectrum, INT dZoneQuantEnable) {
-  int line;
+  int line, peak = 0;
   FIXP_DBL k = FL2FXCONST_DBL(0.0f);
   FIXP_QTD quantizer = FDKaacEnc_quantTableQ[(-gain) & 3];
   INT quantizershift = ((-gain) >> 2) + 1;
@@ -165,7 +168,9 @@ static void FDKaacEnc_quantizeLines(INT gain, INT noOfLines,
     } else {
       quaSpectrum[line] = 0;
     }
+    peak = fixMax(peak, (INT)fixp_abs(quaSpectrum[line]));
   }
+  return peak;
 }
 
 /*****************************************************************************
@@ -275,13 +280,13 @@ static void FDKaacEnc_invQuantizeLines(INT gain, INT noOfLines,
     output: quantized spectrum
 
 *****************************************************************************/
-void FDKaacEnc_QuantizeSpectrum(INT sfbCnt, INT maxSfbPerGroup, INT sfbPerGroup,
+INT FDKaacEnc_QuantizeSpectrum(INT sfbCnt, INT maxSfbPerGroup, INT sfbPerGroup,
                                 const INT *sfbOffset,
                                 const FIXP_DBL *mdctSpectrum, INT globalGain,
                                 const INT *scalefactors,
                                 SHORT *quantizedSpectrum,
-                                INT dZoneQuantEnable) {
-  INT sfbOffs, sfb;
+                                INT dZoneQuantEnable, UINT *maxValueInSfb) {
+  INT sfbOffs, sfb, peak = 0;
 
   /* in FDKaacEnc_quantizeLines quaSpectrum is calculated with:
         spec^(3/4) * 2^(-3/16*QSS) * 2^(3/4*scale) + k
@@ -292,12 +297,15 @@ void FDKaacEnc_QuantizeSpectrum(INT sfbCnt, INT maxSfbPerGroup, INT sfbPerGroup,
     for (sfb = 0; sfb < maxSfbPerGroup; sfb++) {
       INT scalefactor = scalefactors[sfbOffs + sfb];
 
-      FDKaacEnc_quantizeLines(
+      INT bandPeak = FDKaacEnc_quantizeLines(
           globalGain - scalefactor, /* QSS */
           sfbOffset[sfbOffs + sfb + 1] - sfbOffset[sfbOffs + sfb],
           mdctSpectrum + sfbOffset[sfbOffs + sfb],
           quantizedSpectrum + sfbOffset[sfbOffs + sfb], dZoneQuantEnable);
+      maxValueInSfb[sfbOffs + sfb] = bandPeak;
+      peak = fixMax(peak, bandPeak);
     }
+  return peak;
 }
 
 /*****************************************************************************

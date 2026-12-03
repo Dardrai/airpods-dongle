@@ -1,3 +1,6 @@
+/* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for Android.
+ * 2026-12-02: skip impossible Huffman books and stop once the maximum merge saving is reached.
+ */
 /* -----------------------------------------------------------------------------
 Software License for The Fraunhofer FDK AAC Codec Library for Android
 
@@ -150,6 +153,13 @@ static inline INT FDKaacEnc_findBestBook(const INT* const bc, INT* const book,
 
   int end = CODE_BOOK_ESC_NDX;
 
+  /* The escape book is the only one that can represent a band for which
+     book 10 is invalid. Merging bands preserves that property. */
+  if (bc[CODE_BOOK_ESC_NDX - 1] == INVALID_BITCOUNT &&
+      bc[CODE_BOOK_ESC_NDX] < INVALID_BITCOUNT) {
+    *book = CODE_BOOK_ESC_NDX;
+    return bc[CODE_BOOK_ESC_NDX];
+  }
   for (j = 0; j <= end; j++) {
     if (bc[j] < minBits) {
       minBits = bc[j];
@@ -167,6 +177,9 @@ static inline INT FDKaacEnc_findMinMergeBits(const INT* const bc1,
   DWORD_ALIGNED(bc1);
   DWORD_ALIGNED(bc2);
 
+  if (bc1[CODE_BOOK_ESC_NDX - 1] == INVALID_BITCOUNT ||
+      bc2[CODE_BOOK_ESC_NDX - 1] == INVALID_BITCOUNT)
+    return fixMin(minBits, bc1[CODE_BOOK_ESC_NDX] + bc2[CODE_BOOK_ESC_NDX]);
   for (j = 0; j <= CODE_BOOK_ESC_NDX; j++) {
     minBits = fixMin(minBits, bc1[j] + bc2[j]);
   }
@@ -177,6 +190,10 @@ static inline void FDKaacEnc_mergeBitLookUp(INT* const RESTRICT bc1,
                                             const INT* const RESTRICT bc2) {
   int j;
 
+  if (bc1[CODE_BOOK_ESC_NDX - 1] == INVALID_BITCOUNT) {
+    bc1[CODE_BOOK_ESC_NDX] = fixMin(bc1[CODE_BOOK_ESC_NDX] + bc2[CODE_BOOK_ESC_NDX], INVALID_BITCOUNT);
+    return;
+  }
   for (j = 0; j <= CODE_BOOK_ESC_NDX; j++) {
     FDK_ASSERT(INVALID_BITCOUNT == 0x1FFFFFFF);
     bc1[j] = fixMin(bc1[j] + bc2[j], INVALID_BITCOUNT);
@@ -185,7 +202,8 @@ static inline void FDKaacEnc_mergeBitLookUp(INT* const RESTRICT bc1,
 
 static inline INT FDKaacEnc_findMaxMerge(const INT* const mergeGainLookUp,
                                          const SECTION_INFO* const huffsection,
-                                         const INT maxSfb, INT* const maxNdx) {
+                                         const INT maxSfb, const INT maxSaving,
+                                         INT* const maxNdx) {
   INT i, maxMergeGain = 0;
   int lastMaxNdx = 0;
 
@@ -193,6 +211,9 @@ static inline INT FDKaacEnc_findMaxMerge(const INT* const mergeGainLookUp,
     if (mergeGainLookUp[i] > maxMergeGain) {
       maxMergeGain = mergeGainLookUp[i];
       lastMaxNdx = i;
+      /* Merging saves at most one section header. The merged codebook cannot
+         encode either section more cheaply than its own best codebook. */
+      if (maxMergeGain == maxSaving) break;
     }
   }
   *maxNdx = lastMaxNdx;
@@ -308,7 +329,8 @@ static inline void FDKaacEnc_gmStage2(
     INT maxMergeGain, maxNdx, maxNdxNext, maxNdxLast;
 
     maxMergeGain =
-        FDKaacEnc_findMaxMerge(mergeGainLookUp, huffsection, maxSfb, &maxNdx);
+        FDKaacEnc_findMaxMerge(mergeGainLookUp, huffsection, maxSfb,
+                               sideInfoTab[0], &maxNdx);
 
     /* exit while loop if no more gain is possible */
     if (maxMergeGain <= 0) break;

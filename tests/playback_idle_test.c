@@ -197,6 +197,8 @@ static void avdtp_start_stream_accept(unsigned cid,unsigned seid) {
 static bool aaceld_encoder_init(void) { ++resets; return encoder_ready; }
 static bool usb_mic_requested(void) { return mic_requested; }
 static void usb_media_cancel_volume(void) {}
+static unsigned volume_ownership_losses;
+static void bluetooth_volume_ownership_lost(void) { ++volume_ownership_losses; }
 static bool aacp_mic_requested(void) { return mic_requested || call_capture; }
 static bool aacp_mic_active(void) { return mic_active; }
 static uint8_t avdtp_subevent_signaling_accept_get_local_seid(const uint8_t *p) { return *p; }
@@ -371,8 +373,10 @@ static void fresh_usb_start_reclaims_peer_suspend(void) {
 }
 static void ownership_loss_is_passive_until_explicit_claim(void) {
     fixture();set_usb_streaming(true);audio_owned=false;
+    unsigned losses=volume_ownership_losses;
     phone_continuity=(playback_continuity_t){.armed=true,.deficit_us=80000,.last_us=1000};
     dongle_playback_ownership_changed(false);
+    assert(volume_ownership_losses==losses+1);
     assert(!phone_continuity.armed && !phone_continuity.deficit_us);
     assert(!media_tracker.streaming && !is_streaming && suspends==1 && usb_pauses==1);
     assert(get_a2dp_connected_flag()); // The standby dongle keeps its connected USB endpoint.
@@ -382,6 +386,7 @@ static void ownership_loss_is_passive_until_explicit_claim(void) {
     assert(!starts && !closes && suspends==1 && usb_pauses==1);
     assert(get_a2dp_connected_flag());
     audio_owned=true;dongle_playback_ownership_changed(true);playback_idle_poll(++now);
+    assert(volume_ownership_losses==losses+1);
     assert(starts==1 && playback_idle_phase==PLAYBACK_STARTING && usb_pause_cancels==1);
     accept(AVDTP_SI_START,5);assert(media_tracker.streaming);
     assert(get_a2dp_connected_flag());

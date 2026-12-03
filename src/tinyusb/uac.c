@@ -57,6 +57,7 @@
  static _Atomic bool need_change_bt_volume;
  static _Atomic uint32_t volume_set_revision;
  static _Atomic uint32_t volume_set_generation;
+ static _Atomic uint32_t volume_set_ownership_epoch;
  static _Atomic uint32_t volume_set_receipt;
 
  #define N_SAMPLE_RATES  TU_ARRAY_SIZE(sample_rates)
@@ -103,6 +104,7 @@
  static bool usb_suspended;
  static _Atomic bool usb_host_available;
  static bool mic_interface_open;
+ static _Atomic uint32_t mic_zero_samples, mic_short_bytes, mic_overwritten_bytes;
  static bool speaker_active;
  static uint32_t speaker_last_packet_us;
  static _Atomic bool volume_notification_pending;
@@ -162,7 +164,14 @@
    atomic_store_explicit(&usb_host_available, usb_mounted && !usb_suspended, memory_order_release);
    bool wanted = usb_mounted && !usb_suspended && usb_audio_available() && mic_interface_open;
    if (!wanted && !speaker_active) usb_media_cancel_volume();
-   if (wanted != usb_mic_request_wanted(&mic_request)) aacp_mic_pcm_reset();
+   if (wanted != usb_mic_request_wanted(&mic_request)) {
+     if (wanted) {
+       atomic_store_explicit(&mic_zero_samples, 0, memory_order_relaxed);
+       atomic_store_explicit(&mic_short_bytes, 0, memory_order_relaxed);
+       atomic_store_explicit(&mic_overwritten_bytes, 0, memory_order_relaxed);
+     }
+     aacp_mic_pcm_reset();
+   }
    usb_mic_request_set(&mic_request, wanted);
  }
 
@@ -469,6 +478,7 @@ void tinyusb_control_task(void){
      TU_VERIFY(usb_audio_volume_value(buf, request->wLength, &requested_volume));
      atomic_store_explicit(&volume[request->bChannelNumber], requested_volume, memory_order_release);
      atomic_store_explicit(&volume_set_generation, usb_media_generation(), memory_order_release);
+     atomic_store_explicit(&volume_set_ownership_epoch, aacp_audio_ownership_epoch(), memory_order_release);
      atomic_store_explicit(&volume_set_receipt, usb_media_volume_sent(), memory_order_release);
      atomic_fetch_add_explicit(&volume_set_revision, 1u, memory_order_release);
 
@@ -636,6 +646,12 @@ void tinyusb_control_task(void){
    return true;
  }
 
+ void usb_mic_take_losses(uint32_t *zero_samples, uint32_t *short_bytes, uint32_t *overwritten_bytes) {
+   *zero_samples = atomic_exchange_explicit(&mic_zero_samples, 0, memory_order_relaxed);
+   *short_bytes = atomic_exchange_explicit(&mic_short_bytes, 0, memory_order_relaxed);
+   *overwritten_bytes = atomic_exchange_explicit(&mic_overwritten_bytes, 0, memory_order_relaxed);
+ }
+
  // Feed the mic EP IN: called by the audio driver before each IN transfer is
  // loaded. Pull 1ms of samples (64 @ 64 kHz) from the decoder's PCM ring and
  // zero-fill any shortfall so the host always gets a full frame.
@@ -648,11 +664,23 @@ void tinyusb_control_task(void){
 
    int16_t buf[USB_MIC_SAMPLE_RATE / 1000];   // 64 samples / ms, mono
    uint32_t got = 0;
-   if (cur_alt_setting == 1 && usb_mic_requested())
+   bool capturing = cur_alt_setting == 1 && usb_mic_requested();
+   if (capturing)
      got = aacp_mic_usb_read(buf, TU_ARRAY_SIZE(buf));
    memset(buf + got, 0, sizeof(buf) - got * sizeof(*buf));
 
-   tud_audio_write(buf, sizeof(buf));
+   // TinyUSB writes to an overwritable FIFO before arming the next transfer.
+   tu_fifo_t *fifo = capturing ? tud_audio_get_ep_in_ff() : NULL;
+   uint16_t remaining = fifo ? tu_fifo_remaining(fifo) : sizeof(buf);
+   uint16_t written = tud_audio_write(buf, sizeof(buf));
+   if (capturing) {
+     if (got < TU_ARRAY_SIZE(buf))
+       atomic_fetch_add_explicit(&mic_zero_samples, TU_ARRAY_SIZE(buf) - got, memory_order_relaxed);
+     if (written < sizeof(buf))
+       atomic_fetch_add_explicit(&mic_short_bytes, sizeof(buf) - written, memory_order_relaxed);
+     if (written > remaining)
+       atomic_fetch_add_explicit(&mic_overwritten_bytes, written - remaining, memory_order_relaxed);
+   }
    return true;
  }
 
@@ -708,10 +736,11 @@ void audio_control_task(void)
    uint32_t saved = save_and_disable_interrupts();
    bool changed=atomic_exchange_explicit(&need_change_bt_volume, false, memory_order_acq_rel);
    uint32_t revision=usb_volume_set_revision(), generation=usb_volume_set_generation();
+   uint32_t ownership_epoch=atomic_load_explicit(&volume_set_ownership_epoch, memory_order_acquire);
    uint32_t receipt=atomic_load_explicit(&volume_set_receipt, memory_order_acquire);
    int16_t requested=atomic_load_explicit(&volume[0], memory_order_acquire);
    restore_interrupts(saved);
-   if (changed && generation==usb_media_generation() && usb_host_active()) {
+   if (changed && generation==usb_media_generation() && ownership_epoch==aacp_audio_ownership_epoch() && usb_host_active()) {
     // Mute is applied to PCM; AVRCP zero would erase the level on readback.
     set_bt_volume_from_usb(requested,revision,generation,receipt);
     atomic_store_explicit(&volume_notification_pending, true, memory_order_release);

@@ -5,9 +5,8 @@
 #include <stdint.h>
 
 #define USB_MOTION_USAGE 0x03
-#define USB_MOTION_INSTANCE 1
-#define USB_MOTION_INPUT_ID 1
-#define USB_MOTION_RATE_ID 2
+#define USB_MOTION_INPUT_ID 4
+#define USB_MOTION_RATE_ID 5
 #define USB_MOTION_SIZE 50
 
 void usb_motion_reset(void);

@@ -41,6 +41,8 @@ bool aacp_is_connected(void);
 // Audio authority is separate from the retained control connection. Unknown or
 // relinquished ownership cannot start media or change physical volume.
 bool aacp_audio_owned(void);
+// Changes on yield. A standby USB volume edit stays current through the next claim.
+uint32_t aacp_audio_ownership_epoch(void);
 void aacp_bud_activity(uint8_t connection,uint8_t wear);
 bool aacp_bud_activity_wanted(void);
 // Explicit button/app Connect intent, bound to the selected saved AirPods peer.
@@ -85,6 +87,8 @@ void aacp_mic_stop(void);
 bool aacp_mic_active(void);
 // Physical uplink/drain only; the broader active guard also owns playback cleanup.
 bool aacp_mic_uplink_active(void);
+// The USB microphone has recently decoded an AirPods unit on the normal 150 ms buffer.
+bool aacp_mic_usb_receiving(void);
 // Playback repair failure requires a fresh USB capture request, never an automatic loop.
 void aacp_mic_recovery_failed(void);
 

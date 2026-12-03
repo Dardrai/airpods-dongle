@@ -301,6 +301,28 @@ static bool bt_volume_change_resolve(void) {
     bt_volume_publish();
     return true;
 }
+static void bt_volume_standby(void) {
+    usb_media_cancel_volume();
+    if (!usb_volume_relay.host_deferred) usb_volume_relay.host_pending=false;
+    sink_volume.pending=false;
+    sink_volume.known=false;
+    usb_volume_relay.readback_pending=false;
+    usb_volume_relay.change_pending=false;
+    _bt_sink_volume_changed=false;
+}
+
+void bluetooth_volume_ownership_lost(void) {
+    // Both ownership edges can arrive before the next poll on the same AVRCP link.
+    bt_volume_authority_poll();
+    usb_volume_relay.set_revision=usb_volume_set_revision();
+    usb_volume_relay.host_deferred=false;
+    usb_volume_relay.host_exact=false;
+    usb_volume_relay.standby_generation=0;
+    host_volume_write=false;
+    sink_volume.inflight=false; // A late ACK belongs to the previous owner visit.
+    bt_volume_standby();
+}
+
 static void bt_volume_relay_poll(uint32_t now) {
     if (usb_volume_relay.change_pending && (uint32_t)(now-usb_volume_relay.readback_since)>=1000u) {
         bt_volume_retire_older_request();
@@ -310,15 +332,7 @@ static void bt_volume_relay_poll(uint32_t now) {
     }
     if (bt_volume_host_managed()) return;
     if (!aacp_audio_owned()) {
-        usb_media_cancel_volume();
-        // Only a SET actually received in standby is deferred. Losing authority
-        // while an older owned SET awaits ACK must not turn it into a new intent.
-        if (!usb_volume_relay.host_deferred) usb_volume_relay.host_pending=false;
-        sink_volume.pending=false; // An already-sent command may finish, but must never retry after yield.
-        usb_volume_relay.readback_pending=false;
-        usb_volume_relay.change_pending=false;
-        sink_volume.known=false;
-        _bt_sink_volume_changed=false;
+        bt_volume_standby();
         return;
     }
     if (usb_volume_relay.host_deferred && !sink_volume.inflight) {

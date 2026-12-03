@@ -23,7 +23,11 @@
 
 typedef struct {
     uint32_t generation;
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    uint32_t queued_us;
+#endif
     uint16_t length;
+    bool follows_gap;
     uint8_t data[MIC_AU_MAX];
 } mic_input_t;
 
@@ -45,12 +49,34 @@ _Static_assert(sizeof(mic_input_t) * MIC_INPUT_FRAMES +
 static mic_input_t MIC_SCRATCH_Y("mic_input") input[MIC_INPUT_FRAMES];
 static mic_output_t output[MIC_OUTPUT_FRAMES];
 static _Atomic uint32_t input_written, input_read;
+// Only the Bluetooth producer records missed input and tags the next accepted AU.
+static bool input_gap;
+static uint32_t input_gap_generation;
 static _Atomic uint32_t output_written, output_read;
 static uint32_t output_offset; // USB consumer only
 static _Atomic uint32_t generation = 1u;
 static _Atomic uint32_t reset_ack;
+static _Atomic uint32_t valid_frames;
 static _Atomic uint32_t completed;
 static _Atomic uint32_t queue_overruns;
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+static _Atomic uint32_t mic_dequeue_us;
+static uint32_t mic_sdu_us, mic_sdu_gap_us, mic_previous_gap_us;
+static uint16_t mic_sdu_pending, mic_sdu_au;
+static struct {
+    uint32_t count, at_us, gap_us, previous_gap_us, oldest_us, dequeue_age_us;
+    uint16_t pending_at_sdu, rejected_au;
+} mic_queue_timing;
+
+void aacp_mic_dec_begin_sdu(uint32_t now_us) {
+    mic_previous_gap_us = mic_sdu_gap_us;
+    mic_sdu_gap_us = mic_sdu_us ? now_us - mic_sdu_us : 0;
+    mic_sdu_us = now_us;
+    mic_sdu_au = 0;
+    mic_sdu_pending = (uint16_t)(atomic_load_explicit(&input_written, memory_order_relaxed) -
+        atomic_load_explicit(&input_read, memory_order_acquire));
+}
+#endif
 static _Atomic bool reset_stats_requested, report_requested, report_ready;
 static _Atomic bool decoder_failed;
 static _Atomic(HANDLE_AACDECODER) mic_dec;
@@ -79,7 +105,7 @@ typedef struct {
     uint64_t sq_sum;
     uint32_t samples;
     int32_t peak;
-    uint32_t overruns;
+    uint32_t overruns, output_overruns;
 } mic_stats_t;
 static mic_stats_t stats, report;
 
@@ -169,21 +195,53 @@ bool aacp_mic_dec_submit(const uint8_t *au, uint16_t length) {
     }
     uint32_t w = atomic_load_explicit(&input_written, memory_order_relaxed);
     uint32_t r = atomic_load_explicit(&input_read, memory_order_acquire);
+    uint32_t current = atomic_load_explicit(&generation, memory_order_acquire);
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    ++mic_sdu_au;
+#endif
     if (w - r == MIC_INPUT_FRAMES) {
         atomic_fetch_add_explicit(&queue_overruns, 1u, memory_order_relaxed);
-        aacp_mic_pcm_reset(); // Drop the generation rather than build stale latency.
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+        if (mic_queue_timing.count++ == 0) {
+            uint32_t dequeue = atomic_load_explicit(&mic_dequeue_us, memory_order_acquire);
+            uint32_t now_us = time_us_32();
+            mic_queue_timing.at_us = now_us;
+            mic_queue_timing.gap_us = mic_sdu_gap_us;
+            mic_queue_timing.previous_gap_us = mic_previous_gap_us;
+            mic_queue_timing.oldest_us = now_us - input[r % MIC_INPUT_FRAMES].queued_us;
+            mic_queue_timing.dequeue_age_us = dequeue ? now_us - dequeue : 0;
+            mic_queue_timing.pending_at_sdu = mic_sdu_pending;
+            mic_queue_timing.rejected_au = mic_sdu_au;
+        }
+#endif
+        input_gap = true;
+        input_gap_generation = current;
         return false;
     }
     mic_input_t *job = &input[w % MIC_INPUT_FRAMES];
-    job->generation = atomic_load_explicit(&generation, memory_order_acquire);
+    job->generation = current;
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    job->queued_us = mic_sdu_us;
+#endif
     job->length = length;
+    job->follows_gap = input_gap && input_gap_generation == current;
+    input_gap = false;
     memcpy(job->data, au, length);
     atomic_store_explicit(&input_written, w + 1u, memory_order_release);
     aacp_mic_dec_wake_worker();
     return true;
 }
 
+static bool clear_decoder_history(HANDLE_AACDECODER decoder) {
+    decode_flags = AACDEC_CLRHIST;
+    if (aacDecoder_SetParam(decoder, AAC_TPDEC_CLEAR_BUFFER, 1) == AAC_DEC_OK)
+        return true;
+    atomic_store_explicit(&decoder_failed, true, memory_order_release);
+    return false;
+}
+
 static bool decode_job(HANDLE_AACDECODER decoder, const mic_input_t *job) {
+    if (job->follows_gap && !clear_decoder_history(decoder)) return false;
     UCHAR *bytes[] = {(UCHAR *)job->data};
     UINT size = job->length, valid = size;
     if (aacDecoder_Fill(decoder, bytes, &size, &valid) != AAC_DEC_OK || valid != 0)
@@ -202,9 +260,13 @@ static bool decode_job(HANDLE_AACDECODER decoder, const mic_input_t *job) {
     // its generation too, so the USB reader rejects even that final race.
     if (job->generation != atomic_load_explicit(&generation, memory_order_acquire))
         return true;
+    atomic_fetch_add_explicit(&valid_frames, 1u, memory_order_release);
     uint32_t w = atomic_load_explicit(&output_written, memory_order_relaxed);
     uint32_t r = atomic_load_explicit(&output_read, memory_order_acquire);
-    if (w - r == MIC_OUTPUT_FRAMES) return false;
+    if (w - r == MIC_OUTPUT_FRAMES) {
+        ++stats.output_overruns;
+        return true;
+    }
     mic_output_t *frame = &output[w % MIC_OUTPUT_FRAMES];
     frame->generation = job->generation;
     for(unsigned i=0;i<MIC_FRAME_SAMPLES;++i)frame->samples[i]=mic_pcm_s16(decoded_pcm[i]);
@@ -249,11 +311,10 @@ bool aacp_mic_dec_worker_step(void) {
     }
     uint32_t current = atomic_load_explicit(&generation, memory_order_acquire);
     if (current != worker_generation) {
-        decode_flags = AACDEC_CLRHIST;
-        if (aacDecoder_SetParam(decoder, AAC_TPDEC_CLEAR_BUFFER, 1) != AAC_DEC_OK) {
-            atomic_store_explicit(&decoder_failed, true, memory_order_release);
-            return true;
-        }
+        if (!clear_decoder_history(decoder)) return true;
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+        atomic_store_explicit(&mic_dequeue_us, 0, memory_order_release);
+#endif
         worker_generation = current;
         atomic_store_explicit(&reset_ack, current, memory_order_release);
         worked = true;
@@ -269,6 +330,9 @@ bool aacp_mic_dec_worker_step(void) {
             stats.errors_total++;
             aacp_mic_pcm_reset();
         }
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+        atomic_store_explicit(&mic_dequeue_us, time_us_32(), memory_order_release);
+#endif
         atomic_store_explicit(&input_read, r + 1u, memory_order_release);
         worked = true;
     }
@@ -285,11 +349,19 @@ bool aacp_mic_dec_worker_step(void) {
     return worked;
 }
 
+uint32_t aacp_mic_dec_valid_frames(void) {
+    return atomic_load_explicit(&valid_frames, memory_order_acquire);
+}
+
 uint32_t aacp_mic_dec_completed(void) {
     return atomic_load_explicit(&completed, memory_order_acquire);
 }
 
 void aacp_mic_dec_reset_stats(void) {
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    mic_sdu_us = mic_sdu_gap_us = mic_previous_gap_us = 0;
+    mic_queue_timing.count = 0;
+#endif
     atomic_store_explicit(&reset_stats_requested, true, memory_order_release);
     aacp_mic_dec_wake_worker();
 }
@@ -309,12 +381,22 @@ void aacp_mic_dec_poll(void) {
     atomic_store_explicit(&report_ready, false, memory_order_release);
     uint32_t rms = snapshot.samples ?
         (uint32_t)sqrtf((float)(snapshot.sq_sum / snapshot.samples)) : 0;
-    printf("[DEC] ok/s=%lu err=%lu(total %lu) dec_us avg/max=%lu/%lu rms=%lu peak=%ld queue_overrun=%lu\n",
+    printf("[DEC] ok/s=%lu err=%lu(total %lu) dec_us avg/max=%lu/%lu rms=%lu peak=%ld queue_overrun=%lu output_overrun=%lu\n",
            (unsigned long)snapshot.ok, (unsigned long)snapshot.errors,
            (unsigned long)snapshot.errors_total,
            (unsigned long)(snapshot.ok ? snapshot.us_sum / snapshot.ok : 0),
            (unsigned long)snapshot.us_max, (unsigned long)rms, (long)snapshot.peak,
-           (unsigned long)snapshot.overruns);
+           (unsigned long)snapshot.overruns, (unsigned long)snapshot.output_overruns);
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    if (mic_queue_timing.count) {
+        printf("[MIC_QUEUE] lost=%lu at_us=%lu sdu_gap_us=%lu previous_gap_us=%lu oldest_us=%lu dequeue_age_us=%lu pending_at_sdu=%u rejected_au=%u\n",
+               (unsigned long)mic_queue_timing.count, (unsigned long)mic_queue_timing.at_us,
+               (unsigned long)mic_queue_timing.gap_us, (unsigned long)mic_queue_timing.previous_gap_us,
+               (unsigned long)mic_queue_timing.oldest_us, (unsigned long)mic_queue_timing.dequeue_age_us,
+               mic_queue_timing.pending_at_sdu, mic_queue_timing.rejected_au);
+        mic_queue_timing.count = 0;
+    }
+#endif
     aacp_mic_dec_wake_worker();
 }
 

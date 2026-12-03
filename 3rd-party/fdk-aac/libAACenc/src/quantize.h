@@ -1,3 +1,6 @@
+/* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for Android.
+ * 2026-12-02: return spectral-band peaks from the quantizer.
+ */
 /* -----------------------------------------------------------------------------
 Software License for The Fraunhofer FDK AAC Codec Library for Android
 
@@ -109,11 +112,12 @@ amm-info@iis.fraunhofer.de
 
 #define MAX_QUANT 8191
 
-void FDKaacEnc_QuantizeSpectrum(INT sfbCnt, INT maxSfbPerGroup, INT sfbPerGroup,
+INT FDKaacEnc_QuantizeSpectrum(INT sfbCnt, INT maxSfbPerGroup, INT sfbPerGroup,
                                 const INT *sfbOffset,
                                 const FIXP_DBL *mdctSpectrum, INT globalGain,
                                 const INT *scalefactors,
-                                SHORT *quantizedSpectrum, INT dZoneQuantEnable);
+                                SHORT *quantizedSpectrum, INT dZoneQuantEnable,
+                                UINT *maxValueInSfb);
 
 FIXP_DBL FDKaacEnc_calcSfbDist(const FIXP_DBL *mdctSpectrum,
                                SHORT *quantSpectrum, INT noOfLines, INT gain,

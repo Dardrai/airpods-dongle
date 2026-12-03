@@ -15,15 +15,16 @@ the diagnostic tools and confirms setting writes through fresh device reports.
 ## Head tracking preview
 
 Build with `-DAIRPODS_HEAD_TRACKING=ON` for AirPods Pro 3 motion over USB HID.
-On the audio personality (`CAFE:4015`, USB device revision `0x0101`), find the
-HID collection with usage page `0xFF31` and usage `0x03`. Match its USB serial
-to the dongle selected for playback. The existing HID control collection and
-stereo UAC2 formats keep their existing IDs. The control-only personality
-does not expose motion.
+On the audio personality (`CAFE:4015`, USB device revision `0x0102`), find the
+vendor HID collection with usage page `0xFF31` and usage `0x01`. Match its USB
+serial to the dongle selected for playback. Motion is nested under that
+collection at usage `0x03`, keeping the legacy HID collection list and stereo
+UAC2 formats. Linux sees one hidraw device per dongle. The control-only
+personality does not expose motion.
 
-- Feature report `[0x02, 100]` requests a 10 ms interval. Use `[0x02, 50]`
-  for 20 ms or `[0x02, 30]` for approximately 33.3 ms. Renew once per second
-  and send `[0x02, 0]` to stop. Game Mode caps this stream at 30 Hz while its
+- Feature report `[0x05, 100]` requests a 10 ms interval. Use `[0x05, 50]`
+  for 20 ms or `[0x05, 30]` for approximately 33.3 ms. Renew once per second
+  and send `[0x05, 0]` to stop. Game Mode caps this stream at 30 Hz while its
   low-latency mode is requested and until normal buffering is restored.
   GET returns the requested rate. Measure the delivered rate from the AirPods'
   sample timestamps. A new USB rate request discards pending motion from the
@@ -35,7 +36,9 @@ does not expose motion.
   USB suspend or detach revokes the request. The dongle waits for its AirPods
   audio ownership, a known bud role and the advertised Pro 3 motion service.
   Microphone use suspends motion.
-- Read input report ID `0x01`, 51 bytes including the ID. Offsets below begin
+- Read input report ID `0x04`, 51 bytes including the ID. Revision `0x0101`
+  used input ID `0x01` and feature ID `0x02` on a separate interface with
+  usage `0x03`. Offsets below begin
   immediately after the ID. Integers are little-endian and vectors are in the
   bud's raw axis order.
 

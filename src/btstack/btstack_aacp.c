@@ -21,6 +21,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+#include "pico/time.h"
+#endif
 
 #include "btstack.h"
 #include "btstack_aacp.h"
@@ -38,9 +41,11 @@
 #include "../tinyusb/motion_usb.h"
 #endif
 
-static atomic_bool audio_authority;
+// Low bit is ownership. Each yield starts a new visit for USB volume requests.
+static _Atomic uint32_t audio_authority;
 
-bool aacp_audio_owned(void) { return atomic_load_explicit(&audio_authority, memory_order_acquire); }
+bool aacp_audio_owned(void) { return (atomic_load_explicit(&audio_authority, memory_order_acquire)&1u)!=0; }
+uint32_t aacp_audio_ownership_epoch(void) { return atomic_load_explicit(&audio_authority, memory_order_acquire)>>1; }
 
 static _Atomic aacp_mic_owner_t mic_owner;
 static atomic_flag mic_reader = ATOMIC_FLAG_INIT;
@@ -248,6 +253,7 @@ static void control_reset(void) {
     head_motion_reset();
 #endif
     ++control_session;
+    receive_buffer_last = 0;
     memset(&bud_activity,0,sizeof(bud_activity));
     route_event('e',0,0);
     dongle_readback_clear(&control_readback);
@@ -293,7 +299,8 @@ static bool aacp_mic_preparing;
 static bool aacp_mic_start_waiting_for_reset;
 static bool aacp_mic_gap_reset;
 static uint32_t aacp_mic_prepare_since_ms;
-static uint32_t aacp_mic_completed_seen;
+static uint32_t aacp_mic_completed_seen, aacp_mic_valid_seen;
+static atomic_uint mic_usb_progress_ms;
 static uint8_t aacp_mic_restarts;
 static uint8_t aacp_mic_stop_retries;
 static uint32_t aacp_mic_stop_since_ms, aacp_last_uplink_ms;
@@ -301,7 +308,7 @@ static btstack_timer_source_t aacp_mic_stats_timer;
 static struct {
     uint32_t sdu_interval, au_interval;
     uint16_t demux_short;
-    uint32_t last_sdu_ms;
+    uint32_t last_decode_ms;
 } mic_stats;
 
 static void aacp_packet_handler(uint8_t, uint16_t, uint8_t *, uint16_t);
@@ -309,6 +316,7 @@ static void aacp_schedule_retry(void);
 static void aacp_try_mic_start(void);
 
 static void aacp_mic_teardown(void) {
+    atomic_store_explicit(&mic_usb_progress_ms, 0, memory_order_release);
     aacp_mic_running = false;
     aacp_mic_preparing = false;
     aacp_mic_playback_waiting=false;
@@ -358,7 +366,6 @@ void aacp_media_disconnected(void) {
 void aacp_init(void) {
     memset(&routing, 0, sizeof(routing));
     routing_revision=1; routing_nonce=0; routing_action=0;
-    atomic_store_explicit(&audio_authority, false, memory_order_release);
     pair_irk_known=false;
     pair_case_supported=false;
     memset(pair_irk,0,sizeof(pair_irk));
@@ -404,8 +411,6 @@ void aacp_connect(bd_addr_t addr) {
     }
     routing.pending = requested;
     routing.since = requested_since;
-    // A new media signaling connection must resolve who owns the buds before Start.
-    atomic_store_explicit(&audio_authority, false, memory_order_release);
     if (memcmp(pair_key_address,addr,sizeof(pair_key_address))) {
         pair_irk_known=false;
         pair_case_supported=false;
@@ -424,6 +429,11 @@ void aacp_connect(bd_addr_t addr) {
 bool aacp_is_connected(void) { return aacp_connected; }
 bool aacp_mic_active(void) { return aacp_mic_remote_active || aacp_mic_restore_required; }
 bool aacp_mic_uplink_active(void) { return aacp_mic_remote_active || aacp_mic_stopping; }
+bool aacp_mic_usb_receiving(void) {
+    uint32_t stamp = atomic_load_explicit(&mic_usb_progress_ms, memory_order_acquire);
+    return stamp && usb_mic_requested() && aacp_audio_owned() &&
+        (uint32_t)(btstack_run_loop_get_time_ms() - (stamp - 1u)) < 150u;
+}
 void aacp_mic_recovery_failed(void) {
     aacp_mic_want=false; aacp_mic_failed=true;
 }
@@ -485,10 +495,14 @@ void aacp_receive_buffer_cancel(void) {
 }
 
 static void routing_authority(bool allowed) {
-    bool previous = atomic_exchange_explicit(&audio_authority, allowed, memory_order_acq_rel);
-    if (previous != allowed) dongle_playback_ownership_changed(allowed);
+    uint32_t state = atomic_load_explicit(&audio_authority, memory_order_relaxed);
+    bool owned = (state & 1u) != 0;
+    if (owned == allowed) return;
+    // Bluetooth is the only writer. Publish the new owner and epoch together to the USB IRQ.
+    atomic_store_explicit(&audio_authority, state + 1u, memory_order_release);
+    dongle_playback_ownership_changed(allowed);
 #if AIRPODS_HEAD_TRACKING
-    if (previous && !allowed) usb_motion_invalidate();
+    if (!allowed) usb_motion_invalidate();
 #endif
 }
 
@@ -509,7 +523,7 @@ static bool routing_request_takeover(const uint8_t peer[6],bool automatic) {
         routing_cancel();
         memset(&routing, 0, sizeof(routing));
         memcpy(routing.peer, peer, 6);
-        atomic_store_explicit(&audio_authority, false, memory_order_release);
+        routing_authority(false);
     }
     routing.pending = true;
     routing.confirmed = false;
@@ -1132,12 +1146,20 @@ static void aacp_channel_failed(void) {
 }
 
 static void aacp_mic_update_progress(void) {
+    if (!aacp_mic_want || !aacp_mic_running || !aacp_mic_requested()) return;
     uint32_t completed = aacp_mic_dec_completed();
-    if (completed == aacp_mic_completed_seen) return;
-    aacp_mic_completed_seen = completed;
-    if (aacp_mic_want && aacp_mic_running && aacp_mic_requested()) {
-        mic_stats.last_sdu_ms = btstack_run_loop_get_time_ms();
+    uint32_t valid = aacp_mic_dec_valid_frames();
+    if (valid == aacp_mic_valid_seen && completed == aacp_mic_completed_seen) return;
+    uint32_t now = btstack_run_loop_get_time_ms();
+    if (valid != aacp_mic_valid_seen) {
+        aacp_mic_valid_seen = valid;
+        mic_stats.last_decode_ms = now;
         aacp_mic_gap_reset = false;
+    }
+    if (completed != aacp_mic_completed_seen) {
+        aacp_mic_completed_seen = completed;
+        if (receive_buffer_last == 150 && atomic_load_explicit(&mic_owner, memory_order_acquire) == AACP_MIC_USB)
+            atomic_store_explicit(&mic_usb_progress_ms, now + 1u, memory_order_release);
     }
 }
 
@@ -1149,12 +1171,15 @@ static void aacp_mic_stats_report(btstack_timer_source_t *ts) {
     if (!aacp_mic_want || !aacp_mic_running || !aacp_connected) return;
     aacp_mic_update_progress();
     uint32_t now = btstack_run_loop_get_time_ms();
-    printf("[MIC] sdu/s=%lu au/s=%lu malformed=%u\n",
+    uint32_t zero_samples, short_bytes, overwritten_bytes;
+    usb_mic_take_losses(&zero_samples, &short_bytes, &overwritten_bytes);
+    printf("[MIC] sdu/s=%lu au/s=%lu malformed=%u usb_zero_samples=%lu usb_short_bytes=%lu usb_overwritten_bytes=%lu\n",
            (unsigned long)mic_stats.sdu_interval,
-           (unsigned long)mic_stats.au_interval, mic_stats.demux_short);
+           (unsigned long)mic_stats.au_interval, mic_stats.demux_short,
+           (unsigned long)zero_samples, (unsigned long)short_bytes, (unsigned long)overwritten_bytes);
     aacp_mic_dec_report();
     mic_stats.sdu_interval = mic_stats.au_interval = 0;
-    if ((uint32_t)(now - mic_stats.last_sdu_ms) >= 2000) {
+    if ((uint32_t)(now - mic_stats.last_decode_ms) >= 2000) {
         aacp_drop_mic_commands();
         bool restart = aacp_mic_restarts++ < AACP_MIC_RESTARTS;
         aacp_mic_teardown();
@@ -1352,7 +1377,8 @@ static void aacp_handle_can_send_now(void) {
         aacp_mic_restore_required=true;
         aacp_mic_restore_started=aacp_mic_restore_complete=false;
         aacp_mic_completed_seen = aacp_mic_dec_completed();
-        mic_stats.last_sdu_ms = btstack_run_loop_get_time_ms();
+        aacp_mic_valid_seen = aacp_mic_dec_valid_frames();
+        mic_stats.last_decode_ms = btstack_run_loop_get_time_ms();
         btstack_run_loop_remove_timer(&aacp_mic_stats_timer);
         btstack_run_loop_set_timer_handler(&aacp_mic_stats_timer, aacp_mic_stats_report);
         btstack_run_loop_set_timer(&aacp_mic_stats_timer, 1000);
@@ -1558,10 +1584,13 @@ static void aacp_handle_audio_sdu(const uint8_t *sdu, uint16_t size) {
         return;
     }
     mic_stats.sdu_interval++;
-    if (!aacp_mic_gap_reset && (uint32_t)(now - mic_stats.last_sdu_ms) >= 2000) {
+    if (!aacp_mic_gap_reset && (uint32_t)(now - mic_stats.last_decode_ms) >= 2000) {
         if (!aacp_mic_dec_reset()) return;
         aacp_mic_gap_reset = true;
     }
+#if defined(DONGLE_MIC_QUEUE_TIMING)
+    aacp_mic_dec_begin_sdu(time_us_32());
+#endif
     for (unsigned off = TYPE58_HEADER_LEN; off < size;) {
         if (!aacp_mic_requested()) {
             aacp_mic_stop();

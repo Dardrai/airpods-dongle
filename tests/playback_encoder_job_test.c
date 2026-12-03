@@ -70,7 +70,7 @@ static void prepare_run_commit_is_one_unit(void) {
     dongle_playback_encode_complete();
     assert(!playback_encoder_busy() && media_tracker.samples_ready==960);
     assert(media_tracker.codec_num_frames==1 && media_tracker.codec_storage_count==324);
-    assert(aaceld_frame_sequence==0 && !media_tracker.rtp_timestamp);
+    assert(aaceld_frame_sequence==4095 && !media_tracker.rtp_timestamp);
     encode_hook=NULL;
     synchronous_request=true;
     playback_prepare_packet(&media_tracker,now);run_unlocked();dongle_playback_encode_complete();
@@ -142,6 +142,56 @@ static void failure_discards_partial_packet(void) {
     assert(!encoder_errors && media_tracker.streaming && !media_tracker.codec_num_frames);
     assert(consumed==480 && media_tracker.samples_ready==480);
 }
+static void suspend_preserves_next_eld_unit(void) {
+    for (unsigned pending = 0; pending <= 3; ++pending) {
+        initialize(4,480,324,10,986);
+        playback_game = (playback_game_t){0};
+        is_usb_streaming = true;
+        aaceld_frame_sequence = eld_sequence = 4094;
+        media_tracker.samples_ready = 480;
+        assert(fill_aac_audio_buffer(&media_tracker) == 480);
+        complete_test_encode();
+        assert(send_requested);
+        send_requested = false;
+        a2dp_demo_send_media_packet();
+        assert(eld_units == 1 && eld_sequence == 4095);
+
+        is_usb_streaming = false; // The grouped path can retain three encoded AUs.
+        for (unsigned i = 0; i < pending; ++i) {
+            media_tracker.samples_ready = 480;
+            assert(fill_aac_audio_buffer(&media_tracker) == 480);
+            complete_test_encode();
+        }
+        assert(media_tracker.codec_num_frames == pending);
+        if (pending == 1) {
+            media_tracker.samples_ready = 480;
+            assert(fill_aac_audio_buffer(&media_tracker) == 480);
+            run_unlocked(); // The old job will complete after the stream resumes.
+        }
+        if (pending == 3) {
+            assert(send_requested);
+            send_requested = false;
+            send_failures = 1;
+            a2dp_demo_send_media_packet();
+            assert(media_tracker.codec_ready_to_send == 2);
+        }
+        a2dp_demo_timer_stop(&media_tracker);
+        assert(!media_tracker.streaming && !media_tracker.codec_num_frames && !media_tracker.codec_storage_count);
+        media_tracker.streaming = true; // Same channel after the peer accepts Start.
+        dongle_playback_encode_complete();
+        assert(encoder_job.cancelled == (unsigned)(pending == 1));
+        assert(media_tracker.rtp_timestamp == 480 && aaceld_frame_sequence == 4095);
+
+        for (unsigned i = 0; i < 3; ++i) {
+            media_tracker.samples_ready = 480;
+            assert(fill_aac_audio_buffer(&media_tracker) == 480);
+            complete_test_encode();
+        }
+        assert(send_requested);
+        a2dp_demo_send_media_packet(); // The fake transport checks AU 4095, 0, 1 on wire.
+        assert(eld_units == 4 && aaceld_frame_sequence == 2 && media_tracker.rtp_timestamp == 1920);
+    }
+}
 static void cancellation_discards_partial_packet(void) {
     for(unsigned kind=0;kind<4;++kind) {
         ready_job();run_unlocked();dongle_playback_encode_complete();
@@ -168,7 +218,7 @@ static void cached_packet_scope_and_fresh_resumption(void) {
     assert(fill_aac_audio_buffer(&media_tracker)==480);
     assert(!media_tracker.codec_storage_count && encoder_job.offset==4 && aaceld_frame_sequence==4095);
     run_unlocked();dongle_playback_encode_complete();
-    assert(media_tracker.codec_num_frames==1 && aaceld_frame_sequence==0);
+    assert(media_tracker.codec_num_frames==1 && aaceld_frame_sequence==4095);
     media_tracker.samples_ready=480;
     assert(fill_aac_audio_buffer(&media_tracker)==480);
     run_unlocked();dongle_playback_encode_complete();
@@ -274,6 +324,7 @@ int main(void) {
     cancellation_fences_every_scope();
     lifecycle_waits_until_encode_returns();
     failure_discards_partial_packet();
+    suspend_preserves_next_eld_unit();
     cancellation_discards_partial_packet();
     cached_packet_scope_and_fresh_resumption();
     puts("encoder job: unlocked FDK, single PCM debt, packet/RTP order, scope races, deferred lifecycle and failures passed");

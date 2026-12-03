@@ -66,8 +66,9 @@ jobs:
             gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
       - name: Prepare pinned Pico SDK and verified patches
         run: python3 tools/prepare_sdk.py --sdk .sdk/pico-sdk
-      - name: Test AVRCP volume, phone decoders and jitter handling
+      - name: Test RTP submission, AVRCP volume, phone decoders and jitter handling
         run: |
+          python3 tools/test_rtp_sdk.py --sdk .sdk/pico-sdk --sanitize
           python3 tools/test_volume_sdk.py --sdk .sdk/pico-sdk --sanitize
           python3 tools/test_cyw43_transport.py --sdk .sdk/pico-sdk --sanitize
           python3 tools/test_phone_codecs.py --sdk .sdk/pico-sdk --sanitize
@@ -79,9 +80,20 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DAIRPODS_USB_FLOAT=ON \
             -DAIRPODS_HEAD_TRACKING=ON \
+            -DAIRPODS_MIC_QUEUE_TIMING=OFF \
             -DAIRPODS_EXPERIMENTAL_RADIO0076=ON
       - name: Build and validate firmware
         run: cmake --build build --parallel 2
+      - name: Verify the build without head tracking
+        run: |
+          cmake -S . -B build-motion-off -G Ninja \
+            -DPICO_SDK_PATH="$PWD/.sdk/pico-sdk" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAIRPODS_USB_FLOAT=ON \
+            -DAIRPODS_HEAD_TRACKING=OFF \
+            -DAIRPODS_MIC_QUEUE_TIMING=OFF \
+            -DAIRPODS_EXPERIMENTAL_RADIO0076=ON
+          cmake --build build-motion-off --parallel 2
       - name: Package checked outputs
         id: package
         run: python3 .github/scripts/package_firmware.py --sdk .sdk/pico-sdk

@@ -49,6 +49,8 @@ static bool terminal_connected;
 static bool mounted, usb_context, media_available, bt_changed, int_busy, interrupts_disabled;
 static bool inject_volume_set, bt_known;
 static bool volume_ready=true;
+static uint32_t ownership_epoch;
+static uint32_t aacp_audio_ownership_epoch(void) { return ownership_epoch; }
 static uint32_t media_generation, volume_cancels, seen_set_revision, media_sent, seen_receipt;
 static uint8_t bt_volume;
 static unsigned starts, stops, pushes, reads, fifo_clears, mic_reads, mic_resets;
@@ -64,6 +66,9 @@ static float played_float[2048];
 static size_t played_float_samples;
 static int16_t mic_pcm[USB_MIC_SAMPLE_RATE / 1000], host_mic[USB_MIC_SAMPLE_RATE / 1000];
 static size_t mic_available;
+static uint16_t mic_write_limit;
+typedef struct { uint16_t remaining; } tu_fifo_t;
+static tu_fifo_t mic_fifo;
 static uint8_t control_reply[64];
 static size_t control_reply_size;
 static uint8_t interrupt_reply[6];
@@ -112,8 +117,11 @@ static uint32_t aacp_mic_usb_read(int16_t *buf, uint32_t count) {
     mic_available -= count;
     return count;
 }
+static tu_fifo_t *tud_audio_get_ep_in_ff(void) { return &mic_fifo; }
+static uint16_t tu_fifo_remaining(tu_fifo_t *fifo) { return fifo->remaining; }
 static uint16_t tud_audio_write(const void *buf, uint16_t size) {
     assert(size == sizeof(host_mic));
+    if (size > mic_write_limit) size = mic_write_limit;
     memcpy(host_mic, buf, size);
     return size;
 }
@@ -201,6 +209,10 @@ static void fixture(void) {
     starts = stops = pushes = reads = fifo_clears = mic_reads = mic_resets = 0;
     usb_tasks = media_tasks = debug_tasks = int_attempts = notifications = bt_sets = 0;
     played_samples = rx_used = mic_available = control_reply_size = 0;
+    mic_write_limit = sizeof(host_mic);
+    mic_fifo.remaining = sizeof(host_mic);
+    uint32_t zero_samples, short_bytes, overwritten_bytes;
+    usb_mic_take_losses(&zero_samples, &short_bytes, &overwritten_bytes);
     played_float_samples=0;speaker_format=0;
     traced_format=packet_format=packet_error=0;packet_frames=0;
     short_read_limit = SIZE_MAX;
@@ -407,11 +419,30 @@ static void microphone_fills_one_host_frame(void) {
         assert(memcmp(host_mic, mic_pcm, count * sizeof(*mic_pcm)) == 0);
         expect_silence(host_mic + count, TU_ARRAY_SIZE(host_mic) - count);
     }
+    uint32_t zero_samples, short_bytes, overwritten_bytes;
+    usb_mic_take_losses(&zero_samples, &short_bytes, &overwritten_bytes);
+    assert(zero_samples == 160 && short_bytes == 0 && overwritten_bytes == 0);
+    mic_available = TU_ARRAY_SIZE(mic_pcm);
+    mic_write_limit = sizeof(host_mic) - 4;
+    assert(tud_audio_tx_done_pre_load_cb(0, ITF_NUM_AUDIO_STREAMING_MIC, 0x82, 1));
+    usb_mic_take_losses(&zero_samples, &short_bytes, &overwritten_bytes);
+    assert(zero_samples == 0 && short_bytes == 4 && overwritten_bytes == 0);
+
+    // The pinned FIFO reports a full write even when it replaces older PCM.
+    mic_write_limit = sizeof(host_mic);
+    mic_available = TU_ARRAY_SIZE(mic_pcm);
+    mic_fifo.remaining = 0;
+    assert(tud_audio_tx_done_pre_load_cb(0, ITF_NUM_AUDIO_STREAMING_MIC, 0x82, 1));
+    usb_mic_take_losses(&zero_samples, &short_bytes, &overwritten_bytes);
+    assert(zero_samples == 0 && short_bytes == 0 && overwritten_bytes == sizeof(host_mic));
+
     unsigned before = mic_reads;
     mic_available = TU_ARRAY_SIZE(mic_pcm);
     assert(tud_audio_tx_done_pre_load_cb(0, ITF_NUM_AUDIO_STREAMING_MIC, 0x82, 0));
     expect_silence(host_mic, TU_ARRAY_SIZE(host_mic));
     assert(mic_reads == before && mic_available == TU_ARRAY_SIZE(mic_pcm));
+    usb_mic_take_losses(&zero_samples, &short_bytes, &overwritten_bytes);
+    assert(zero_samples == 0 && short_bytes == 0 && overwritten_bytes == 0);
 }
 static void volume_notifications_coalesce_and_retry(void) {
     fixture(); mount_host();
@@ -635,6 +666,10 @@ static void host_volume_proof_and_hold(void) {
     assert(usb_media_generation()!=session);
     tinyusb_control_task();assert(bt_sets==1); // Previous USB session cannot command the pair.
     host_volume(-8000);tinyusb_control_task();assert(bt_sets==2 && seen_set_revision==3);
+    host_volume(-7000); // Route yields and returns between the USB IRQ and control task.
+    ++ownership_epoch;
+    tinyusb_control_task();assert(bt_sets==2);
+    host_volume(-6000);tinyusb_control_task();assert(bt_sets==3 && seen_set_revision==5);
 }
 
 static void bluetooth_removes_audio_preserves_control(void) {

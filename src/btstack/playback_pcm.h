@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include "playback_filter.h"
 #ifndef PLAYBACK_PCM_Q31_TYPE
 #define PLAYBACK_PCM_Q31_TYPE int32_t
@@ -14,9 +15,15 @@
 typedef PLAYBACK_PCM_Q31_TYPE playback_q31_t;
 _Static_assert(sizeof(playback_q31_t)==4,"Q31 samples must be 32 bits");
 
-static inline float playback_pcm_finite(float sample) {
-    return isfinite(sample)?sample:0.0f;
+_Static_assert(sizeof(float) == sizeof(uint32_t) && FLT_RADIX == 2 &&
+               FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128, "USB float requires binary32");
+static inline uint32_t playback_pcm_finite_bits(const void *src) {
+    uint32_t bits;
+    memcpy(&bits, src, sizeof(bits));
+    // Keep finite USB samples bit for bit, including subnormals and -0.
+    return (bits & 0x7fffffffu) < 0x7f800000u ? bits : 0;
 }
+
 static inline int16_t playback_pcm_quantize(float sample) {
     if(!isfinite(sample))return 0;
     if(sample>=32767.0f/32768.0f)return INT16_MAX;
@@ -25,15 +32,11 @@ static inline int16_t playback_pcm_quantize(float sample) {
     return (int16_t)(scaled+(scaled<0?-0.5f:0.5f));
 }
 static inline playback_q31_t playback_pcm_quantize_q31(float sample) {
-    if(!isfinite(sample))return 0;
-    if(sample>=1.0f)return INT32_MAX;
-    if(sample<=-1.0f)return INT32_MIN;
-    float scaled=sample*2147483648.0f;
-    // Binary32 is already integral here; adding a half can round an odd integer up.
-    if(scaled>=8388608.0f || scaled<=-8388608.0f)return (playback_q31_t)scaled;
-    playback_q31_t integer=(playback_q31_t)scaled;
-    float fraction=scaled-(float)integer;
-    return integer+(fraction>=0.5f)-(fraction<=-0.5f);
+    // Multiplication by a power of two is exact here. roundf keeps ties away
+    // from zero, including just below the point where binary32 becomes integral.
+    if (fabsf(sample) < 1.0f) return (playback_q31_t)roundf(sample * 0x1p31f);
+    if (!isfinite(sample)) return 0;
+    return sample < 0 ? INT32_MIN : INT32_MAX;
 }
 static inline void playback_pcm_store(void *dst,uint32_t index,float value,bool wide) {
     if(wide)((playback_q31_t *)dst)[index]=playback_pcm_quantize_q31(value);
@@ -118,22 +121,28 @@ static inline void playback_pcm_push_data(playback_pcm_t *pcm, const void *data,
     }
     uint32_t write = pcm->read + pcm->used;
     if (write >= pcm->capacity) write -= pcm->capacity;
-    for(uint32_t frame=0;frame<frames;++frame) {
-        uint32_t index=write+frame;
-        if(index>=pcm->capacity)index-=pcm->capacity;
-        for(unsigned channel=0;channel<2;++channel) {
-            float value;
-            size_t sample=2u*frame+channel;
-            if(floating)memcpy(&value,src+sample*sizeof(float),sizeof(value));
-            else {
-                int16_t integer;
-                memcpy(&integer,src+sample*sizeof(integer),sizeof(integer));
-                value=(float)integer/32768.0f;
-            }
-            pcm->samples[2u*index+channel]=playback_pcm_finite(value);
-        }
-    }
     pcm->used += frames;
+    while (frames) {
+        uint32_t span = pcm->capacity - write;
+        if (span > frames) span = frames;
+        float *dest = pcm->samples + 2u * write;
+        if (floating) {
+            for (uint32_t i = 0; i < 2u * span; ++i) {
+                uint32_t bits = playback_pcm_finite_bits(src);
+                src += sizeof(bits);
+                memcpy(dest + i, &bits, sizeof(bits));
+            }
+        } else {
+            for (uint32_t i = 0; i < 2u * span; ++i) {
+                int16_t sample;
+                memcpy(&sample, src, sizeof(sample));
+                src += sizeof(sample);
+                dest[i] = (float)sample * 0x1p-15f;
+            }
+        }
+        frames -= span;
+        write = 0;
+    }
 }
 static inline void playback_pcm_push(playback_pcm_t *pcm,const int16_t *src,uint32_t frames) {
     playback_pcm_push_data(pcm,src,frames,false);
@@ -267,6 +276,22 @@ static inline void playback_pcm_render_phase(const playback_resample_t *work,voi
     for(unsigned tap=0;tap<PLAYBACK_FILTER_TAPS;++tap)
         coefficients[tap]=playback_filter[filter][bin][tap]+blend*
             (playback_filter[filter][bin+1][tap]-playback_filter[filter][bin][tap]);
+    if (input_step == 1 && output_step == 1) {
+        for (; frame + 4 <= work->frames; frame += 4, center += 4) {
+            float left[4] = {0}, right[4] = {0};
+            for (unsigned tap = 0; tap < PLAYBACK_FILTER_TAPS; ++tap) {
+                const float *samples = work->samples + 2u * (center - tap);
+                for (unsigned i = 0; i < 4; ++i) {
+                    left[i] += coefficients[tap] * samples[2u * i];
+                    right[i] += coefficients[tap] * samples[2u * i + 1u];
+                }
+            }
+            for (unsigned i = 0; i < 4; ++i) {
+                playback_pcm_store(dst, 2u * (frame + i), left[i], wide);
+                playback_pcm_store(dst, 2u * (frame + i) + 1u, right[i], wide);
+            }
+        }
+    }
     for(;frame<work->frames;frame+=output_step,center+=input_step) {
         float left=0,right=0;
         for(unsigned tap=0;tap<PLAYBACK_FILTER_TAPS;++tap) {

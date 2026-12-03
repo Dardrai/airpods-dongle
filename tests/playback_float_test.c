@@ -4,6 +4,24 @@
 #include "../src/btstack/playback_pcm.h"
 static playback_pcm_t pcm;
 
+static void ieee_float_ring_wrap(void) {
+    const uint32_t bits[] = {
+        0x80000000u, 0x00000000u, 0x80000001u, 0x007fffffu,
+        0xff800000u, 0x7f800000u, 0x7fa00001u, 0xffc00001u,
+        0xff7fffffu, 0x7f7fffffu, 0x39000000u, 0xb9000001u
+    };
+    uint8_t unaligned[sizeof(bits) + 1];
+    memcpy(unaligned + 1, bits, sizeof(bits));
+    assert(playback_pcm_reset(&pcm, 6, false));
+    pcm.read = 4;
+    playback_pcm_push_data(&pcm, unaligned + 1, 6, true);
+    for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); ++i) {
+        uint32_t stored, expected = (i >= 4 && i < 8) ? 0 : bits[i];
+        memcpy(&stored, &pcm.samples[(8 + i) % 12], sizeof(stored));
+        assert(stored == expected);
+    }
+}
+
 // Keep the original scalar convolution as an oracle for the unity-rate fast path.
 static void unity_reference(const playback_resample_t *work,int16_t *dst) {
     const uint32_t denominator=655360u;
@@ -75,6 +93,7 @@ static void spectral_continuity(void) {
     }
 }
 int main(void) {
+    ieee_float_ring_wrap();
     for(int i=INT16_MIN;i<=INT16_MAX;++i)
         assert(playback_pcm_quantize((float)i/32768.0f)==i);
     assert(playback_pcm_quantize(NAN)==0 && playback_pcm_quantize(INFINITY)==0);

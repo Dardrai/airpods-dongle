@@ -7,6 +7,7 @@
 #include <string.h>
 #include "tusb.h"
 #include "../src/tinyusb/media_control.h"
+#include "../src/tinyusb/motion_usb.h"
 
 void dongle_control_available(bool available) { (void)available; }
 void dongle_rpc_available(bool available) { (void)available; }
@@ -24,8 +25,19 @@ static unsigned ready_queries;
 static uint32_t test_time_us;
 static bool transfer_pending;
 static uint8_t transfer_report[3];
+static bool audio_available;
+static uint8_t motion_rate;
+static unsigned motion_reports;
+bool usb_audio_available(void) { return audio_available; }
+void usb_motion_reset(void) { motion_rate = 0; }
+void usb_motion_set_rate(uint8_t rate) { motion_rate = rate; }
+uint8_t usb_motion_rate(void) { return motion_rate; }
+void usb_motion_task(void) {
+    if (motion_rate && ready) ++motion_reports;
+}
 void tud_hid_report_complete_cb(uint8_t, uint8_t const *, uint16_t);
 void tud_hid_report_failed_cb(uint8_t, hid_report_type_t, uint8_t const *, uint16_t);
+void tud_hid_set_report_cb(uint8_t, uint8_t, hid_report_type_t, uint8_t const *, uint16_t);
 uint32_t time_us_32(void) { return test_time_us; }
 
 bool tud_hid_ready(void) { ready_queries++; return ready; }
@@ -68,6 +80,35 @@ static void fresh_host(void) {
     assert(count == 1 && reports[0] == 0);
     complete_transfer(true);
     count = 0;
+}
+
+static void test_shared_motion_interface(void) {
+    fresh_host();
+    uint8_t rate = 100;
+    audio_available = false;
+    tud_hid_set_report_cb(0, USB_MOTION_RATE_ID, HID_REPORT_TYPE_FEATURE, &rate, 1);
+    assert(motion_rate == 0);
+    audio_available = true;
+    tud_hid_set_report_cb(0, 2, HID_REPORT_TYPE_FEATURE, &rate, 1);
+    assert(motion_rate == 0);
+    tud_hid_set_report_cb(0, USB_MOTION_RATE_ID, HID_REPORT_TYPE_FEATURE, &rate, 1);
+    assert(motion_rate == 100);
+    uint8_t padded_rate[63] = {50};
+    tud_hid_set_report_cb(0, USB_MOTION_RATE_ID, HID_REPORT_TYPE_FEATURE, padded_rate, sizeof(padded_rate));
+    assert(motion_rate == 50);
+    rate = 0;
+    assert(tud_hid_get_report_cb(0, USB_MOTION_RATE_ID, HID_REPORT_TYPE_FEATURE, &rate, 1) == 1);
+    assert(rate == 50 && motion_reports == 0);
+    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));
+    tick(); // Press.
+    tick(); // Release.
+    assert(count == 2 && reports[0] == 0xea && reports[1] == 0 && motion_reports == 0);
+    tick(); // Motion can use the endpoint once media is done.
+    assert(motion_reports == 1);
+    uint8_t motion_id = USB_MOTION_INPUT_ID;
+    tud_hid_report_failed_cb(0, HID_REPORT_TYPE_INPUT, &motion_id, 0);
+    tick();
+    assert(count == 2 && motion_reports == 2);
 }
 
 static void test_volume_queue(void) {
@@ -387,5 +428,6 @@ int main(void) {
     test_failed_release_is_retried();
     test_automatic_pause_is_not_a_toggle();
     test_automatic_media_completion();
+    test_shared_motion_interface();
     puts("media controls: bounded queue, ordered releases, volume and absolute Play/Pause completion receipts/epochs/expiry, suspend/reset and retry passed");
 }

@@ -344,6 +344,45 @@ BLE scans for at most 120 seconds. One clears only that diagnostic pause. Normal
 microphone, inquiry and suspend pauses retain priority. It does not make BLE a
 required companion service or change the default scan policy.
 
+### RTP numbering after a USB audio source delay
+
+During steady USB AAC-ELD playback, each packet carries one 10 ms audio unit
+(480 stereo frames at 48 kHz). When the source runs late, the dongle can skip
+outer RTP packet numbers on the first packet after the delay. The AirPods still
+receive consecutive Apple audio units and media timestamps advance by the
+number of encoded samples. This runs automatically in normal and Game Mode.
+
+The next audio unit must start preparation more than 30 ms after the previous
+successful submission. Both packets must belong to the same warmed-up USB
+stream with fresh audio, prompt encoding and prompt submission. Radio queueing,
+missing PCM, handoffs and mode transitions disqualify an interval. The receiver's
+existing deadline still applies (60 ms in Game Mode, normally 150 ms). Each independent
+qualifying wait skips one outer number per complete 10 ms between the two
+preparation starts. A refused packet retains its number for retry. The sequence
+continues across an encoder reset on the same media channel and starts over
+when a new physical channel opens. Event 12 (`usb_rtp_skip`) records the skip
+count and media timestamp on acceptance by the Bluetooth stack.
+
+Event 13 (`usb_duplex_catchup`) records a local catch-up attempt during
+simultaneous USB playback and microphone use after the dongle has sent the
+150 ms receiver-buffer setting. Its fields count the USB frames already lost at ingress and the source
+frames owed just before the attempt. Zero lost frames means the worker can drain
+retained audio with its original timing. Check subsequent sends and recovery
+events to see whether playback caught up.
+
+Run the comparison against the prepared SDK with this command.
+
+```sh
+python3 tools/test_rtp_sdk.py --sdk .sdk/pico-sdk --sanitize
+```
+
+In the host test, an injected 40 ms wait before encoding and an equal wait
+after packet preparation each produced a 50 ms submission gap. Only the
+pre-encode case skipped five outer numbers. On the PC dongle, a Game Mode
+listening comparison held the encoder for 40.9 ms with ordinary numbering
+and 40.5 ms with the five-number adjustment. The listener heard clean audio
+in both cases. Both runs submitted the next 100 packets in sequence.
+
 ## Collection and controlled comparisons
 
 Typed feature 13 is an opt-in 400-byte signal/ELD inspection snapshot, available

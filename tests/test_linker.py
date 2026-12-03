@@ -91,7 +91,13 @@ class LinkerTests(unittest.TestCase):
         objects = " ".join("*libfdk-aac.a:" + name for name in make_linker.CODEC_RAM_OBJECTS)
         self.assertIn("*(EXCLUDE_FILE(*libgcc.a: *libm.a: " + objects + ") .text*)", generated)
         self.assertEqual(len(make_linker.CODEC_RAM_OBJECTS), 10)
-        self.assertNotIn("*libfdk-aac.a:", generated.replace(objects, ""))
+        flash_fft = "*libfdk-aac.a:fft.cpp.o(.text.fdk_fft60)"
+        flash_tns_init = "*libfdk-aac.a:aacenc_tns.cpp.o(.text.fdk_tns_init)"
+        for flash_section in (flash_fft, flash_tns_init):
+            self.assertEqual(generated.count(flash_section), 1)
+            self.assertLess(generated.index(objects), generated.index(flash_section))
+        self.assertNotIn("*libfdk-aac.a:",
+                         generated.replace(objects, "").replace(flash_fft, "").replace(flash_tns_init, ""))
 
     def test_only_encoder_rom_joins_existing_ram_rodata_exclusions(self):
         with self.fixture_hash():

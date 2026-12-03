@@ -20,7 +20,7 @@ CODEC_RAM_FUNCTIONS = {
     "mdct": "_Z10mdct_blockP6mdct_tPKliPliiPK8FIXP_SPKiPs",
     "scale": "_Z11scaleValuesPlii",
     "fixpoint_math": "_Z8fDivNormllPi",
-    "quantize": "_Z26FDKaacEnc_QuantizeSpectrumiiiPKiPKliS0_Psi",
+    "quantize": "_Z26FDKaacEnc_QuantizeSpectrumiiiPKiPKliS0_PsiPj",
     "bit_cnt": "_Z20FDKaacEnc_codeValuesPsiiP13FDK_BITSTREAM",
     "dyn_bits": "_Z21FDKaacEnc_dynBitCountP13BITCNTR_STATEPKsPKjPKiiiiiS6_P12SECTION_DATAS6_S6_S6_j",
     "aacenc_tns": "_Z19FDKaacEnc_TnsDetectP8TNS_DATAPK10TNS_CONFIGP8TNS_INFOiPKlii",

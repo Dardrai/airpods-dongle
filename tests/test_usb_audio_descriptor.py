@@ -10,9 +10,9 @@ check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
 
-def configuration(floating=True):
+def configuration(floating=True, motion=False):
     result = bytearray((9, 2, 0, 0, 6, 1, 0, 0x80, 50))
-    for itf in range(6):
+    for itf in range(5):
         result.extend((9, 4, itf, 0, 0, 1, 0, 0x20, 0))
         if itf not in (1, 2):
             continue
@@ -28,6 +28,7 @@ def configuration(floating=True):
             result.extend(general)
             result.extend((6, 0x24, 2, 1, slot, slot*8))
             result.extend((7, 5, 1 if itf == 1 else 0x81, 9, packet & 255, packet >> 8, 1))
+    result.extend(check.audio_hid_interface(motion))
     struct.pack_into('<H', result, 2, len(result))
     return result
 
@@ -42,7 +43,7 @@ def control_configuration():
     result.extend((9, 4, 1, 0, 2, 10, 0, 0, 0))
     result.extend((7, 5, 4, 2, 64, 0, 0, 7, 5, 0x84, 2, 64, 0, 0))
     result.extend((9, 4, 2, 0, 1, 3, 0, 0, 7))
-    result.extend((9, 0x21, 0x11, 1, 0, 1, 0x22, 80, 0))
+    result.extend((9, 0x21, 0x11, 1, 0, 1, 0x22, len(check.CONTROL_REPORT), 0))
     result.extend((7, 5, 0x85, 3, 16, 0, 5))
     struct.pack_into('<H', result, 2, len(result))
     return result
@@ -70,7 +71,8 @@ class UsbAudioDescriptorTests(unittest.TestCase):
         control = bytearray(device)
         struct.pack_into('<H', control, 10, 0x4005)
         symbols = dict(desc_device=device, desc_device_control=control,
-                       desc_configuration=configuration(), desc_configuration_control=control_configuration())
+                       desc_configuration=configuration(), desc_configuration_control=control_configuration(),
+                       desc_hid_report=check.CONTROL_REPORT)
         with patch.object(check, 'elf_symbol', side_effect=lambda _, name: symbols[name]):
             self.assertIn('1:2', check.validate_firmware(b'ELF'))
             symbols['desc_configuration'] = configuration(False)
@@ -93,17 +95,32 @@ class UsbAudioDescriptorTests(unittest.TestCase):
         self.assertNotIn('1:2', check.validate(configuration(False), False))
         self.assertNotIn('1:3', check.validate(configuration(False), False))
 
-    def test_motion_interface_requires_its_own_endpoint(self):
-        data = configuration()
-        data.extend(check.MOTION_INTERFACE)
-        struct.pack_into('<H', data, 2, len(data))
-        data[4] = 7
+    def test_motion_uses_existing_hid_interface_and_endpoint(self):
+        data = configuration(motion=True)
         self.assertIn('1:3', check.validate(data, motion_enabled=True))
         with self.assertRaises(ValueError):
             check.validate(data)
-        data[-5] = 0x85
+        data[-5] = 0x86
         with self.assertRaises(ValueError):
             check.validate(data, motion_enabled=True)
+
+    def test_linked_check_rejects_reuse_of_legacy_report_ids(self):
+        device = bytes.fromhex('12 01 00 02 ef 02 01 40 fe ca 15 40 02 01 01 02 03 01')
+        control = bytes.fromhex('12 01 00 02 ef 02 01 40 fe ca 05 40 00 01 01 02 03 01')
+        audio_reports = check.AUDIO_REPORT
+        symbols = dict(desc_device=device, desc_device_control=control,
+                       desc_configuration=configuration(motion=True),
+                       desc_configuration_control=control_configuration(),
+                       desc_hid_report=check.CONTROL_REPORT, desc_hid_audio=audio_reports)
+        with patch.object(check, 'elf_symbol', side_effect=lambda _, name: symbols[name]):
+            self.assertIn('1:3', check.validate_firmware(b'ELF'))
+            for new, old in ((4, 1), (5, 2)):
+                symbols['desc_hid_audio'] = audio_reports.replace(bytes((0x85, new)), bytes((0x85, old)))
+                with self.assertRaises(ValueError):
+                    check.validate_firmware(b'ELF')
+            symbols['desc_hid_audio'] = check.CONTROL_REPORT + check.MOTION_REPORT.replace(b'\xa1\x02', b'\xa1\x01')
+            with self.assertRaises(ValueError):
+                check.validate_firmware(b'ELF')
 
     def test_pcm32_requires_integer_format_and_complete_stereo_slots(self):
         for offset, replacement in ((6, 4), (20, 2), (21, 24)):

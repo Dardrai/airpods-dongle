@@ -1,3 +1,6 @@
+/* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for Android.
+ * 2026-12-02: consume the spectral-band peaks produced by the quantizer.
+ */
 /* -----------------------------------------------------------------------------
 Software License for The Fraunhofer FDK AAC Codec Library for Android
 
@@ -146,11 +149,6 @@ typedef enum {
 } FRAME_LEN_RESULT_MODE;
 
 /* forward declarations */
-
-static INT FDKaacEnc_calcMaxValueInSfb(INT sfbCnt, INT maxSfbPerGroup,
-                                       INT sfbPerGroup, INT* RESTRICT sfbOffset,
-                                       SHORT* RESTRICT quantSpectrum,
-                                       UINT* RESTRICT maxValue);
 
 static void FDKaacEnc_crashRecovery(INT nChannels,
                                     PSY_OUT_ELEMENT* psyOutElement,
@@ -948,18 +946,14 @@ AAC_ENCODER_ERROR FDKaacEnc_QCMain(QC_STATE* RESTRICT hQC, PSY_OUT** psyOut,
                     0; /* calculate quantization only if necessary */
 
                 /*-------------------------------------------- */
-                FDKaacEnc_QuantizeSpectrum(
+                INT maxValue = FDKaacEnc_QuantizeSpectrum(
                     psyOutCh->sfbCnt, psyOutCh->maxSfbPerGroup,
                     psyOutCh->sfbPerGroup, psyOutCh->sfbOffsets,
                     qcOutCh->mdctSpectrum, qcOutCh->globalGain, qcOutCh->scf,
-                    qcOutCh->quantSpec, hQC->dZoneQuantEnable);
+                    qcOutCh->quantSpec, hQC->dZoneQuantEnable, qcOutCh->maxValueInSfb);
 
                 /*-------------------------------------------- */
-                if (FDKaacEnc_calcMaxValueInSfb(
-                        psyOutCh->sfbCnt, psyOutCh->maxSfbPerGroup,
-                        psyOutCh->sfbPerGroup, psyOutCh->sfbOffsets,
-                        qcOutCh->quantSpec,
-                        qcOutCh->maxValueInSfb) > MAX_QUANT) {
+                if (maxValue > MAX_QUANT) {
                   chConstraintsFulfilled[c][i][ch] = 0;
                   constraintsFulfilled[c][i] = 0;
                   /* if quanizted value out of range; increase global gain! */
@@ -1206,37 +1200,6 @@ AAC_ENCODER_ERROR FDKaacEnc_updateFillBits(CHANNEL_MAPPING* cm,
   } /* switch (qcKernel->bitrateMode) */
 
   return AAC_ENC_OK;
-}
-
-/*********************************************************************************
-
-         functionname: FDKaacEnc_calcMaxValueInSfb
-         description:
-         return:
-
-**********************************************************************************/
-
-static INT FDKaacEnc_calcMaxValueInSfb(INT sfbCnt, INT maxSfbPerGroup,
-                                       INT sfbPerGroup, INT* RESTRICT sfbOffset,
-                                       SHORT* RESTRICT quantSpectrum,
-                                       UINT* RESTRICT maxValue) {
-  INT sfbOffs, sfb;
-  INT maxValueAll = 0;
-
-  for (sfbOffs = 0; sfbOffs < sfbCnt; sfbOffs += sfbPerGroup)
-    for (sfb = 0; sfb < maxSfbPerGroup; sfb++) {
-      INT line;
-      INT maxThisSfb = 0;
-      for (line = sfbOffset[sfbOffs + sfb]; line < sfbOffset[sfbOffs + sfb + 1];
-           line++) {
-        INT tmp = fixp_abs(quantSpectrum[line]);
-        maxThisSfb = fixMax(tmp, maxThisSfb);
-      }
-
-      maxValue[sfbOffs + sfb] = maxThisSfb;
-      maxValueAll = fixMax(maxThisSfb, maxValueAll);
-    }
-  return maxValueAll;
 }
 
 /*********************************************************************************

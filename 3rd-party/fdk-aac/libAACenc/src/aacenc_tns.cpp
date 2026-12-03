@@ -374,6 +374,9 @@ INT FDKaacEnc_FreqToBandWidthRounding(const INT freq, const INT fs,
     output:
 
 *****************************************************************************/
+#if defined(__arm__) && defined(FDK_AIRPODS_PROFILE)
+__attribute__((section(".text.fdk_tns_init")))
+#endif
 AAC_ENCODER_ERROR FDKaacEnc_InitTnsConfiguration(
     INT bitRate, INT sampleRate, INT channels, INT blockType, INT granuleLength,
     INT isLowDelay, INT ldSbrPresent, TNS_CONFIG *tC, PSY_CONFIGURATION *pC,

@@ -14,9 +14,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 def uac_sources(directory):
     source = (ROOT / "src/tinyusb/uac.c").read_text()
-    start = source.index(" bool tud_audio_tx_done_pre_load_cb(")
-    end = source.index("\n }", start) + 3
-    (directory / "uac_mic_callback.inc").write_text(source[start:end])
+    start = source.index(" void usb_mic_take_losses(")
+    callback = source.index(" bool tud_audio_tx_done_pre_load_cb(", start)
+    end = source.index("\n }", callback) + 3
+    counters = re.search(r"(?m)^ static _Atomic uint32_t mic_zero_samples,[^;]+;", source).group()
+    (directory / "uac_mic_callback.inc").write_text(counters + "\n" + source[start:end])
     start = source.index(" const uint32_t sample_rates[]")
     end = source.index(" void usb_audio_set_route(")
     declarations = source[start:end]
@@ -26,7 +28,7 @@ def uac_sources(directory):
     functions = []
     for name in ["usb_audio_set_route", "usb_audio_available", "usb_audio_mode_task", "usb_speaker_stop", "usb_mic_update_request", "usb_mic_take_request",
                  "tinyusb_service_interval_us",
-                 "usb_mic_requested", "usb_host_active", "usb_volume_set_revision", "usb_volume_set_generation", "usb_volume_set_receipt", "tinyusb_task", "tinyusb_control_task",
+                 "usb_mic_requested", "usb_mic_take_losses", "usb_host_active", "usb_volume_set_revision", "usb_volume_set_generation", "usb_volume_set_receipt", "tinyusb_task", "tinyusb_control_task",
                  "tud_mount_cb", "tud_umount_cb", "tud_suspend_cb", "tud_resume_cb",
                  "tud_audio_mic_clock_get_request", "tud_audio_clock_get_request",
                  "tud_audio_clock_set_request", "tud_audio_feature_unit_get_request",
@@ -84,7 +86,7 @@ def playback_lifecycle_sources(directory):
         "\n    return false;\n}\n")
     encoder = []
     lifecycle = []
-    for signature in ["void dongle_playback_encode_run(", "void dongle_playback_encode_complete(",
+    for signature in ["bool dongle_playback_encode_run(", "void dongle_playback_encode_complete(",
                       "static void playback_encoder_close(",
                       "static bool playback_encoder_defer_configuration("]:
         match = re.search(r"(?m)^" + re.escape(signature) + r"[^;]*?\{", source)
@@ -170,6 +172,7 @@ def playback_lifecycle_sources(directory):
                       "static void playback_clock_store(", "static void playback_clock_debit(",
                       "static void playback_clock_accrue(", "static void playback_clock_switch(",
                       "static void playback_adjust_cancel_stream(",
+                      "static void a2dp_demo_timer_stop(a2dp_media_sending_context_t * context)",
                       "static void playback_transport_recover(",
                       "static int fill_sbc_audio_buffer(",
                       "static bool playback_aac_packet_submit(", "static int fill_aac_audio_buffer(",
@@ -184,9 +187,12 @@ def playback_lifecycle_sources(directory):
         end = source.index("\n}", start) + 2
         functions.append(source[start:end])
     production_pcm = []
-    for signature in ["static void playback_pcm_push_measured(", "static void audio_slot_push_data(",
+    for signature in ["static void playback_pcm_push_measured(", "static bool playback_usb_duplex_headroom(void) {",
+                      "static void audio_slot_push_data(",
                       "void audio_slot_push_samples(", "void audio_slot_push_float(",
-                      "static uint16_t audio_pcm_read(", "static void playback_audio_work("]:
+                      "static uint16_t audio_pcm_read(", "static void playback_audio_work(",
+                      "bool dongle_playback_take_usb_send_wake(", "bool dongle_playback_usb_duplex_due(",
+                      "void dongle_playback_encode_due("]:
         start = source.index("\n" + signature) + 1
         end = source.index("\n}", start) + 2
         production_pcm.append(source[start:end])
@@ -207,6 +213,14 @@ def playback_lifecycle_sources(directory):
     instrumentation = '''
 #include "playback_test_hooks.h"
 '''
+    rtp_functions = []
+    for signature in ["static void playback_accessory_signal(", "static bool playback_eld_steady_route(",
+                      "static bool playback_send_eld_rtp("]:
+        fn = re.search(r"(?m)^"+re.escape(signature)+r"[^;]*?\{", source)
+        if fn is None:
+            raise ValueError("Missing source-wait fixture function: " + signature)
+        rtp_functions.append(source[fn.start():source.index("\n}", fn.start()) + 2])
+    (directory / "playback_eld_rtp.inc").write_text("\n".join(rtp_functions))
     (directory / "playback_timing.inc").write_text(instrumentation+"\n".join(functions))
 
     functions = []
@@ -349,10 +363,10 @@ def main():
         "ble_scan": ["-Itests/ble_scan_stubs", "tests/ble_scan_test.c"],
         "dongle_finder": ["-Itests/finder_stubs", "tests/dongle_finder_test.c"],
         "dongle_case_battery": ["-Itests/case_stubs", "tests/dongle_case_battery_test.c"],
-        "playback": ["tests/playback_test.c"],
+        "playback": ["tests/playback_test.c", "-lm"],
         "playback_options": ["tests/playback_options_test.c"],
         "playback_bitrate": ["tests/playback_bitrate_test.c"],
-        "playback_adjust": ["tests/playback_adjust_test.c"],
+        "playback_adjust": ["tests/playback_adjust_test.c", "-lm"],
         "playback_delay": ["-DHOST_TEST_VISIBILITY", "-Itests/codec_stubs", "tests/playback_delay_test.c",
                            "src/btstack/a2dp_codec_configuration.c", "tests/codec_stubs/codec_link_defaults.c"],
         "playback_lifecycle": ["tests/playback_lifecycle_test.c"],
@@ -368,8 +382,8 @@ def main():
         "fdk_input_buffer": ["tests/fdk_input_buffer_test.c"],
         "fdk_input_buffer_q31": ["-DFDK_DONGLE_PCM32=1", "tests/fdk_input_buffer_test.c"],
         "playback_pipeline": ["-Wno-unused-function", "tests/playback_pipeline_test.c", "-lm"],
-        "playback_idle": ["tests/playback_idle_test.c"],
-        "usb_game_verification": ["tests/usb_game_verification_test.c"],
+        "playback_idle": ["tests/playback_idle_test.c", "-lm"],
+        "usb_game_verification": ["tests/usb_game_verification_test.c", "-lm"],
         "aacp": ["-Itests/aacp_stubs", "tests/aacp_test.c"],
         "aacp_routing": ["tests/aacp_routing_test.c"],
         "dongle_settings": ["tests/dongle_settings_test.c"],
@@ -408,12 +422,14 @@ def main():
                         "tests/mic_decoder_test.c", "-lm"],
         "mic_decoder_q31": ["-DFDK_DONGLE_PCM32=1", "-Itests/mic_stubs", "-Wno-deprecated-declarations",
                             "tests/mic_decoder_test.c", "-lm"],
+        "mic_queue_timing": ["-DFDK_DONGLE_PCM32=1", "-DDONGLE_MIC_QUEUE_TIMING=1", "-Itests/mic_stubs",
+                             "-Wno-deprecated-declarations", "tests/mic_decoder_test.c", "-lm"],
         "mic_lifecycle": ["tests/mic_lifecycle_test.c"],
         "mic_worker_thread": ["-Itests/mic_stubs", "-Wno-deprecated-declarations",
                               "tests/mic_worker_thread_test.c", "-lm", "-pthread"],
         "mic_worker_thread_q31": ["-DFDK_DONGLE_PCM32=1", "-Itests/mic_stubs", "-Wno-deprecated-declarations",
                                   "tests/mic_worker_thread_test.c", "-lm", "-pthread"],
-        "media_control": ["-Itests/media_stubs", "tests/media_control_test.c",
+        "media_control": ["-DAIRPODS_HEAD_TRACKING=1", "-Itests/media_stubs", "tests/media_control_test.c",
                           "src/tinyusb/media_control.c"],
         "head_motion": ["-Itests/media_stubs", "-Itests/cdc_stubs", "tests/head_motion_test.c",
                         "src/btstack/head_motion.c", "src/tinyusb/motion_usb.c"],

@@ -15,7 +15,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIGURATION = {"PICO_BOARD": "pico2_w", "CMAKE_BUILD_TYPE": "Release", "AIRPODS_USB_FLOAT": "ON",
-                 "AIRPODS_HEAD_TRACKING": "ON",
+                 "AIRPODS_HEAD_TRACKING": "ON", "AIRPODS_MIC_QUEUE_TIMING": "OFF",
                  "AIRPODS_EXPERIMENTAL_RADIO0076": "ON", "AIRPODS_ENABLE_BLUETOOTH_CALLS": "OFF",
                  "AACELD_CBR_BANDWIDTH": "20000"}
 FIRMWARE = {"airpods_dongle.uf2", "airpods_dongle.bin", "airpods_dongle.elf", "airpods_dongle.elf.map", "memory-check.json"}
@@ -58,6 +58,12 @@ def cache_values(path):
             require(match[1] not in values, "Duplicate CMake cache setting")
             values[match[1]] = match[2]
     return values
+
+
+def release_configuration(cache):
+    require(all(cache.get(key) == value for key, value in CONFIGURATION.items()),
+            "Build does not match the unified release configuration")
+    return {key: cache[key] for key in CONFIGURATION}
 
 
 def validate_images(uf2, binary):
@@ -113,7 +119,7 @@ def package(root, build, sdk):
     commit, release_version = git(root, "rev-parse", "HEAD"), version(root)
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "Invalid source commit")
     cache = cache_values(build / "CMakeCache.txt")
-    require(all(cache.get(key) == value for key, value in CONFIGURATION.items()), "Build is not the unified Release/.0076/PCM32 configuration")
+    configuration = release_configuration(cache)
     require(Path(cache["CMAKE_HOME_DIRECTORY"]).resolve() == root.resolve() and
             Path(cache["PICO_SDK_PATH"]).resolve() == sdk.resolve(), "CMake build belongs to a different source/SDK")
     sources = json.loads((root / "SOURCES.json").read_text())
@@ -139,7 +145,7 @@ def package(root, build, sdk):
         archive.writestr(zipfile.ZipInfo("airpods-cli/COMMIT.txt"), commit + "\n")
     frozen = json.loads((root / "src/radio0076/frozen.json").read_text())
     require(all(digest(root / "src/radio0076" / name) == value for name, value in frozen.items()), "Frozen radio inputs changed")
-    receipt = dict(commit=commit, version=release_version, configuration={key: cache[key] for key in CONFIGURATION},
+    receipt = dict(commit=commit, version=release_version, configuration=configuration,
                    sdk_revision=git(sdk, "rev-parse", "HEAD"), sdk_patch_sha256=digest(root / "patches/sdk.json"),
                    radio=dict(revision=".0076", frozen_inputs=frozen), hardware_tested=False,
                    runtime_reserve_bytes=memory["runtime_reserve_bytes"], remaining_after_peak_bytes=memory["remaining_after_peak_bytes"],
@@ -180,6 +186,13 @@ def self_test():
         assert version(root) == "0.1.62"
         (root / "CMakeCache.txt").write_text("PICO_BOARD:STRING=pico2_w\nAIRPODS_USB_FLOAT:BOOL=ON\n")
         assert cache_values(root / "CMakeCache.txt")["PICO_BOARD"] == "pico2_w"
+        assert release_configuration(CONFIGURATION) == CONFIGURATION
+        try:
+            release_configuration({**CONFIGURATION, "AIRPODS_MIC_QUEUE_TIMING": "ON"})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Diagnostic firmware accepted for release")
         binary = b"firmware fixture"
         block = bytearray(512)
         struct.pack_into("<8I", block, 0, 0x0a324655, 0x9e5d5157, 0x2000, 0x10000000, 256, 0, 1, 0xe48bff59)
@@ -217,6 +230,7 @@ def self_test():
         for changes in ({"commit": "b" * 40}, {"version": "0.1.61"},
                         {"configuration": {**CONFIGURATION, "AIRPODS_EXPERIMENTAL_RADIO0076": "OFF"}},
                         {"configuration": {k: v for k, v in CONFIGURATION.items() if k != "AIRPODS_HEAD_TRACKING"}},
+                        {"configuration": {**CONFIGURATION, "AIRPODS_MIC_QUEUE_TIMING": "ON"}},
                         {"configuration": {**CONFIGURATION, "AIRPODS_HEAD_TRACKING": "OFF"}}):
             saved = json.loads((root / "BUILD.json").read_text())
             (root / "BUILD.json").write_text(json.dumps({**saved, **changes}))

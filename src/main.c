@@ -1,4 +1,5 @@
 #include "pico/cyw43_arch.h"
+#include "pico/async_context_threadsafe_background.h"
 #include "pico/cyw43_driver.h"
 #include "pico/btstack_hci_transport_cyw43.h"
 #include "pico/stdlib.h"
@@ -29,6 +30,7 @@
 #include "btstack_event.h"
 
 #include "hardware/flash.h"
+#include "hardware/irq.h"
 #include "hardware/gpio.h"
 #include "hardware/sync.h"
 #include "hardware/structs/ioqspi.h"
@@ -70,6 +72,30 @@ void __attribute__((noreturn)) isr_hardfault(void) {
 static uint32_t codec_stack[4096] __attribute__((aligned(8)));
 static atomic_uint codec_core_state;
 static realtime_metric_t usb_service_metric, bluetooth_main_metric, bluetooth_lock_metric;
+static uint32_t encode_step_count, encode_step_us, encode_usb_us, encode_bt_us;
+static uint32_t bt_irq_us;
+static irq_handler_t bluetooth_irq_handler;
+
+static void measure_bluetooth_irq(void) {
+    uint32_t flags = save_and_disable_interrupts();
+    uint32_t started = time_us_32(), usb_before = usb_service_metric.total_us;
+    restore_interrupts(flags);
+    bluetooth_irq_handler();
+    flags = save_and_disable_interrupts();
+    bt_irq_us += time_us_32() - started - (usb_service_metric.total_us - usb_before);
+    restore_interrupts(flags);
+}
+
+static void install_bluetooth_irq_measurement(async_context_threadsafe_background_t *context) {
+    uint32_t flags = save_and_disable_interrupts();
+    unsigned irq = context->low_priority_irq_num;
+    bluetooth_irq_handler = irq_get_exclusive_handler(irq);
+    if (bluetooth_irq_handler) {
+        irq_remove_handler(irq, bluetooth_irq_handler);
+        irq_set_exclusive_handler(irq, measure_bluetooth_irq);
+    }
+    restore_interrupts(flags);
+}
 
 static void realtime_work_print(void) {
     uint32_t irq = save_and_disable_interrupts();
@@ -81,6 +107,9 @@ static void realtime_work_print(void) {
            (unsigned long)usb.total_us, (unsigned long)bluetooth.total_us,
            (unsigned long)lock.total_us, (unsigned long)lock.max_us,
            (unsigned long)bluetooth.count);
+    printf("[ENCODE_WORK] jobs=%lu step_us=%lu usb_irq_us=%lu bt_irq_us=%lu\n",
+           (unsigned long)encode_step_count, (unsigned long)encode_step_us,
+           (unsigned long)encode_usb_us, (unsigned long)encode_bt_us);
 #if AIRPODS_HEAD_TRACKING
     // Emit the short motion summary before the detailed report fills the CDC ring.
     realtime_metric_t motion = head_motion_receive_work();
@@ -148,7 +177,8 @@ static void codec_core_entry(void) {
     atomic_store_explicit(&codec_core_state, safe ? 1u : 2u, memory_order_release);
     __sev();
     for (;;) {
-        if (!safe || (!phone_worker_step() && !aacp_mic_dec_worker_step())) __wfe();
+        if (!safe) { __wfe(); continue; }
+        if (!phone_worker_step() && !aacp_mic_dec_worker_step()) __wfe();
     }
 }
 
@@ -565,6 +595,7 @@ int main() {
         return 1;
     }
     sleep_ms(200);
+    install_bluetooth_irq_measurement((async_context_threadsafe_background_t *)startup_context);
 
     static repeating_timer_t usb_timer;
     // NEGATIVE interval (hard period): fire every 500us measured from the
@@ -669,13 +700,36 @@ int main() {
         // Snapshot under the Bluetooth lock; USB ingress keeps running in its IRQ.
         bool fully_idle = !dongle_audio_busy() &&
             !decoder.start_pending && !decoder.releasing && !debug_cdc_terminal_connected();
+        bool duplex_due = dongle_playback_usb_duplex_due();
         realtime_metric_record(&bluetooth_main_metric, bluetooth_started, time_us_32(), UINT32_MAX);
         runtime_watch_set(WATCH_UNLOCK);
         async_context_release_lock(ctx);
         if (enter_bootsel) bootsel_enter_if_current(bootsel.terminal_generation);
-        dongle_playback_encode_run();
+        // Unlock can deliver can-send after this pass has already checked playback.
+        // Prepare at most one overdue duplex unit before the normal encode/idle step.
+        if (dongle_playback_take_usb_send_wake()) {
+            async_context_acquire_lock_blocking(ctx);
+            dongle_playback_encode_due();
+            async_context_release_lock(ctx);
+        }
+        uint32_t irq = save_and_disable_interrupts();
+        uint32_t encode_started = time_us_32(), usb_before = usb_service_metric.total_us;
+        uint32_t bt_before = bt_irq_us;
+        restore_interrupts(irq);
+        if (dongle_playback_encode_run()) {
+            irq = save_and_disable_interrupts();
+            uint32_t step = time_us_32() - encode_started;
+            uint32_t usb = usb_service_metric.total_us - usb_before;
+            uint32_t bt = bt_irq_us - bt_before;
+            restore_interrupts(irq);
+            ++encode_step_count;
+            encode_step_us += step;
+            encode_usb_us += usb;
+            encode_bt_us += bt;
+        }
         runtime_watch_set(WATCH_IDLE);
         uint32_t idle_us = realtime_loop_idle_us(bluetooth_started, time_us_32(), fully_idle);
+        if (duplex_due && idle_us > 250u) idle_us = 250u;
         if (idle_us) sleep_us(idle_us);
     }
 

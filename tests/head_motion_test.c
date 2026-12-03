@@ -17,13 +17,12 @@ void restore_interrupts(uint32_t previous) { assert(previous == 0); }
 uint32_t time_us_32(void) { return ++parser_clock; }
 uint64_t get_absolute_time(void) { ++absolute_time_reads; return (uint64_t)now * 1000; }
 uint32_t to_ms_since_boot(uint64_t time) { return time / 1000; }
-bool tud_hid_n_ready(uint8_t instance) {
-    assert(instance == USB_MOTION_INSTANCE);
+bool tud_hid_ready(void) {
     ++readiness_checks;
     return hid_ready;
 }
-bool tud_hid_n_report(uint8_t instance, uint8_t id, const void *report, uint16_t length) {
-    assert(instance == USB_MOTION_INSTANCE && id == USB_MOTION_INPUT_ID && length == sizeof(output));
+bool tud_hid_report(uint8_t id, const void *report, uint16_t length) {
+    assert(id == USB_MOTION_INPUT_ID && length == sizeof(output));
     if (!hid_accepts) return false;
     memcpy(output, report, length);
     ++reports;

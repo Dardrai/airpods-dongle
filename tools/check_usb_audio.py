@@ -39,20 +39,28 @@ def elf_symbol(data, name):
     return found[0]
 
 
+CONTROL_REPORT = bytes.fromhex(
+    '05 0c 09 01 a1 01 85 01 15 00 26 ff 03 19 00 2a ff 03 95 01 75 10 81 00 c0 '
+    '06 31 ff 09 01 a1 01 85 02 15 00 26 ff 00 75 08 95 3f 09 01 b1 02 85 03 09 02 b1 02 c0')
 MOTION_REPORT = bytes.fromhex(
-    '06 31 ff 09 03 a1 01 15 00 26 ff 00 75 08 85 01 '
-    '95 32 09 01 81 02 85 02 95 01 09 02 b1 02 c0')
-MOTION_INTERFACE = bytes((
-    9, 4, 6, 0, 1, 3, 0, 0, 0,
-    9, 0x21, 0x11, 1, 0, 1, 0x22, len(MOTION_REPORT), 0,
-    7, 5, 0x86, 3, 64, 0, 5,
-))
+    '06 31 ff 09 03 a1 02 15 00 26 ff 00 75 08 85 04 '
+    '95 32 09 01 81 02 85 05 95 01 09 02 b1 02 c0')
+AUDIO_REPORT = CONTROL_REPORT[:-1] + MOTION_REPORT + CONTROL_REPORT[-1:]
+
+
+def audio_hid_interface(motion_enabled):
+    length = len(AUDIO_REPORT if motion_enabled else CONTROL_REPORT)
+    return bytes((
+        9, 4, 5, 0, 1, 3, 0, 0, 7,
+        9, 0x21, 0x11, 1, 0, 1, 0x22, length, 0,
+        7, 5, 0x85, 3, 64 if motion_enabled else 16, 0, 5,
+    ))
 
 
 def validate(data, float_enabled=True, motion_enabled=False):
     if len(data) < 9 or data[:2] != b'\x09\x02' or struct.unpack_from('<H', data, 2)[0] != len(data):
         raise ValueError('Incorrect configuration descriptor length')
-    formats, interfaces = {}, set()
+    formats, interfaces, hid_interfaces = {}, set(), []
     current = None
     offset = 0
     while offset < len(data):
@@ -65,6 +73,8 @@ def validate(data, float_enabled=True, motion_enabled=False):
                 raise ValueError('Invalid interface descriptor')
             current = (item[2], item[3])
             interfaces.add(item[2])
+            if item[5] == 3:
+                hid_interfaces.append(current)
             if current[0] in (1, 2) and current[1]:
                 if current in formats:
                     raise ValueError('Duplicate audio alternate setting')
@@ -88,11 +98,11 @@ def validate(data, float_enabled=True, motion_enabled=False):
     if float_enabled:
         expected[(1, 2)] = dict(format=4, channels=2, subslot=4, bits=32, endpoint=1, packet_bytes=392, interval=1)
         expected[(1, 3)] = dict(format=1, channels=2, subslot=4, bits=32, endpoint=1, packet_bytes=392, interval=1)
-    count = 6 + motion_enabled
+    count = 6
     if formats != expected or interfaces != set(range(count)) or data[4] != count:
         raise ValueError('Linked USB interfaces or audio alternatives do not match their contract: %r' % formats)
-    if motion_enabled and not data.endswith(MOTION_INTERFACE):
-        raise ValueError('Linked USB motion interface does not match its endpoint contract')
+    if hid_interfaces != [(5, 0)] or not data.endswith(audio_hid_interface(motion_enabled)):
+        raise ValueError('Expected one HID interface with the matching report span and endpoint')
     return {f'{itf}:{alt}': value for (itf, alt), value in formats.items()}
 
 
@@ -134,7 +144,7 @@ def validate_control(data):
             elif item[2] not in (0, 2):
                 raise ValueError('Unexpected CDC functional descriptor')
         elif kind == 0x21:
-            if current != 2 or size != 9 or item[5:7] != b'\x01\x22' or struct.unpack_from('<H', item, 7)[0] == 0:
+            if current != 2 or size != 9 or item[5:7] != b'\x01\x22' or struct.unpack_from('<H', item, 7)[0] != len(CONTROL_REPORT):
                 raise ValueError('Invalid control-only HID report descriptor')
             hid_reports += 1
         else:
@@ -154,12 +164,14 @@ def validate_firmware(data, float_enabled=True):
             descriptor[14:18] != b'\x01\x02\x03\x01'):
             raise ValueError('Incorrect USB device identity')
     revision, control_revision = (struct.unpack_from('<H', device, 12)[0] for device in devices)
-    if control_revision != 0x0100 or revision not in (0x0100, 0x0101):
+    if control_revision != 0x0100 or revision not in (0x0100, 0x0102):
         raise ValueError('Incorrect USB device revision')
     if devices[0][:10] + devices[0][14:] != devices[1][:10] + devices[1][14:]:
         raise ValueError('USB personalities must preserve device fields other than product ID and revision')
-    motion_enabled = revision == 0x0101
-    if motion_enabled and elf_symbol(data, 'desc_hid_motion') != MOTION_REPORT:
+    if elf_symbol(data, 'desc_hid_report') != CONTROL_REPORT:
+        raise ValueError('USB control reports changed')
+    motion_enabled = revision == 0x0102
+    if motion_enabled and elf_symbol(data, 'desc_hid_audio') != AUDIO_REPORT:
         raise ValueError('Incorrect USB motion report descriptor')
     validate_control(elf_symbol(data, 'desc_configuration_control'))
     return validate(elf_symbol(data, 'desc_configuration'), float_enabled, motion_enabled)

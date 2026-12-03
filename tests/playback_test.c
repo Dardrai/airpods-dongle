@@ -203,23 +203,24 @@ static void test_eld_negotiation(void) {
 static void test_eld_packet_bounds_and_sequence_wrap(void) {
     uint8_t packet[PLAYBACK_ELD_PAYLOAD_CEILING];
     memset(packet, 0xa5, sizeof(packet));
-    uint16_t used = 0, sequence = 4095;
-    assert(playback_eld_append(packet, sizeof(packet), &used, &sequence, 320));
-    assert(used == 324 && sequence == 0);
+    uint16_t used = 0;
+    assert(playback_eld_append(packet, sizeof(packet), &used, 4095, 320));
+    assert(used == 324);
     assert(packet[0] == 0xbf && packet[1] == 0xff && packet[2] == 0x11 && packet[3] == 0x40);
-    assert(playback_eld_append(packet, sizeof(packet), &used, &sequence, 320));
-    assert(playback_eld_append(packet, sizeof(packet), &used, &sequence, 320));
-    assert(used == 972 && sequence == 2);
+    assert(playback_eld_append(packet, sizeof(packet), &used, 4096, 320));
+    assert(playback_eld_append(packet, sizeof(packet), &used, 4097, 320));
+    assert(used == 972 && packet[324] == 0xb0 && packet[325] == 0);
+    assert(packet[648] == 0xb0 && packet[649] == 1);
     uint8_t before[PLAYBACK_ELD_PAYLOAD_CEILING];
     memcpy(before, packet, sizeof(packet));
-    assert(!playback_eld_append(packet, sizeof(packet), &used, &sequence, 320));
-    assert(used == 972 && sequence == 2 && memcmp(before, packet, sizeof(packet)) == 0);
+    assert(!playback_eld_append(packet, sizeof(packet), &used, 2, 320));
+    assert(used == 972 && memcmp(before, packet, sizeof(packet)) == 0);
     used = 985;
-    assert(!playback_eld_append(packet, sizeof(packet), &used, &sequence, 1));
+    assert(!playback_eld_append(packet, sizeof(packet), &used, 2, 1));
     used = 0;
-    assert(!playback_eld_append(packet, sizeof(packet), &used, &sequence, 0));
-    assert(!playback_eld_append(packet, sizeof(packet), &used, &sequence, 2048));
-    assert(playback_eld_append(packet, 324, &used, &sequence, 320));
+    assert(!playback_eld_append(packet, sizeof(packet), &used, 2, 0));
+    assert(!playback_eld_append(packet, sizeof(packet), &used, 2, 2048));
+    assert(playback_eld_append(packet, 324, &used, 2, 320));
     assert(used == 324);
 }
 

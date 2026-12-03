@@ -27,7 +27,8 @@ static uint8_t create_result, send_result;
 static uint16_t remote_mtu = 512;
 static bool decoder_ready = true, decode_ok = true;
 static bool decoder_reset_done = true, complete_on_submit = true;
-static uint32_t completed;
+static uint32_t valid_frames, completed;
+static bool pcm_queue_full;
 static bool usb_capture_wanted;
 static bool usb_playback_wanted, usb_native_stream;
 static bool call_capture_wanted, pcm_irq, pcm_switch_owner;
@@ -122,6 +123,7 @@ bool dongle_rpc_transport_current(void) { return transport_current; }
 bool aacp_mic_dec_reset(void) { resets++; return decoder_ready; }
 bool aacp_mic_dec_reset_done(void) { return decoder_reset_done; }
 uint32_t aacp_mic_dec_completed(void) { return completed; }
+uint32_t aacp_mic_dec_valid_frames(void) { return valid_frames; }
 void aacp_mic_dec_reset_stats(void) {}
 void aacp_mic_dec_report(void) {}
 void aacp_mic_pcm_reset(void) {pcm_available=0;}
@@ -140,7 +142,10 @@ bool aacp_mic_dec_submit(const uint8_t *au, uint16_t len) {
     assert(au != NULL && len != 0);
     decoded++;
     if(usb_native_stream)pcm_available+=480;
-    if (decode_ok && complete_on_submit) completed++;
+    if (decode_ok && complete_on_submit) {
+        valid_frames++;
+        if (!pcm_queue_full) completed++;
+    }
     return decode_ok;
 }
 
@@ -206,7 +211,8 @@ static void fixture(void) {
     create_result = send_result = 0;
     decoder_ready = decode_ok = true;
     decoder_reset_done = complete_on_submit = true;
-    completed = 0;
+    valid_frames = completed = 0;
+    pcm_queue_full = false;
     usb_capture_wanted = false;
     usb_playback_wanted=usb_native_stream=false;
     call_capture_wanted=pcm_irq=pcm_switch_owner=pcm_reading=false;
@@ -511,7 +517,7 @@ static void test_audio_requires_complete_current_requested_sdu(void) {
     uint8_t p[64] = {4, 0, 4, 0, 0x58, 0, 1, 0};
     p[26] = 2; p[27] = 0x11; p[28] = 0x22;
     assert(audio(p, aacp_cid, 29) == 1);
-    unsigned valid_last = mic_stats.last_sdu_ms;
+    unsigned valid_last = mic_stats.last_decode_ms;
     for (unsigned len = 0; len < 29; ++len) {
         assert(audio(p, aacp_cid, len) == 1);
     }
@@ -528,7 +534,7 @@ static void test_audio_requires_complete_current_requested_sdu(void) {
     now = 500;
     decode_ok = false;
     assert(audio(p, aacp_cid, 29) == 2);
-    assert(mic_stats.last_sdu_ms == valid_last);
+    assert(mic_stats.last_decode_ms == valid_last);
     decode_ok = true;
     assert(audio(p, aacp_cid + 1, 29) == 2);
     close_capture();
@@ -653,10 +659,10 @@ static void test_gap_and_wrap_clear_predictor_history(void) {
     audio(p, aacp_cid, sizeof(p));
     assert(resets == before + 1 && decoded == 0);
     p[26] = 2;
-    mic_stats.last_sdu_ms = UINT32_MAX - 999;
+    mic_stats.last_decode_ms = UINT32_MAX - 999;
     now = 1000;
     audio(p, aacp_cid, sizeof(p));
-    assert(resets == before + 2 && decoded == 1 && mic_stats.last_sdu_ms == now);
+    assert(resets == before + 2 && decoded == 1 && mic_stats.last_decode_ms == now);
 }
 
 static void test_short_events_cannot_change_channel(void) {
@@ -751,7 +757,7 @@ static void test_queued_frames_do_not_feed_decode_watchdog(void) {
     p[26] = 2;
     now = 1500;
     audio(p, aacp_cid, sizeof(p));
-    assert(decoded == 1 && mic_stats.last_sdu_ms == 0);
+    assert(decoded == 1 && mic_stats.last_decode_ms == 0);
     now = 2000;
     fire(&aacp_mic_stats_timer);
     assert(!aacp_mic_running); // arrivals cannot hide a stalled worker
@@ -759,16 +765,49 @@ static void test_queued_frames_do_not_feed_decode_watchdog(void) {
     fixture();
     capture();
     now = 1500;
+    valid_frames++;
     completed++;
     aacp_poll();
-    assert(mic_stats.last_sdu_ms == 1500);
+    assert(mic_stats.last_decode_ms == 1500);
     now = 2000;
     fire(&aacp_mic_stats_timer);
     assert(aacp_mic_running);
     close_capture();
+    valid_frames++;
     completed++;
     aacp_poll();
-    assert(mic_stats.last_sdu_ms == 1500);
+    assert(mic_stats.last_decode_ms == 1500);
+}
+
+static void test_full_pcm_queue_does_not_restart_capture(void) {
+    fixture();
+    ready();
+    usb_capture_wanted = true;
+    assert(aacp_mic_update_owner(false));
+    aacp_mic_start();
+    drain();
+    receive_buffer_last = 150;
+    uint8_t sdu[29] = {4, 0, 4, 0, 0x58, 0, 1, 0};
+    sdu[26] = 2;
+    audio(sdu, aacp_cid, sizeof(sdu));
+    aacp_poll();
+    uint32_t previous = completed;
+    assert(previous && aacp_mic_usb_receiving());
+
+    pcm_queue_full = true;
+    for (now = 10; now <= 5000; now += 10) {
+        audio(sdu, aacp_cid, sizeof(sdu));
+        aacp_poll();
+        if (now % 1000 == 0) fire(&aacp_mic_stats_timer);
+    }
+    assert(aacp_mic_running && !aacp_mic_failed && starts == 1 && !stops);
+    assert(valid_frames > previous && completed == previous);
+    assert(!aacp_mic_usb_receiving());
+
+    pcm_queue_full = false;
+    audio(sdu, aacp_cid, sizeof(sdu));
+    aacp_poll();
+    assert(completed == previous + 1 && aacp_mic_usb_receiving());
 }
 
 static void test_worker_fault_and_reset_after_start_queued(void) {
@@ -1318,6 +1357,12 @@ static void test_call_capture_wire_flow(void) {
 static int16_t usb_host_pcm[64];
 static unsigned usb_mic_frames;
 bool usb_audio_available(void) {return true;}
+typedef struct { uint16_t remaining; } tu_fifo_t;
+static tu_fifo_t *tud_audio_get_ep_in_ff(void) {
+    static tu_fifo_t fifo = {sizeof(usb_host_pcm)};
+    return &fifo;
+}
+static uint16_t tu_fifo_remaining(tu_fifo_t *fifo) { return fifo->remaining; }
 static uint16_t tud_audio_write(const void *pcm,uint16_t bytes) {
     assert(bytes==sizeof(usb_host_pcm));memcpy(usb_host_pcm,pcm,bytes);++usb_mic_frames;return bytes;
 }
@@ -1328,22 +1373,54 @@ static void test_usb_duplex_native_cadence(void) {
     assert(!aacp_mic_requested()); // A competing Bluetooth request cannot claim USB playback.
     usb_capture_wanted=true;assert(aacp_mic_update_owner(false));aacp_mic_start();drain();
     assert(starts==1 && atomic_load(&mic_owner)==AACP_MIC_USB);
-    uint8_t packet[64]={4,0,4,0,0x58,0,1,0};packet[26]=2;packet[27]=0x11;packet[28]=0x22;
-    usb_native_stream=true;audio(packet,aacp_cid,29); // One AU of initial packet-phase reserve.
-    usb_mic_frames=0;
-    for(unsigned half_ms=0;half_ms<2000;++half_ms) {
-        now=half_ms/2;
-        if(half_ms%15u==0)audio(packet,aacp_cid,29); // Captured 480-sample / 7.5 ms clock.
-        if(half_ms%2u==0) {
-            assert(tud_audio_tx_done_pre_load_cb(0,2,0x82,1));
-            for(unsigned i=0;i<64;++i)assert(usb_host_pcm[i]==1234);
-        }
-        assert(pcm_available<=960 && usb_playback_wanted && !phone_call_mic_requested());
+    uint8_t packet[50]={4,0,4,0,0x58,0,1,0};
+    for(unsigned pos=26;pos<sizeof(packet);pos+=7) {
+        packet[pos]=2;packet[pos+1]=0x11;packet[pos+2]=0x22;
     }
-    assert(usb_mic_frames==1000 && atomic_load(&mic_owner)==AACP_MIC_USB);
+    usb_native_stream=true;
+    usb_mic_frames=0;
+    for(now=0;now<1000;++now) {
+        // The wire capture delivers four 480-sample AUs in each 30 ms SDU.
+        if(now%30u==0)audio(packet,aacp_cid,sizeof(packet));
+        assert(tud_audio_tx_done_pre_load_cb(0,2,0x82,1));
+        for(unsigned i=0;i<64;++i)assert(usb_host_pcm[i]==1234);
+        assert(pcm_available<4*480 && usb_playback_wanted && !phone_call_mic_requested());
+    }
+    assert(decoded==34*4 && usb_mic_frames==1000 && atomic_load(&mic_owner)==AACP_MIC_USB);
     usb_capture_wanted=false;assert(aacp_mic_update_owner(false));drain();quiet_after_stop();
     assert(usb_playback_wanted && !aacp_mic_active() && playback_repairs==1);
     assert(!aacp_mic_call_read((int16_t[64]){0},64));
+}
+static void test_usb_duplex_headroom_scope(void) {
+    uint8_t packet[29]={4,0,4,0,0x58,0,1,0};
+    packet[26]=2;
+    fixture();ready();model_report_for("A3063","9A348");
+    assert(aacp_receive_buffer(60)==DONGLE_ACCEPTED);drain();
+    usb_capture_wanted=true;assert(aacp_mic_update_owner(false));aacp_mic_start();drain();
+    assert(!aacp_mic_usb_receiving());
+    audio(packet,aacp_cid,sizeof(packet));
+    assert(!aacp_mic_usb_receiving());
+    assert(aacp_receive_buffer(150)==DONGLE_ACCEPTED);drain();
+    complete_on_submit=false;audio(packet,aacp_cid,sizeof(packet));
+    assert(!aacp_mic_usb_receiving()); // USB open and compressed arrival alone do not qualify.
+    complete_on_submit=true;audio(packet,aacp_cid,sizeof(packet));
+    assert(aacp_mic_usb_receiving());
+    now+=149;assert(aacp_mic_usb_receiving());
+    ++now;assert(!aacp_mic_usb_receiving());
+    audio(packet,aacp_cid,sizeof(packet));assert(aacp_mic_usb_receiving());
+    atomic_store(&audio_authority,false);assert(!aacp_mic_usb_receiving());
+    atomic_store(&audio_authority,true);
+    assert(aacp_mic_update_owner(true) && !aacp_mic_usb_receiving());
+    usb_capture_wanted=false;
+    assert(!aacp_mic_usb_receiving());
+    uint32_t previous_receipt=aacp_receive_buffer_serial();
+    aacp_disconnect();
+    assert(!aacp_mic_usb_receiving() && !aacp_receive_buffer_last());
+    assert(aacp_receive_buffer_serial()==previous_receipt);
+    ready();usb_capture_wanted=true;
+    aacp_mic_update_owner(false);aacp_mic_start();drain();
+    audio(packet,aacp_cid,sizeof(packet));
+    assert(!aacp_mic_usb_receiving()); // A new connection has not sent the normal target yet.
 }
 
 static void route_owned(bool owned) {
@@ -1749,6 +1826,13 @@ static void test_foreign_call_cancels_queued_takeover(void) {
 static void test_foreign_call_resets_with_control_peer(void) {
     const uint8_t phone[6]={20,21,22,23,24,25};
     bd_addr_t replacement={7,8,9,10,11,12};
+    fixture();ready();assert(aacp_audio_owned());
+    unsigned changes=ownership_changes;
+    uint32_t epoch=aacp_audio_ownership_epoch();
+    assert(aacp_takeover_request(replacement));
+    assert(!aacp_audio_owned() && ownership_changes==changes+1 && aacp_audio_ownership_epoch()==epoch+1);
+    routing_authority(false);routing_authority(true);
+    assert(aacp_audio_owned() && aacp_audio_ownership_epoch()==epoch+1);
     fixture();ready();route_source(phone,1);
     uint32_t session=control_session;
     aacp_disconnect();assert(!foreign_call && control_session!=session && !aacp_audio_owned());
@@ -2057,6 +2141,7 @@ int main(void) {
     test_microphone_consumer_ownership();
     test_call_capture_wire_flow();
     test_usb_duplex_native_cadence();
+    test_usb_duplex_headroom_scope();
     test_playback_gate_and_repair_receipt();
     test_repair_failure_and_late_uplink_are_bounded();
     test_handshake_and_decoder_gate();
@@ -2072,6 +2157,7 @@ int main(void) {
     test_usb_irq_cancel_precedes_main_loop_notification();
     test_worker_reset_ack_and_timeout();
     test_queued_frames_do_not_feed_decode_watchdog();
+    test_full_pcm_queue_does_not_restart_capture();
     test_worker_fault_and_reset_after_start_queued();
     test_host_controls_preserve_mic_capacity_and_readback();
     test_research_lifecycle_and_cache();

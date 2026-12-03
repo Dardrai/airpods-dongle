@@ -343,6 +343,32 @@ static void request_host_volume(bool managed,uint32_t token,uint8_t level) {
   uint8_t out[24];assert(host_authority_request(0,3,token,level,out)==DONGLE_ACCEPTED);
  } else host_set(level);
 }
+static void ownership_round_trip_between_polls(void) {
+ for(unsigned managed=0;managed<2;++managed) {
+  fixture(47,FRACTIONAL_HOST,true);
+  uint32_t token=managed?acquire_host_authority():0;
+  bt_busy=true;request_host_volume(managed,token,20);advance(20);
+  assert(sink_volume.pending && !absolute_sets);
+  audio_owned=false;bluetooth_volume_ownership_lost();audio_owned=true;
+  bt_busy=false;advance(6000);
+  assert(physical==47 && !absolute_sets && !sink_volume.pending && !usb_host_volume.active);
+ }
+ fixture(47,FRACTIONAL_HOST,true);bt_busy=true;host_set(20);advance(20);
+ audio_owned=false;bluetooth_volume_ownership_lost();
+ host_set(30); // New standby intent, still before the first poll.
+ audio_owned=true;bt_busy=false;advance(6000);
+ assert(physical==30 && absolute_sets==1 && gain_writes[0]==30);
+
+ fixture(47,FRACTIONAL_HOST,true);ack_delay=50;host_set(20);advance(1);
+ assert(sink_volume.inflight && absolute_sets==1);
+ uint32_t previous_acks=volume_ack_reports;
+ // The SET applied before the phone took over and changed the physical gain.
+ ack_applied=true;physical=55;
+ audio_owned=false;bluetooth_volume_ownership_lost();audio_owned=true;
+ advance(100);assert(!sink_volume.known && !sink_volume.inflight && volume_ack_reports==previous_acks);
+ event_epoch(1,AVRCP_CTYPE_RESPONSE_INTERIM,55,++registration_generation);advance(100);
+ assert(physical==55 && host_db256==bt_volume_to_usb(55) && absolute_sets==1);
+}
 static void overlapping_host_and_accessory_intents(void) {
  enum {GESTURE,ECHO,CLAMPED_ECHO,BASELINE,LATE_INTERIM,LATER_HOST,SECOND_GESTURE,MISSING_INTERIM,ECHO_AFTER_ACK};
  for(unsigned managed=0;managed<2;++managed)for(unsigned kind=0;kind<9;++kind) {
@@ -456,7 +482,7 @@ int main(void) {
  accessory_steps_remain_authoritative();host_requests_preserve_exact_db_and_actual_clamps();
  native_observations_keep_receive_order();accepted_set_fences_pending_interim();
  absent_or_stale_readback_never_restores_gain();newer_host_requests_and_stale_receipts();
- pause_reconnect_and_ownership_do_not_replay_gain();standby_volume_on_handoff();explicit_host_bridge_remains_isolated();
+ pause_reconnect_and_ownership_do_not_replay_gain();standby_volume_on_handoff();ownership_round_trip_between_polls();explicit_host_bridge_remains_isolated();
  overlapping_host_and_accessory_intents();
  authority_scope_and_validation();target_requests_are_not_physical_gain();trace_and_reports_remain_passive();
  puts("Native USB volume: accessory steps, UAC readback, exact host dB, epochs, pause/reconnect and leased host bridge passed; no HID volume or anchor repair");

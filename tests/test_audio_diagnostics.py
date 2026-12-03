@@ -191,11 +191,13 @@ class AudioDiagnosticsTests(unittest.TestCase):
 
     def test_trace_layout_and_bounds(self):
         data = bytearray(512)
-        data[:3] = bytes((1, 16, 3))
+        data[:3] = bytes((1, 16, 5))
         struct.pack_into('<I', data, 32 + 22*4, 2)
         struct.pack_into('<4I', data, 128, 1234, 6, 42, 0)
         struct.pack_into('<4I', data, 144, 71300, 10, 70, 7)
         struct.pack_into('<4I', data, 160, 72000, 255, 3, 4)
+        struct.pack_into('<4I', data, 176, 80000, 12, 5, 9600)
+        struct.pack_into('<4I', data, 192, 90000, 13, 192, 3888)
         decoded = diagnostics.decode_trace(data)
         self.assertIsNone(decoded['usb_timeline_recovery'])  # Older firmware left bytes 28..31 zero.
         self.assertEqual(decoded['stats']['usb_alternate_setting'], 2)
@@ -203,6 +205,11 @@ class AudioDiagnosticsTests(unittest.TestCase):
         self.assertEqual(decoded['events'][1], dict(time_us_wrapped=71300,
                          kind='airpods_credit_gap', a=70, b=7, gap_ms=70, completed_acl_packets=7))
         self.assertEqual(decoded['events'][2]['kind'], 255)
+        self.assertEqual(decoded['events'][3], dict(time_us_wrapped=80000,
+                         kind='usb_rtp_skip', a=5, b=9600, skipped_rtp_numbers=5, rtp_timestamp=9600))
+        self.assertEqual(decoded['events'][4], dict(time_us_wrapped=90000,
+                         kind='usb_duplex_catchup', a=192, b=3888,
+                         already_dropped_usb_frames=192, pre_catchup_debt_frames=3888))
         for bad in (data[:-1], bytes(512)):
             with self.assertRaises(RuntimeError):
                 diagnostics.decode_trace(bad)

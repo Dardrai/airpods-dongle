@@ -58,7 +58,8 @@ def generate(sources):
             ("*(EXCLUDE_FILE(*libgcc.a: *libm.a:) .text*)",
              "*(EXCLUDE_FILE(*libgcc.a: *libm.a: " +
              " ".join("*libfdk-aac.a:" + name for name in CODEC_RAM_OBJECTS) +
-             ") .text*)"),
+             ") .text*)\n        *libfdk-aac.a:fft.cpp.o(.text.fdk_fft60)"
+             "\n        *libfdk-aac.a:aacenc_tns.cpp.o(.text.fdk_tns_init)"),
         ),
         # Quantization and bit counting repeatedly look up these encoder tables.
         "default_rodata_excludes.incl": (

@@ -8,7 +8,9 @@
 #include "tusb.h"
 #include "pico/time.h"
 #if AIRPODS_HEAD_TRACKING
+#include "dongle_protocol_spec.h"
 #include "motion_usb.h"
+#include "uac.h"
 #endif
 
 #define MEDIA_QUEUE_LENGTH 8u
@@ -145,9 +147,8 @@ void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_
 
 void tud_hid_report_failed_cb(uint8_t instance, hid_report_type_t type,
                               uint8_t const *report, uint16_t length) {
-    (void)report;
     (void)length;
-    if (instance == 0 && type == HID_REPORT_TYPE_INPUT) {
+    if (instance == 0 && type == HID_REPORT_TYPE_INPUT && (!report || report[0] == 1)) {
         receipt_pending = false;
         // A failed release can leave the host holding the previous key.
         release_pending = true;
@@ -155,9 +156,6 @@ void tud_hid_report_failed_cb(uint8_t instance, hid_report_type_t type,
 }
 
 void usb_media_task(void) {
-#if AIRPODS_HEAD_TRACKING
-    usb_motion_task();
-#endif
     uint32_t state = atomic_load_explicit(&host_state, memory_order_acquire);
     if (!(state & 1u)) return;
     if (release_pending) {
@@ -168,7 +166,7 @@ void usb_media_task(void) {
     for (unsigned i = 0; i < MEDIA_QUEUE_LENGTH; ++i) {
         uint32_t r = atomic_load_explicit(&read, memory_order_relaxed);
         uint32_t w = atomic_load_explicit(&written, memory_order_acquire);
-        if (r == w) return;
+        if (r == w) break;
         media_event_t event = queue[r % MEDIA_QUEUE_LENGTH];
         bool volume = event.usage==0x00e9 || event.usage==0x00ea;
         bool takeover_pause = event.usage==0x00b1 && !event.automatic;
@@ -185,14 +183,17 @@ void usb_media_task(void) {
         }
         return;
     }
+#if AIRPODS_HEAD_TRACKING
+    usb_motion_task();
+#endif
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                                hid_report_type_t report_type, uint8_t *buffer,
                                uint16_t requested) {
 #if AIRPODS_HEAD_TRACKING
-    if (instance == USB_MOTION_INSTANCE && report_id == USB_MOTION_RATE_ID &&
-        report_type == HID_REPORT_TYPE_FEATURE && buffer && requested) {
+    if (instance == 0 && report_id == USB_MOTION_RATE_ID &&
+        report_type == HID_REPORT_TYPE_FEATURE && buffer && requested && usb_audio_available()) {
         buffer[0] = usb_motion_rate();
         return 1;
     }
@@ -212,8 +213,9 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                            hid_report_type_t report_type, uint8_t const *buffer,
                            uint16_t size) {
 #if AIRPODS_HEAD_TRACKING
-    if (instance == USB_MOTION_INSTANCE && report_id == USB_MOTION_RATE_ID &&
-        report_type == HID_REPORT_TYPE_FEATURE && buffer && size == 1)
+    // Windows may pad this feature to the vendor collection's largest report.
+    if (instance == 0 && report_id == USB_MOTION_RATE_ID && report_type == HID_REPORT_TYPE_FEATURE &&
+        buffer && (size == 1 || size == DONGLE_USB_REPORT_COUNT) && usb_audio_available())
         usb_motion_set_rate(buffer[0]);
 #endif
     if (instance == 0 && report_id == 2 && report_type == HID_REPORT_TYPE_FEATURE)

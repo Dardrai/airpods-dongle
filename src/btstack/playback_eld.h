@@ -67,18 +67,17 @@ static inline bool playback_eld_configuration_supported(const uint8_t *config, s
 }
 
 static inline bool playback_eld_append(uint8_t *packet, size_t capacity,
-                                      uint16_t *used, uint16_t *sequence,
+                                      uint16_t *used, uint16_t sequence,
                                       size_t au_size) {
     if (au_size == 0 || au_size > 2047 || *used > capacity ||
         capacity - *used < PLAYBACK_ELD_HEADER_SIZE ||
         au_size > capacity - *used - PLAYBACK_ELD_HEADER_SIZE) return false;
-    uint16_t seq = *sequence & 0xfff;
+    uint16_t seq = sequence & 0xfff;
     packet[*used] = 0xb0 | (uint8_t)(seq >> 8);
     packet[*used + 1] = (uint8_t)seq;
     packet[*used + 2] = 0x10 | (uint8_t)(au_size >> 8);
     packet[*used + 3] = (uint8_t)au_size;
     *used += PLAYBACK_ELD_HEADER_SIZE + (uint16_t)au_size;
-    *sequence = (seq + 1) & 0xfff;
     return true;
 }
 
