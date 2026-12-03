@@ -33,7 +33,7 @@ def uac_sources(directory):
                  "tud_audio_mic_clock_get_request", "tud_audio_clock_get_request",
                  "tud_audio_clock_set_request", "tud_audio_feature_unit_get_request",
                  "tud_audio_feature_unit_set_request", "tud_audio_get_req_entity_cb",
-                 "tud_audio_set_req_entity_cb", "tud_audio_set_itf_close_EP_cb",
+                 "tud_audio_set_req_entity_cb", "tud_audio_fb_done_cb", "tud_audio_set_itf_close_EP_cb",
                  "tud_audio_set_itf_cb", "tud_audio_rx_done_post_read_cb",
                  "tud_audio_tx_done_pre_load_cb", "audio_task", "audio_control_task"]:
         match = re.search(r"(?m)^\s*(?:static )?(?:void|bool|uint32_t) " + name + r"\([^;]*?\)\s*\{", source)
@@ -45,7 +45,10 @@ def uac_sources(directory):
         while depth:
             depth += (source[end] == "{") - (source[end] == "}")
             end += 1
-        functions.append(source[start:end])
+        body = source[start:end]
+        if name == "tud_audio_fb_done_cb":
+            body = "#if AIRPODS_USB_EXPLICIT_FEEDBACK\n" + body + "\n#endif"
+        functions.append(body)
     (directory / "uac.inc").write_text(declarations + "\n".join(functions))
 
 
@@ -100,6 +103,9 @@ def playback_lifecycle_sources(directory):
     start=source.index("bool dongle_playback_probe_armed(void) {")
     end=source.index("\nuint16_t dongle_playback_trace(", start)
     (directory / "playback_late_packet.inc").write_text(source[start:end])
+    start = source.index("uint16_t dongle_playback_usb_queue(")
+    end = source.index("\n}", start) + 2
+    (directory / "playback_usb_queue.inc").write_text(source[start:end])
     bitrate_functions = []
     for signature in ["static int playback_eld_rate_update(", "static bool playback_eld_steady_route(",
                       "static bool playback_bitrate_eligible(", "void dongle_playback_airpods_credits(",
@@ -187,7 +193,7 @@ def playback_lifecycle_sources(directory):
         end = source.index("\n}", start) + 2
         functions.append(source[start:end])
     production_pcm = []
-    for signature in ["static void playback_pcm_push_measured(", "static bool playback_usb_duplex_headroom(void) {",
+    for signature in ["static uint32_t audio_slot_capacity(void) {", "static void playback_pcm_push_measured(", "static bool playback_usb_duplex_headroom(void) {",
                       "static void audio_slot_push_data(",
                       "void audio_slot_push_samples(", "void audio_slot_push_float(",
                       "static uint16_t audio_pcm_read(", "static void playback_audio_work(",
@@ -382,6 +388,10 @@ def main():
         "fdk_input_buffer": ["tests/fdk_input_buffer_test.c"],
         "fdk_input_buffer_q31": ["-DFDK_DONGLE_PCM32=1", "tests/fdk_input_buffer_test.c"],
         "playback_pipeline": ["-Wno-unused-function", "tests/playback_pipeline_test.c", "-lm"],
+        "pixel_packet_pacing": ["-DAIRPODS_PIXEL_PACKET_PACING=1", "-Wno-unused-function",
+                                "tests/pixel_packet_pacing_test.c", "-lm"],
+        "pixel_packet_pacing_feedback": ["-DAIRPODS_PIXEL_PACKET_PACING=1", "-DAIRPODS_USB_EXPLICIT_FEEDBACK=1",
+                                         "-Wno-unused-function", "tests/pixel_packet_pacing_test.c", "-lm"],
         "playback_idle": ["tests/playback_idle_test.c", "-lm"],
         "usb_game_verification": ["tests/usb_game_verification_test.c", "-lm"],
         "aacp": ["-Itests/aacp_stubs", "tests/aacp_test.c"],
@@ -390,6 +400,9 @@ def main():
         "att": ["-Itests/aacp_stubs", "-Wno-unused-function", "tests/att_test.c"],
         "usb_control": ["tests/usb_control_test.c"],
         "uac": ["tests/uac_test.c"],
+        "uac_feedback": ["-DAIRPODS_USB_EXPLICIT_FEEDBACK=1", "tests/uac_test.c"],
+        "usb_feedback_clock": ["-DAIRPODS_USB_EXPLICIT_FEEDBACK=1", "-DAIRPODS_PIXEL_PACKET_PACING=1",
+                               "-Wno-unused-function", "tests/usb_feedback_clock_test.c", "-lm"],
         "uac_s16": ["-DAIRPODS_USB_FLOAT=0", "tests/uac_test.c"],
         "usb_descriptor_selector": ["tests/usb_descriptor_selector_test.c"],
         "volume_sync": ["tests/volume_sync_test.c"],

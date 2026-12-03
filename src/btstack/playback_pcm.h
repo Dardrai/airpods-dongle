@@ -61,6 +61,11 @@ typedef struct {
     uint32_t used;
     uint32_t capacity;
     uint32_t dropped_pending;
+#if AIRPODS_PIXEL_PACKET_PACING
+    // Extra USB frames retained while the receiver's buffer drains.
+    uint32_t usb_pacing_reserve;
+    uint32_t usb_valid_past, usb_last_ingress_us;
+#endif
     uint32_t priming;
     uint32_t fraction;
     float history[PLAYBACK_FILTER_TAPS*2];
@@ -72,6 +77,10 @@ static inline bool playback_pcm_reset(playback_pcm_t *pcm, uint32_t capacity,
     if (capacity == 0 || capacity > PLAYBACK_PCM_FRAMES ||
         (prime && capacity < PLAYBACK_PRIMING_FRAMES)) return false;
     pcm->read = pcm->used = pcm->dropped_pending = 0;
+#if AIRPODS_PIXEL_PACKET_PACING
+    pcm->usb_pacing_reserve = 0;
+    pcm->usb_valid_past = 0;
+#endif
     pcm->fraction = 0;
     memset(pcm->history,0,sizeof(pcm->history));
     pcm->capacity = capacity;
@@ -84,6 +93,10 @@ static inline bool playback_pcm_reset(playback_pcm_t *pcm, uint32_t capacity,
 static inline void playback_pcm_clear(playback_pcm_t *pcm, uint32_t capacity) {
     if (capacity == 0 || capacity > PLAYBACK_PCM_FRAMES) return;
     pcm->read = pcm->used = pcm->dropped_pending = 0;
+#if AIRPODS_PIXEL_PACKET_PACING
+    pcm->usb_pacing_reserve = 0;
+    pcm->usb_valid_past = 0;
+#endif
     pcm->fraction = 0;
     memset(pcm->history,0,sizeof(pcm->history));
     pcm->capacity = capacity;
@@ -122,6 +135,11 @@ static inline void playback_pcm_push_data(playback_pcm_t *pcm, const void *data,
     uint32_t write = pcm->read + pcm->used;
     if (write >= pcm->capacity) write -= pcm->capacity;
     pcm->used += frames;
+#if AIRPODS_PIXEL_PACKET_PACING
+    // Producer wrap can overwrite consumed samples even without dropping a queued frame.
+    if (pcm->usb_valid_past > pcm->capacity - pcm->used)
+        pcm->usb_valid_past = pcm->capacity - pcm->used;
+#endif
     while (frames) {
         uint32_t span = pcm->capacity - write;
         if (span > frames) span = frames;
@@ -154,6 +172,9 @@ static inline void playback_pcm_push_float(playback_pcm_t *pcm,const float *src,
 // Priming and a disconnected sink must not leave a permanent live-audio backlog.
 static inline uint32_t playback_pcm_limit(playback_pcm_t *pcm, uint32_t frames) {
     if (pcm->used <= frames) return 0;
+#if AIRPODS_PIXEL_PACKET_PACING
+    pcm->usb_valid_past = 0;
+#endif
     uint32_t drop = pcm->used - frames;
     pcm->read += drop;
     if (pcm->read >= pcm->capacity) pcm->read -= pcm->capacity;
@@ -176,6 +197,9 @@ static inline void playback_pcm_history(playback_pcm_t *pcm,uint32_t frames) {
 
 static inline bool playback_pcm_consume(playback_pcm_t *pcm,uint32_t frames) {
     if(!pcm->capacity || frames>pcm->used)return false;
+#if AIRPODS_PIXEL_PACKET_PACING
+    pcm->usb_valid_past = 0; // A raw read or a timeline discard breaks the USB FIR history.
+#endif
     playback_pcm_history(pcm,frames);
     pcm->read+=frames;
     if(pcm->read>=pcm->capacity)pcm->read-=pcm->capacity;
@@ -249,6 +273,9 @@ static inline bool playback_pcm_prepare_resample_fill(playback_pcm_t *pcm,playba
     pcm->read+=copied;
     if(pcm->read>=pcm->capacity)pcm->read-=pcm->capacity;
     pcm->used-=copied;pcm->fraction=end%denominator;
+#if AIRPODS_PIXEL_PACKET_PACING
+    pcm->usb_valid_past = needed == available ? pcm->usb_valid_past + copied : 0;
+#endif
     return true;
 }
 static inline bool playback_pcm_prepare_resample(playback_pcm_t *pcm,playback_resample_t *work,
@@ -416,4 +443,7 @@ static inline bool playback_pcm_read_adjusted(playback_pcm_t *pcm, int16_t *dst,
     return playback_pcm_read_scaled(pcm,dst,frames,(uint32_t)interval*65536u);
 }
 
+#if AIRPODS_PIXEL_PACKET_PACING
+#include "playback_refill.h"
+#endif
 #endif

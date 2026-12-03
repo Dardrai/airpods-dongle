@@ -49,8 +49,20 @@
  // MACRO CONSTANT TYPEDEF PROTOTYPES
  //--------------------------------------------------------------------+
 
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+ void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt, audio_feedback_params_t *params) {
+   (void)func_id;
+   (void)alt;
+   *params = (audio_feedback_params_t){.method=AUDIO_FEEDBACK_METHOD_DISABLED, .sample_freq=48000};
+ }
+#endif
+
  // List of supported sample rates
  const uint32_t sample_rates[] = {48000};
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+ #define USB_FEEDBACK_RETRY_US 8000u
+ static uint32_t last_feedback_q16, last_feedback_poll_us;
+#endif
 
  uint32_t current_sample_rate  = 48000;
 
@@ -544,6 +556,18 @@ void tinyusb_control_task(void){
  }
 
  // USB callbacks publish intent; the main loop owns Bluetooth calls.
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+ void tud_audio_fb_done_cb(uint8_t func_id) {
+   if (!speaker_interface_open || !usb_mounted || usb_suspended) return;
+   last_feedback_poll_us = time_us_32();
+   bool active = speaker_active && usb_audio_available() && last_feedback_poll_us - speaker_last_packet_us < USB_PLAYBACK_IDLE_US;
+   uint32_t rate = active ? audio_slot_usb_feedback_q16(last_feedback_poll_us) : 48u << 16;
+   // TinyUSB rearms the previous value after this callback unless we submit a fresh one.
+   if (rate != last_feedback_q16)
+     last_feedback_q16 = tud_audio_n_fb_set(func_id, rate) ? rate : 0;
+ }
+#endif
+
  bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const *request)
  {
    if (!usb_audio_available()) return false;
@@ -591,6 +615,10 @@ void tinyusb_control_task(void){
    speaker_format=(uint8_t)alt;
    dongle_playback_usb_format((uint8_t)alt);
    speaker_interface_open = alt != 0;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+   last_feedback_q16 = alt && tud_audio_n_fb_set(0, 48u << 16) ? 48u << 16 : 0;
+   last_feedback_poll_us = time_us_32();
+#endif
    blink_interval_ms = alt != 0 ? BLINK_STREAMING : BLINK_MOUNTED;
    if (alt == 0) usb_speaker_stop();
    return true;
@@ -693,6 +721,13 @@ void tinyusb_control_task(void){
  {
    if (speaker_active && (uint32_t)(time_us_32() - speaker_last_packet_us) >= USB_PLAYBACK_IDLE_US)
      usb_speaker_stop();
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+   // A failed arm yields no further completion. Restart the IN endpoint after eight missed polls.
+   if (speaker_interface_open && usb_host_active() && time_us_32() - last_feedback_poll_us >= USB_FEEDBACK_RETRY_US) {
+     last_feedback_q16 = 0;
+     tud_audio_fb_done_cb(0);
+   }
+#endif
    // Only the USB service context writes TinyUSB endpoint FIFOs.
    if (!atomic_load_explicit(&volume_notification_pending, memory_order_acquire) ||
        !atomic_exchange_explicit(&volume_notification_pending, false, memory_order_acq_rel)) return;

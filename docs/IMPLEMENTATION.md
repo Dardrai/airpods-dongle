@@ -260,28 +260,26 @@ Audio callbacks follow the previous timer deadline, compensating for the pinned
 SDK's extra millisecond in `set_timer`. A late callback retains the next tick's
 phase; a missed whole interval schedules a fresh interval rather than spinning.
 Live USB Game Mode also waits for completed encoder priming and 500 ms of warm
-readiness, so its resampled reads cannot consume priming silence.
+readiness before starting an adjustment.
 
 Playback sends retain at least 60 ms of bounded timer debt, or four codec frames
 when larger. Successful sends can drain another packet from that debt without
 advancing the clock again. Failed sends retry from the main loop, preserving the
 original 200 ms recovery deadline instead of recursively requesting callbacks.
 
-Live USB Game Mode changes use the captured finite 0.9/1.1 interval adjustment,
-with matching stereo fractional resampling from the existing PCM ring. Each 480-frame
-ELD unit consumes 432 or 528 source frames during adjustment; neither the RTP
-sample counter nor encoder is reset. Pacing changes at a complete packet
-boundary. Drift uses successfully sent frames against nominal elapsed time,
-with a ten-second failure limit. USB uses a 960-frame steady reserve and
-3,840-frame transient bound for AAC-ELD. The resampler retains float PCM, phase and a 33-tap
-windowed-sinc history across blocks/rate changes, with 16 frames (0.33 ms) of
-filter delay. It copies a bounded source window while excluding USB IRQs, then
-filters with interrupts enabled. Quantization occurs once at the unchanged S16
-encoder boundary. Two-point interpolation was rejected for continuous clock
-adaptation because fractional phase attenuates high frequencies; synthetic tests
-cover tone fidelity through 20 kHz.
-This adapts the captured producer-clock change to USB's fixed-rate input;
-it does not infer a new RTP clock or claim a reconstructed Core Audio resampler.
+The [fixed-PCM sender](GAME-TRANSITION.md#fixed-pcm-packet-pacing) switches USB
+AAC-ELD packets from their usual 10 ms interval to 11 ms on entry or 9 ms on
+exit. Each accepted packet advances the RTP clock by 480 frames. The encoder
+takes 32-bit PCM at its original pitch. When a manual Off switch has too few
+input frames to fill the receiver buffer, the sender can crossfade a short
+stretch of recent stereo PCM. Pacing changes at a packet boundary and uses
+successfully sent frames to measure progress against elapsed time.
+
+The [asynchronous USB interface](GAME-TRANSITION.md#asynchronous-usb-playback)
+feeds the filtered queue depth back to the host. It targets 960 frames (20 ms)
+after the encoder read. A Game Mode On transition can temporarily accumulate
+more PCM in the existing ring. Once normal packet pacing resumes, feedback
+reduces incoming USB frames until that extra audio drains.
 
 One second without USB playback, phone preparation/playback or HQ microphone
 demand requests AVDTP Suspend. Only its acknowledgement marks playback stopped.

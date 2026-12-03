@@ -52,6 +52,7 @@ class Dongle:
                 struct.pack_into('<I', self.status, 8, 43)
             return
         assert op in (4, 6)
+        self.report[7] = 7  # The device echoes the original typed operation on every page and error.
         if op == 6:
             assert not any(data[16:])
             if self.payload in (b'\x02', b'\x02\x01'):
@@ -79,7 +80,6 @@ class Dongle:
                 self.response = b''
         offset = struct.unpack_from('<H', data, 18)[0]
         body = self.response[offset:offset + 42]
-        self.report[7] = 7
         self.report[21] = 3
         struct.pack_into('<HHB', self.report, 16, len(self.response), offset, len(body))
         self.report[22:] = bytes(42)
@@ -177,6 +177,18 @@ class NewSettingsTest(unittest.TestCase):
                 with self.assertRaises(expected):
                     airpods.SettingsClient(Dongle()).game(True)
 
+    def test_busy_confirmation_only_repeats_readback(self):
+        on = bytearray(20)
+        on[0], on[12], on[13], on[15] = 1, 1, 3, 10
+        restoring = bytearray(on)
+        restoring[12:14] = bytes((0, 6))
+        off = bytearray(restoring)
+        off[13] = 0
+        with patch.object(airpods, 'typed_request', side_effect=(on, restoring, airpods.RequestRejected(2), off)) as requests, \
+                patch.object(airpods.time, 'sleep'):
+            self.assertIn('off (confirmed)', airpods.SettingsClient(Dongle()).game(False))
+        self.assertEqual([call.args[1] for call in requests.call_args_list], [b'\x09', b'\x04\x00', b'\x09', b'\x09'])
+
 
 class ConnectionDongle(Dongle):
     def __init__(self):
@@ -217,6 +229,7 @@ class ConnectionDongle(Dongle):
             return super().set(data)
         self.wire_writes.append(bytes(data))
         self.report = bytearray(data)
+        self.report[7] = 7
         feature = self.payload[0]
         if self.reject:
             self.report[21] = 4
@@ -243,6 +256,7 @@ class ConnectionDongle(Dongle):
             self.response = bytes(self.route)
             if self.routing_generation_change:
                 struct.pack_into('<I', self.status, 8, 43)
+                struct.pack_into('<I', self.report, 8, 43)
         elif feature == 24:
             assert self.payload == b'\x18'
             self.response = self.firmware_reply
@@ -254,7 +268,6 @@ class ConnectionDongle(Dongle):
                 if self.fail_policy_reply:
                     raise OSError('reply lost after flash write')
             self.response = self.policy_reply if self.policy_reply is not None else bytes((1, self.policy))
-        self.report[7] = 7
         self.report[21] = 3
         struct.pack_into('<HHB', self.report, 16, len(self.response), 0, len(self.response))
         self.report[22:] = bytes(42)
@@ -494,6 +507,42 @@ class CliTests(unittest.TestCase):
         device.basic_generation_change = True
         self.assertIn('pairing started', airpods.SettingsClient(device).pair('airpods', replace=True))
         self.assertEqual(len(device.basic_writes), 1)
+
+    def test_basic_command_reserves_shared_slot_before_sequence_read_through_receipt(self):
+        device = ConnectionDongle()
+        client = airpods.SettingsClient(device)
+        events = []
+        @contextlib.contextmanager
+        def reserve():
+            # Another client just used sequence 1 on this board for the same opcode.
+            struct.pack_into('<I', device.status, 36, 1)
+            device.status[40:42] = bytes((1, 4))
+            events.append('lock')
+            try:
+                yield
+            finally:
+                events.append('unlock')
+        def read(report):
+            events.append('read')
+            return ConnectionDongle.get(device, report)
+        def write(data):
+            events.append('write')
+            self.assertEqual(struct.unpack_from('<I', data, 18)[0], 2)
+            ConnectionDongle.set(device, data)
+        device.transaction, device.get, device.set = reserve, read, write
+        client.pair('phone')
+        self.assertEqual(events, ['read', 'lock', 'read', 'write', 'read', 'unlock'])
+
+    def test_basic_command_refuses_new_target_after_waiting_for_other_client(self):
+        device = ConnectionDongle()
+        @contextlib.contextmanager
+        def reserve():
+            device.status[12:18] = bytes.fromhex('112233445566')
+            yield
+        device.transaction = reserve
+        with self.assertRaisesRegex(RuntimeError, 'changed while waiting'):
+            airpods.SettingsClient(device).pair('airpods', replace=True)
+        self.assertFalse(device.wire_writes)
 
     def test_basic_rejection_codes_are_not_typed_rpc_codes(self):
         for result, code in [(2, 2), (3, 3), (5, 4), (6, 1)]:

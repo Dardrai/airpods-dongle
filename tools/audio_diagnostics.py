@@ -5,6 +5,7 @@ No companion app is needed. Run on Android with root and a Python installation.
 Output is JSON Lines; use --output to retain a bounded capture locally.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 import ctypes as C
 import glob
 import json
@@ -16,6 +17,7 @@ import time
 HEADER = b'APDG' + bytes((1, 64))
 USB_VENDOR = 0xcafe
 USB_PRODUCTS = (0x4015, 0x4005)  # Audio composite or control-only mode.
+RPC_ADMISSION_SECONDS = 2
 
 
 class Hid:
@@ -79,6 +81,10 @@ class Hid:
         self.kernel.CreateEventW.restype = W.HANDLE
         self.kernel.CreateEventW.argtypes = [C.c_void_p, W.BOOL, W.BOOL, W.LPCWSTR]
         self.kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+        self.kernel.WaitForSingleObject.restype = W.DWORD
+        self.kernel.CreateMutexW.argtypes = [C.c_void_p, W.BOOL, W.LPCWSTR]
+        self.kernel.CreateMutexW.restype = W.HANDLE
+        self.kernel.ReleaseMutex.argtypes = [W.HANDLE]
         self.kernel.DeviceIoControl.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD,
                                                C.c_void_p, W.DWORD, C.POINTER(W.DWORD), C.POINTER(Overlapped)]
         self.kernel.CancelIoEx.argtypes = [W.HANDLE, C.POINTER(Overlapped)]
@@ -149,7 +155,7 @@ class Hid:
                         raise C.WinError(C.get_last_error())
                     if serial and value.value != serial:
                         continue
-                    found.append(handle)
+                    found.append((handle, value.value))
                     keep = True
                 finally:
                     if not keep:
@@ -157,10 +163,45 @@ class Hid:
         finally:
             setup.SetupDiDestroyDeviceInfoList(info)
         if len(found) != 1:
-            for handle in found:
+            for handle, _ in found:
                 self.kernel.CloseHandle(handle)
             raise RuntimeError('Expected exactly one matching Pico vendor HID collection')
-        self.handle = found[0]
+        self.handle, self.serial = found[0]
+
+    @contextmanager
+    def transaction(self):
+        # Both writing reports share this host lock. Each has one receipt per dongle.
+        if os.name == 'nt':
+            mutex = self.kernel.CreateMutexW(None, False, 'Local\\NTPods.DongleRpc.' + self.serial.upper())
+            if not mutex:
+                raise C.WinError(C.get_last_error())
+            try:
+                result = self.kernel.WaitForSingleObject(mutex, RPC_ADMISSION_SECONDS * 1000)
+                if result == 258:  # WAIT_TIMEOUT
+                    raise RequestRejected(2, 'waiting for the host transaction lock')
+                if result not in (0, 0x80):  # WAIT_OBJECT_0 or WAIT_ABANDONED, both grant ownership.
+                    raise C.WinError(C.get_last_error())
+                try:
+                    yield
+                finally:
+                    self.kernel.ReleaseMutex(mutex)
+            finally:
+                self.kernel.CloseHandle(mutex)
+        else:
+            import fcntl
+            deadline = time.monotonic() + RPC_ADMISSION_SECONDS
+            while True:
+                try:
+                    fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RequestRejected(2, 'waiting for the host transaction lock') from None
+                    time.sleep(.01)
+            try:
+                yield
+            finally:
+                fcntl.flock(self.handle, fcntl.LOCK_UN)
 
     def close(self):
         if self.handle is not None:
@@ -221,12 +262,12 @@ class Unsupported(RuntimeError):
 
 
 class RequestRejected(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, stage=None):
         self.code = code
-        message = {1: 'malformed request', 2: 'busy; close competing companion controls',
+        message = {1: 'malformed request', 2: 'control channel busy',
                    3: 'stale session', 4: 'AirPods disconnected', 5: 'device timeout',
                    6: 'transport failure', 8: 'cancelled'}.get(code, str(code))
-        super().__init__('RPC failure: ' + message)
+        super().__init__('RPC failure: ' + message + (f' ({stage})' if stage else ''))
 
 
 TRACE_STATS = ('usb_packets', 'usb_frames', 'usb_gap_max_us', 'usb_bad_packets',
@@ -320,10 +361,36 @@ def rpc_request(device, payload, generation=None, operation=7):
     current = struct.unpack_from('<I', device.get(2), 8)[0]
     if generation is not None and generation != current:
         raise RuntimeError('Pico session changed; reconnect before issuing another command')
-    generation = current
-    initial = device.get(3)
-    if initial[21] in (1, 2):
-        raise RequestRejected(2)
+    with getattr(device, 'transaction', nullcontext)():
+        return _rpc_locked(device, payload, current, operation)
+
+
+def _rpc_locked(device, payload, generation, operation):
+    # Older companions do not take the host lock. Let their request and response pages finish.
+    deadline = time.monotonic() + RPC_ADMISSION_SECONDS
+    first_page = None
+    page_changed = False
+    while True:
+        if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
+            raise RuntimeError('Pico session changed before request')
+        initial = device.get(3)
+        if struct.unpack_from('<I', initial, 8)[0] != generation:
+            raise RuntimeError('Pico session changed before request')
+        phase = initial[21]
+        total, offset = struct.unpack_from('<HH', initial, 16)
+        partial = phase == 3 and offset + initial[20] < total
+        if phase not in (1, 2) and not partial:
+            break
+        if first_page is None:
+            first_page = initial
+        elif initial != first_page:
+            page_changed = True
+        if time.monotonic() >= deadline:
+            # A crashed legacy reader can leave COMPLETE parked at an intermediate page forever.
+            if partial and not page_changed:
+                break
+            raise RequestRejected(2, 'waiting for an earlier request before upload')
+        time.sleep(.01)
     sequence = (struct.unpack_from('<I', initial, 12)[0] + 1) & 0xffffffff or 1
 
     def send(op, total=0, offset=0, payload=b''):
@@ -342,12 +409,13 @@ def rpc_request(device, payload, generation=None, operation=7):
             if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
                 raise RuntimeError('Pico session changed during request')
             data = device.get(3)
-            if struct.unpack_from('<II', data, 8) == (generation, sequence):
+            if data[7] == operation and struct.unpack_from('<II', data, 8) == (generation, sequence):
                 if data[21] == 4:
                     if data[22] == 7:
                         raise Unsupported('Firmware does not support this request for this device')
-                    raise RequestRejected(data[22])
-                if data[21] == phase and struct.unpack_from('<H', data, 18)[0] == offset:
+                    raise RequestRejected(data[22], 'upload' if phase == 1 else 'response')
+                if (data[21] == phase and struct.unpack_from('<H', data, 18)[0] == offset
+                        and (phase != 1 or struct.unpack_from('<H', data, 16)[0] == len(payload))):
                     if data[20] > 42:
                         raise RuntimeError('Oversized HID page')
                     return data

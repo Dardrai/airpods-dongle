@@ -6,10 +6,12 @@ set(PICO_BOARD pico2_w CACHE STRING "Board type")
 set(PICOTOOL_FORCE_FETCH_FROM_GIT 1)
 set(PICOTOOL_GIT_BRANCH 2041936441b48a3cc53ae3da9e805229fe8f4e18)
 include(pico_sdk_import.cmake)
-project(airpods_dongle VERSION 0.1.73 LANGUAGES C CXX ASM)
+project(airpods_dongle VERSION 0.1.74 LANGUAGES C CXX ASM)
 option(AIRPODS_USB_FLOAT "Expose float and integer PCM32 USB input alongside S16 compatibility" ON)
 option(AIRPODS_HEAD_TRACKING "Expose the AirPods Pro 3 motion preview over USB HID" OFF)
 option(AIRPODS_MIC_QUEUE_TIMING "Trace compressed microphone queue overruns" OFF)
+option(AIRPODS_PIXEL_PACKET_PACING "Pace USB AAC-ELD transitions using fixed PCM frames" ON)
+option(AIRPODS_USB_EXPLICIT_FEEDBACK "Use asynchronous UAC2 playback with explicit 48 kHz clock feedback" ON)
 option(AIRPODS_ENABLE_BLUETOOTH_CALLS "Experimental HFP/SCO calls; CYW43 firmware can stall (pico-sdk issue 1461)" OFF)
 option(AIRPODS_EXPERIMENTAL_RADIO0076 "Offline-review .0076 radio preview; not hardware-qualified" OFF)
 set(AACELD_CBR_BANDWIDTH 20000 CACHE STRING "AAC-ELD CBR bandwidth in Hz; 0 uses FDK automatic selection")
@@ -157,6 +159,8 @@ target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_eld_cbr_band
 target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_lhdc_fingerprint"
     "-Wl,--undefined=airpods_phone_worker_storage_bytes")
 target_compile_definitions(airpods_dongle PRIVATE
+    $<$<BOOL:${AIRPODS_PIXEL_PACKET_PACING}>:AIRPODS_PIXEL_PACKET_PACING=1>
+    $<$<BOOL:${AIRPODS_USB_EXPLICIT_FEEDBACK}>:AIRPODS_USB_EXPLICIT_FEEDBACK=1>
     AIRPODS_DONGLE_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
     AIRPODS_DONGLE_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     AIRPODS_DONGLE_VERSION_PATCH=${PROJECT_VERSION_PATCH}
@@ -188,6 +192,9 @@ set(codec_check_command
     --picotool "$<TARGET_FILE:picotool>" --uf2-family "${PICO_PLATFORM}"
     --eld-cbr-bandwidth "${AACELD_CBR_BANDWIDTH}"
     --output "${CMAKE_CURRENT_BINARY_DIR}/codec-probe")
+if(AIRPODS_USB_EXPLICIT_FEEDBACK)
+    list(APPEND codec_check_command --usb-explicit-feedback)
+endif()
 if(AIRPODS_USB_FLOAT)
     list(APPEND codec_check_command --usb-audio float)
 else()

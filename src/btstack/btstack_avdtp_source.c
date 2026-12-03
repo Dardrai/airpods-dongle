@@ -491,6 +491,11 @@ static void a2dp_demo_send_media_packet(void) {
     bool caught_up = (int32_t)(now - playback_adjust.next_unit_ms) < old_interval;
     playback_adjust_sent(&playback_adjust, samples, now, caught_up);
     if (adjusting && !playback_adjust.running) {
+#if AIRPODS_PIXEL_PACKET_PACING
+        if (playback_adjust.refill_frames)
+            printf("[GAME] Off refill: overlap_frames=%lu preparation_max_us=%lu\n",
+                   (unsigned long)playback_adjust.refill_frames, (unsigned long)playback_adjust.refill_max_us);
+#endif
         if (playback_adjust.deferred)
             printf("[GAME] clock deferred: target=%u elapsed_ms=%lu sent_frames=%lu\n",
                 playback_adjust.target, (unsigned long)(now-playback_adjust.started),
@@ -519,6 +524,11 @@ _Static_assert(sizeof(encoder_pcm.s16)==AUDIO_SLOT_MAX_INT16*sizeof(int16_t),"Le
 static uint16_t pcm_frame_samples = 128;
 static uint8_t active_slot_count = AUDIO_SLOT_COUNT_SBC;
 static uint32_t audio_slot_capacity(void) {
+#if AIRPODS_PIXEL_PACKET_PACING && AIRPODS_USB_EXPLICIT_FEEDBACK
+    // The ELD transition can use the tail of the existing pool beyond its 16 complete units.
+    if (active_slot_count == AUDIO_SLOT_COUNT_ELD && pcm_frame_samples == PLAYBACK_ELD_FRAME_SAMPLES)
+        return PLAYBACK_PCM_FRAMES;
+#endif
     uint32_t capacity=(uint32_t)pcm_frame_samples*active_slot_count;
     return capacity<PLAYBACK_USB_ACTIVE_LIMIT?PLAYBACK_USB_ACTIVE_LIMIT:capacity;
 }
@@ -1079,6 +1089,9 @@ static void audio_slot_push_data(const void *src, uint16_t stereo_pair_count, bo
     if (!phone_active && !call_active && src && stereo_pair_count) {
         playback_accessory_signal(src,stereo_pair_count,floating);
         usb_ingress_frames+=stereo_pair_count;
+#if AIRPODS_PIXEL_PACKET_PACING
+        playback_pcm.usb_last_ingress_us = time_us_32();
+#endif
         if(inspect_enabled)playback_inspect_samples(&playback_inspect,src,2u*stereo_pair_count,floating,true,time_us_32());
         playback_pcm_push_data(&playback_pcm,src,stereo_pair_count,floating);
         if(playback_pcm.used>playback_metrics.pcm_peak)playback_metrics.pcm_peak=playback_pcm.used;
@@ -1088,6 +1101,9 @@ static void audio_slot_push_data(const void *src, uint16_t stereo_pair_count, bo
         uint32_t limit=running?PLAYBACK_USB_RESERVE+debt:PLAYBACK_USB_MIN_FRAMES;
         // Give the worker one ELD packet to drain a burst before forcing stream recovery.
         if(running && cur_codec==4)limit+=PLAYBACK_ELD_FRAME_SAMPLES;
+#if AIRPODS_PIXEL_PACKET_PACING
+        if (running && cur_codec == 4) limit += playback_pcm.usb_pacing_reserve;
+#endif
         // Mic uplink can arrive in bursts. Keep one more real unit while stereo is progressing.
         if (playback_pcm.used > limit && playback_usb_duplex_headroom())
             limit += PLAYBACK_ELD_FRAME_SAMPLES;
@@ -1109,6 +1125,11 @@ void audio_slot_push_samples(const int16_t *src,uint16_t frames) {
 void audio_slot_push_float(const float *src,uint16_t frames) {
     audio_slot_push_data(src,frames,true);
 }
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+uint32_t audio_slot_usb_feedback_q16(uint32_t now_us) {
+    return playback_usb_feedback_read(&usb_clock, now_us);
+}
+#endif
 void audio_slot_usb_reset(void) {
     playback_encoder_invalidate();
     critical_section_enter_blocking(&playback_pcm_lock);
@@ -1135,16 +1156,80 @@ static uint16_t audio_pcm_read(uint16_t frames) {
         !playback_pcm.priming && playback_adjust.running;
     uint16_t source_frames=frames;
     uint32_t rate=usb_clock.rate_q16*10u;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    if (cur_codec == 4) {
+        rate = 655360u;
+        if (!is_usb_streaming || external || correcting || playback_pcm.priming || !playback_pcm.primed_on_wire)
+            playback_usb_feedback_publish(&usb_clock, 0, false, 0);
+    }
+#endif
     uint32_t queued=0;
+#if AIRPODS_PIXEL_PACKET_PACING
+    bool spliced = false;
+#endif
     if (correcting) {
+#if AIRPODS_PIXEL_PACKET_PACING
+        bool slow = playback_adjust.interval == 11;
+        bool manual_refill = !slow && playback_adjust.target == 150 && !playback_adjust.automatic_refill;
+        if (manual_refill &&
+            time_us_32() - playback_pcm.usb_last_ingress_us <= 4000u &&
+            playback_pcm.used < frames + 96u && (!playback_adjust.refill_frames ||
+            usb_ingress_frames - playback_adjust.source_cursor >= frames)) {
+            uint32_t started_us = time_us_32();
+            uint32_t anchor = playback_pcm.read;
+            uint32_t available = playback_pcm.used;
+            uint32_t past = refill_snapshot(&playback_pcm, &encoder_resample);
+            if (past) {
+                critical_section_exit(&playback_pcm_lock);
+                uint32_t lag = refill_choose_lag(&encoder_resample, past, available);
+                critical_section_enter_blocking(&playback_pcm_lock);
+                if (!playback_encoder_scope_current()) {
+                    critical_section_exit(&playback_pcm_lock);
+                    return 0;
+                }
+                if (lag && playback_pcm.read == anchor && playback_pcm.usb_valid_past >= lag &&
+                    playback_pcm.used >= REFILL_OVERLAP && playback_pcm.used < frames + 96u &&
+                    time_us_32() - playback_pcm.usb_last_ingress_us <= 4000u) {
+                    refill_rewind(&playback_pcm, &encoder_resample, lag);
+                    playback_adjust.refill_frames += lag;
+                    playback_adjust.source_cursor = usb_ingress_frames;
+                    spliced = true;
+                }
+            }
+            uint32_t elapsed_us = time_us_32() - started_us;
+            if (elapsed_us > playback_adjust.refill_max_us) playback_adjust.refill_max_us = elapsed_us;
+        }
+        uint32_t write_headroom = playback_pcm.capacity - playback_pcm.used;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+        // This unity-rate read frees one whole unit before the USB writer can run.
+        write_headroom += frames;
+#endif
+        if (playback_pcm.used < frames + (slow || spliced ? 0u : 96u) ||
+            (slow && write_headroom < 2u * frames)) {
+            // A live 48 kHz host can provide the full unit and guard in twelve USB frames.
+            bool wait = manual_refill && time_us_32() - playback_pcm.usb_last_ingress_us <= 4000u &&
+                (int32_t)(btstack_run_loop_get_time_ms() - playback_adjust.next_unit_ms) < 12;
+            critical_section_exit(&playback_pcm_lock);
+            return wait ? REFILL_WAIT_USB : 0;
+        }
+        rate = 655360u; // Unity with the existing FIR history and fractional phase.
+        if (slow && playback_pcm.usb_pacing_reserve + 48u <= playback_pcm.capacity)
+            playback_pcm.usb_pacing_reserve += 48u;
+        if (!slow)
+            playback_pcm.usb_pacing_reserve = playback_pcm.usb_pacing_reserve > 48u ?
+                playback_pcm.usb_pacing_reserve - 48u : 0;
+#else
         source_frames=playback_adjust_source_frames(&playback_adjust,usb_ingress_frames);
         // For a 480-frame unit this step consumes exactly source_frames at any inherited FIR phase.
         rate=(source_frames/3u)*4096u;
+#endif
     } else if (is_usb_streaming && !external && playback_pcm.primed_on_wire && !playback_pcm.priming) {
         uint32_t elapsed=btstack_run_loop_get_time_ms()-media_tracker.time_audio_data_sent;
         uint32_t due=media_tracker.samples_ready+(uint32_t)((uint64_t)elapsed*a2dp_sample_rate()/1000u);
         queued=due>frames?due-frames:0;
+#if !AIRPODS_USB_EXPLICIT_FEEDBACK
         if (cur_codec==4) rate=playback_usb_clock_render_rate(&usb_clock,queued,frames)*10u;
+#endif
     }
     uint32_t resample_missing=0;
     if(is_usb_streaming && !external && playback_pcm.priming==0 &&
@@ -1161,10 +1246,28 @@ static uint16_t audio_pcm_read(uint16_t frames) {
         if(playback_pcm.primed_on_wire && !correcting) {
             uint32_t remaining=playback_pcm.used>queued?playback_pcm.used-queued:0;
             bool frozen=queued>=frames || usb_recovery_drops!=0 || resample_missing!=0;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+            uint32_t parked = 0;
+#endif
+#if AIRPODS_PIXEL_PACKET_PACING
+            // Return the extra queue allowance as its samples reach the encoder.
+            uint32_t excess = remaining > PLAYBACK_USB_RESERVE ? remaining - PLAYBACK_USB_RESERVE : 0;
+            if (!frozen && playback_pcm.usb_pacing_reserve > excess)
+                playback_pcm.usb_pacing_reserve = excess;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+            parked = playback_pcm.usb_pacing_reserve;
+#endif
+#endif
             playback_usb_clock_update(&usb_clock,remaining,frames,frozen);
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+            playback_usb_feedback_publish(&usb_clock, time_us_32(), cur_codec == 4 && !frozen, parked);
+#endif
             playback_trace.stats[TRACE_CLOCK_Q16]=rate/10u;
         }
         critical_section_exit(&playback_pcm_lock);
+#if AIRPODS_PIXEL_PACKET_PACING
+        if (spliced) refill_blend(&encoder_resample);
+#endif
         bool drift=cur_codec==4 && !correcting && encoder_resample.rate!=655360u;
         bool fixed_fir=cur_codec==4 && encoder_resample.rate==655360u && encoder_resample.fraction!=0;
         uint32_t render_started=(drift || fixed_fir)?time_us_32():0;
@@ -1584,6 +1687,18 @@ static int fill_aac_audio_buffer(a2dp_media_sending_context_t *context) {
     uint16_t source_frames=audio_pcm_read((uint16_t)frames);
     critical_section_enter_blocking(&playback_pcm_lock);
     bool current=playback_encoder_scope_current();
+#if AIRPODS_PIXEL_PACKET_PACING
+    if (current && (!source_frames || source_frames == REFILL_WAIT_USB)) {
+        critical_section_exit(&playback_pcm_lock);
+        if (source_frames == REFILL_WAIT_USB) return 0;
+        printf("[GAME] fixed PCM reserve limit: interval=%u automatic=%u\n",
+               interval,playback_adjust.automatic_refill);
+        if (!playback_adjust.automatic_refill) playback_game.failed = true;
+        // The accrual above may have crossed a millisecond since the eligibility check.
+        playback_adjust_cancel_stream(context,btstack_run_loop_get_time_ms(),interval);
+        return 0;
+    }
+#endif
     if (current && inspect_enabled) {
         critical_section_exit(&playback_pcm_lock);
         if(cur_codec==4)playback_inspect_samples_q31(&playback_inspect,encoder_pcm.q31,
@@ -1607,6 +1722,10 @@ static int fill_aac_audio_buffer(a2dp_media_sending_context_t *context) {
     encoder_job.capacity = (uint16_t)(context->max_media_payload_size - encoder_job.offset);
     // The timer can accrue more debt while encoding; debit this unit exactly once.
     if (interval!=10) playback_clock_accrue(context,btstack_run_loop_get_time_ms());
+#if AIRPODS_PIXEL_PACKET_PACING
+    // The timer already accrues at the selected cadence. One real USB AU spends 480 output ticks.
+    if (encoder_job.codec == 4 && encoder_job.input == 1u) interval = 10u;
+#endif
     playback_clock_debit(context,source_frames,interval);
     // Keep phase for bounded catch-up. The worker still prepares one unit at a time.
     if (playback_adjust.running) playback_adjust.next_unit_ms += playback_adjust.interval;
@@ -1966,6 +2085,9 @@ static void playback_audio_work(uint32_t now) {
         usb_recovery_drops=0;
         playback_transport_stale=false;
         playback_pcm.fraction=0;
+#if AIRPODS_PIXEL_PACKET_PACING
+        playback_pcm.usb_pacing_reserve = 0;
+#endif
         playback_usb_clock_reset(&usb_clock);
         if (playback_adjust_busy(&playback_adjust)) {
             if (playback_adjust.automatic_refill && aacp_audio_owned() && playback_game.requested &&
@@ -3783,6 +3905,27 @@ uint16_t dongle_playback_trace(uint8_t *out,uint16_t capacity) {
         playback_pcm.used,media_tracker.samples_ready,playback_game.phase,media_tracker.rtp_timestamp);
     restore_interrupts(irq);
     return result;
+}
+
+uint16_t dongle_playback_usb_queue(uint8_t *out, uint16_t capacity) {
+#if AIRPODS_USB_EXPLICIT_FEEDBACK && AIRPODS_PIXEL_PACKET_PACING
+    if (!out || capacity < 12) return 0;
+    critical_section_enter_blocking(&playback_pcm_lock);
+    out[0] = 1;
+    out[1] = is_usb_streaming && cur_codec == 4 && !phone_active && !call_active &&
+        playback_pcm.primed_on_wire && !playback_adjust_busy(&playback_adjust) &&
+        usb_clock.filter_updated_us && time_us_32() - usb_clock.filter_updated_us < 50000u;
+    out[2] = (uint8_t)PLAYBACK_USB_RESERVE;
+    out[3] = (uint8_t)(PLAYBACK_USB_RESERVE >> 8);
+    dongle_put32(out + 4, (uint32_t)usb_clock.fill_q8);
+    dongle_put32(out + 8, playback_pcm.usb_pacing_reserve);
+    critical_section_exit(&playback_pcm_lock);
+    return 12;
+#else
+    (void)out;
+    (void)capacity;
+    return 0;
+#endif
 }
 
 

@@ -641,7 +641,7 @@ int main() {
             self.assertFalse((args.output / "memory-check.json").exists())
 
     def test_missing_output_recovery_reuses_only_unchanged_validated_inputs(self):
-        for changed in (None, "firmware", "library", "lhdc_library", "uf2", "validation", "receipt", "pcm_bits", "bandwidth"):
+        for changed in (None, "firmware", "library", "lhdc_library", "uf2", "validation", "receipt", "pcm_bits", "bandwidth", "feedback"):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
                 args = self.inputs(directory)
                 with patch.object(probe.shutil, "which", return_value="tool"), \
@@ -661,6 +661,11 @@ int main() {
                     receipt.write_text(json.dumps(data))
                 elif changed == "receipt":
                     (args.output / "memory-check.json").write_text("[]")
+                elif changed == "feedback":
+                    receipt = args.output / "memory-check.json"
+                    data = json.loads(receipt.read_text())
+                    del data["usb_explicit_feedback"]
+                    receipt.write_text(json.dumps(data))
                 elif changed in ("pcm_bits", "bandwidth"):
                     receipt = args.output / "memory-check.json"
                     data = json.loads(receipt.read_text())

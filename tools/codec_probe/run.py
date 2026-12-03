@@ -171,6 +171,7 @@ def current_output(args, firmware, receipt):
     try:
         saved = json.loads(receipt.read_text())
         if (not isinstance(saved,dict) or saved.get("usb_audio_mode") != getattr(args,"usb_audio",None)
+                or saved.get("usb_explicit_feedback") is not getattr(args,"usb_explicit_feedback",False)
                 or saved.get("eld_cbr_bandwidth_hz") != getattr(args,"eld_cbr_bandwidth",20000)
                 or saved.get("fdk_pcm_bits") != 32):
             return False
@@ -220,9 +221,13 @@ def validate(args, directory, root, output, receipt, firmware):
     before = input_hashes(firmware, library, lhdc_library)
     usb_formats=None
     usb_mode=getattr(args,"usb_audio",None)
+    explicit_feedback=getattr(args,"usb_explicit_feedback",False)
+    if explicit_feedback and not usb_mode:
+        raise ValueError("Explicit feedback validation requires a USB audio format")
     if usb_mode:
         checked=subprocess.run([sys.executable,str(root/"tools/check_usb_audio.py"),str(firmware),
-                                *(["--s16-only"] if usb_mode=="s16" else [])],
+                                *(["--s16-only"] if usb_mode=="s16" else []),
+                                *(["--explicit-feedback"] if explicit_feedback else [])],
                                capture_output=True,text=True,timeout=10)
         if checked.returncode:
             raise ValueError("USB descriptor validation failed:\n" + checked.stderr)
@@ -313,6 +318,7 @@ def validate(args, directory, root, output, receipt, firmware):
                "codec_ram_function_addresses": codec_ram,
                "codec_ram_table_addresses": codec_tables,
                "usb_audio_mode":usb_mode,"usb_audio_formats":usb_formats,
+               "usb_explicit_feedback":explicit_feedback,
                "fdk_pcm_bits":32,"eld_cbr_bandwidth_hz":bandwidth,
                "probe_only_heap_diagnostic_bss_bytes":12,
                "runtime_reserve_bytes": RUNTIME_RESERVE_BYTES, "probe_budget_bytes": budget,
@@ -342,6 +348,7 @@ def main():
     parser.add_argument("--uf2-abs-block", action="store_true", help="Pico SDK RP2350 A2 compatibility flag")
     parser.add_argument("--if-current", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--usb-audio", choices=("s16","float"), help="check linked USB descriptors before publication")
+    parser.add_argument("--usb-explicit-feedback", action="store_true", help="require an explicit playback feedback endpoint")
     parser.add_argument("--eld-cbr-bandwidth", type=int, choices=(0,16000,18000,20000), default=20000,
                         help="must match the bandwidth word retained in the linked firmware")
     parser.add_argument("--output", type=pathlib.Path)

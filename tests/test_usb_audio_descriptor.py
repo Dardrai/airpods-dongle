@@ -10,7 +10,7 @@ check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
 
-def configuration(floating=True, motion=False):
+def configuration(floating=True, motion=False, explicit_feedback=False):
     result = bytearray((9, 2, 0, 0, 6, 1, 0, 0x80, 50))
     for itf in range(5):
         result.extend((9, 4, itf, 0, 0, 1, 0, 0x20, 0))
@@ -21,13 +21,17 @@ def configuration(floating=True, motion=False):
             channels = 2 if itf == 1 else 1
             slot = 4 if alt >= 2 else 2
             packet = 392 if alt >= 2 else 196 if itf == 1 else 130
-            result.extend((9, 4, itf, alt, 1, 1, 2, 0x20, 0))
+            feedback = explicit_feedback and itf == 1
+            result.extend((9, 4, itf, alt, 1 + int(feedback), 1, 2, 0x20, 0))
             general = bytearray((16, 0x24, 1, 1, 0, 1))
             general.extend(struct.pack('<I', kind))
             general.extend((channels, 0, 0, 0, 0, 0))
             result.extend(general)
             result.extend((6, 0x24, 2, 1, slot, slot*8))
-            result.extend((7, 5, 1 if itf == 1 else 0x81, 9, packet & 255, packet >> 8, 1))
+            attributes = 0x05 if feedback or itf == 2 else 0x09
+            result.extend((7, 5, 1 if itf == 1 else 0x81, attributes, packet & 255, packet >> 8, 1))
+            if feedback:
+                result.extend((7, 5, 0x86, 0x11, 4, 0, 1))
     result.extend(check.audio_hid_interface(motion))
     struct.pack_into('<H', result, 2, len(result))
     return result
@@ -103,6 +107,37 @@ class UsbAudioDescriptorTests(unittest.TestCase):
         data[-5] = 0x86
         with self.assertRaises(ValueError):
             check.validate(data, motion_enabled=True)
+
+    def test_explicit_feedback_for_every_speaker_alternate(self):
+        for floating in (False, True):
+            data = configuration(floating, explicit_feedback=True)
+            formats = check.validate(data, floating, explicit_feedback=True)
+            for key, value in formats.items():
+                if key.startswith('1:'):
+                    self.assertEqual(value['feedback'], dict(endpoint=0x86, packet_bytes=4, interval=1))
+            self.assertEqual(formats['2:1'], check.validate(configuration())['2:1'])
+            with self.assertRaises(ValueError):
+                check.validate(data, floating)
+            with self.assertRaises(ValueError):
+                check.validate(configuration(floating), floating, explicit_feedback=True)
+
+    def test_explicit_feedback_rejects_malformed_endpoints(self):
+        feedback = bytes((7, 5, 0x86, 0x11, 4, 0, 1))
+        data = configuration(explicit_feedback=True)
+        for alt in (1, 2, 3):
+            start = data.index(bytes((9, 4, 1, alt)))
+            endpoint = data.index(feedback, start)
+            for at, wrong in ((start+4, 1), (endpoint-4, 0x09), (endpoint+2, 0x85),
+                              (endpoint+3, 0x05), (endpoint+4, 3), (endpoint+6, 4)):
+                broken = bytearray(data)
+                broken[at] = wrong
+                with self.subTest(alt=alt, at=at), self.assertRaises(ValueError):
+                    check.validate(broken, explicit_feedback=True)
+            for replacement in (b'', feedback * 2):
+                broken = data[:endpoint] + replacement + data[endpoint+len(feedback):]
+                struct.pack_into('<H', broken, 2, len(broken))
+                with self.subTest(alt=alt, count=len(replacement)), self.assertRaises(ValueError):
+                    check.validate(broken, explicit_feedback=True)
 
     def test_linked_check_rejects_reuse_of_legacy_report_ids(self):
         device = bytes.fromhex('12 01 00 02 ef 02 01 40 fe ca 15 40 02 01 01 02 03 01')

@@ -134,13 +134,9 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
         if(c->operation==DONGLE_RPC_OPERATION_SEND_ATT_REQUEST || c->operation==DONGLE_RPC_OPERATION_SEND_AACP_PACKET){
             if(lease_owner!=(int)client || !lease_current(now)){fail(client,lease_owner<0?STALE:BUSY);return;}
             lease_touched=now;
-        }else if(c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST && lease_owner>=0 && lease_owner!=(int)client &&
+        }else if(c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST && lease_owner>=0 &&
             (c->payload[0]==DONGLE_FEATURE_WRITE_SETTING || c->payload[0]==DONGLE_FEATURE_CONFIGURE_AUDIO_PROFILE ||
-             c->payload[0]==DONGLE_FEATURE_SET_GAME_MODE)){
-            fail(client,BUSY);return;
-        }
-        if(c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST && lease_owner>=0 &&
-            (c->payload[0]==DONGLE_FEATURE_REQUEST_ROUTING_HANDOVER ||
+             c->payload[0]==DONGLE_FEATURE_SET_GAME_MODE || c->payload[0]==DONGLE_FEATURE_REQUEST_ROUTING_HANDOVER ||
              (c->payload[0]==DONGLE_FEATURE_RECONNECT_POLICY && c->total>1))){fail(client,BUSY);return;}
         if(c->operation!=DONGLE_RPC_OPERATION_READ_CACHED_REPORT && c->operation!=DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
             (usb_mic_requested() || aacp_mic_active())){fail(client,BUSY);return;}

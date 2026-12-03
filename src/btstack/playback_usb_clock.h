@@ -5,12 +5,56 @@
 #include <stdint.h>
 
 #define PLAYBACK_USB_RESERVE 960u
+#define PLAYBACK_USB_DEADBAND 120u
 // Retain 40 ms of send stalls plus encoding and one scheduler-phase unit.
 #define PLAYBACK_USB_ACTIVE_LIMIT 3840u
 #define PLAYBACK_USB_DEBT_LIMIT 2880u
-typedef struct { int32_t fill_q8; uint32_t rate_q16; bool catching_up; } playback_usb_clock_t;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+#include <stdatomic.h>
+#endif
+typedef struct {
+    int32_t fill_q8;
+    uint32_t rate_q16;
+    bool catching_up;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    _Atomic uint32_t feedback_sample;
+    uint32_t filter_updated_us;
+#endif
+} playback_usb_clock_t;
+
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+// The USB feedback callback can read this snapshot without taking the PCM lock.
+// The two low timestamp bits select drift correction or temporary Game Mode drain.
+static inline void playback_usb_feedback_publish(playback_usb_clock_t *s, uint32_t now_us,
+                                                 bool valid, uint32_t parked_frames) {
+    uint32_t correction = s->rate_q16 > 65536u ? 1u : s->rate_q16 < 65536u ? 2u : 0u;
+    if (parked_frames > PLAYBACK_USB_DEADBAND) correction = 3u;
+    uint32_t sample = valid && correction ? (now_us & ~3u) | correction : 0u;
+    s->filter_updated_us = valid ? now_us : 0;
+    atomic_store_explicit(&s->feedback_sample, sample, memory_order_relaxed);
+}
+
+static inline uint32_t playback_usb_feedback_read(playback_usb_clock_t *s, uint32_t now_us) {
+    const uint32_t nominal = 48u << 16;
+    uint32_t sample = atomic_load_explicit(&s->feedback_sample, memory_order_relaxed);
+    if (!sample) return nominal;
+    if (now_us - (sample & ~3u) >= 50000u) {
+        atomic_compare_exchange_strong_explicit(&s->feedback_sample, &sample, 0,
+            memory_order_relaxed, memory_order_relaxed);
+        return nominal;
+    }
+    // One fewer stereo frame per four USB packets drains only the excess
+    // from a packet-paced transition. The steady clock uses +/-977 ppm.
+    if ((sample & 3u) == 3u) return nominal - (1u << 14);
+    return (sample & 3u) == 1u ? nominal - 48u*64u : nominal + 48u*64u;
+}
+#endif
 static inline void playback_usb_clock_reset(playback_usb_clock_t *s) {
     s->fill_q8=PLAYBACK_USB_RESERVE*256; s->rate_q16=65536; s->catching_up=false;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    atomic_store_explicit(&s->feedback_sample, 0, memory_order_relaxed);
+    s->filter_updated_us = 0;
+#endif
 }
 static inline uint32_t playback_usb_clock_render_rate(playback_usb_clock_t *s,
     uint32_t queued, uint32_t frames) {
@@ -26,7 +70,8 @@ static inline uint32_t playback_usb_clock_update(playback_usb_clock_t *s,
     s->fill_q8+=((int32_t)remaining*256-s->fill_q8)*(int32_t)frames/(480*32);
     int32_t error=s->fill_q8-(int32_t)PLAYBACK_USB_RESERVE*256;
     // A 2.5 ms dead band ignores packet phase; +/-64 Q16 covers +/-500 ppm clocks.
-    s->rate_q16=error>120*256?65600u:error< -120*256?65472u:65536u;
+    const int32_t deadband = PLAYBACK_USB_DEADBAND * 256;
+    s->rate_q16=error>deadband?65600u:error< -deadband?65472u:65536u;
     return s->rate_q16;
 }
 #endif

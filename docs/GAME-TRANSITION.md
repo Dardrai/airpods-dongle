@@ -1,7 +1,38 @@
 # USB Game Mode transitions
 
-The current preview uses the ordinary USB sample-rate converter to change
-playback speed briefly when switching Game Mode. The AirPods still receive
+## Fixed-PCM packet pacing
+
+Starting with 0.1.74, the release uses fixed-PCM packet pacing for USB AAC-ELD
+and [explicit USB feedback](#asynchronous-usb-playback) through the host's USB
+Audio Class 2 driver.
+
+During a live USB AAC-ELD switch, each packet carries 480 stereo frames at
+the original pitch. A temporary 11 ms interval drains the AirPods' buffer and
+accumulates PCM in the Pico. Switching Off sends a packet every 9 ms to rebuild
+normal buffering. Each accepted packet advances the media timestamp by 480.
+Both paths return to the ordinary 10 ms cadence.
+
+A manual Off switch normally consumes consecutive input. If fewer than 12 ms
+of PCM remain, the sender can reuse a matching 5–50 ms stretch of recent
+audio at its original speed. Both channels use the same splice and a 4 ms
+crossfade. The sender searches the existing PCM ring and encoder workspace.
+It requires recent USB input, checks the stream owner again after the search,
+and waits for new input between splices. A very short queue may wait up to
+12 ms from the packet deadline for fresh samples. If the source stops or the
+sender loses too much receiver reserve, the adjustment ends early. Background
+refills retain their conservative reserve guard.
+
+The low-queue regression starts the modeled receiver at 70 ms. For each of
+two stereo tone pairs it reached the 150 ms target within one 10 ms packet,
+with continuous output and stable pitch on both channels. The same test checks
+pitch and level when ordinary pacing resumes. On hardware, listen especially
+to sharp attacks during the low-queue refill, and check the receiver report
+and splice count after switching Off.
+
+## Earlier variable-speed transition
+
+In 0.1.73, the default build used the ordinary USB sample-rate converter
+to change playback speed briefly when switching Game Mode. On that path the AirPods receive
 48 kHz stereo AAC-ELD in 480-frame packets. To fill the receiver buffer the
 dongle sends those packets closer together and uses fewer USB source frames
 per packet. To drain it, the dongle does the reverse. At the nominal 9 and
@@ -100,35 +131,87 @@ bend. Do not describe synthetic pitch checks as listening acceptance.
 Delay corrections above 500 ms are rejected before changing the sample clock,
 matching Android's admission bound. The existing ten-second safeguard remains.
 
-## USB clock feedback feasibility
+## Asynchronous USB playback
 
-The current USB speaker advertises an adaptive OUT endpoint with a fixed 48 kHz
-format. Its 1 ms PCM32 packet is capped at 392 bytes, or 49 stereo frames. An
-asynchronous OUT endpoint with explicit feedback could request variable packet
-sizes. One 480-frame unit every 11 ms needs an average of 43.64 frames/ms. One
-every 9 ms needs 53.33 frames/ms and a maximum of at least 54 frames (432 bytes
-for stereo PCM32). Feedback alone cannot exceed the current descriptor limit.
+All three 48 kHz stereo formats in the release share asynchronous playback OUT
+and explicit feedback IN (0x86). The Pico reports a 16.16
+fixed-point average in samples per 1 ms USB frame. The feedback endpoint uses
+a 1 ms polling interval for Windows compatibility. The Pico estimates the queue
+after each stereo encode unit (480 frames, nominally 10 ms). At feedback
+transfer completion, the USB side reads that estimate for the next transfer.
+The host distributes fractional demand across packets. For example,
+47.953125 asks for three fewer samples over 64 frames.
 
-USB Audio 2.0 Type I allows only a one-frame deviation from nominal at a fixed
-sample rate. The pinned TinyUSB feedback helpers follow that rule and limit 48 kHz
-full-speed playback to 47–49 frames/ms. A wider endpoint and raw feedback can be
-used for a lab experiment, but those Game Mode rates are outside the fixed-rate
-packet rules. See section 2.3.1.1 of the [USB Audio 2.0 data formats specification](https://www.usb.org/document-library/audio-devices-rev-20-and-adopters-agreement).
+Steady USB AAC-ELD uses the filtered PCM queue depth to request 48 samples per
+frame, or about 977 ppm above or below that. The Pico plays that PCM at unity.
+Opening a playback alternate starts at nominal demand. Priming, Game Mode
+adjustments, loss of a usable queue reading, and a stopped audio stream return
+feedback to nominal. Speaker volume and the microphone keep their existing controls.
 
-Windows supports explicit feedback on an asynchronous OUT alternate setting.
-The Android common kernel uses the feedback rate to size playback packets and
-caps them at the negotiated endpoint maximum. These capabilities do not establish
-how either host's mixer behaves during a brief 9–11% rate offset. A host that
-queues unchanged PCM can absorb the rate mismatch upstream, moving the latency.
-If a host resamples the source instead, pitch and timing need to be measured.
-[Windows USB Audio driver](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/usb-2-0-audio-drivers),
-[Android common USB audio driver](https://android.googlesource.com/kernel/common/+/refs/heads/android13-5.15/sound/usb/endpoint.c),
-[TinyUSB feedback reference](https://docs.tinyusb.org/en/latest/reference/class/audio.html).
+The target is 960 stereo frames (20 ms) remaining after the encoder takes its
+input. This reserve covers late USB delivery. In a host simulation with
+repeated 16 ms delivery delays, the worst 30-second run at that target needed
+15 zero-filled frames. Reducing the target by just 1 ms raised that count to
+63. A 768-frame (16 ms) target needed 879 in its worst run.
+Updating feedback on USB completion removes the wait for a separate publishing
+timer. The reserve, the encoded frame duration and the AirPods' receiver buffer
+still contribute to playback latency.
 
-An isolated feedback build can validate enumeration, PCM32, volume and the
-microphone on each host, then measure actual samples/ms, host and device queue
-depth, pitch and end-to-end latency during small clock corrections. Keep the
-USB clock fixed when comparing the two transition algorithms.
+Turning Game Mode on parks PCM in the Pico while the AirPods' receiver
+buffer drains. The usual 150 ms delay report calls for a 3,840-frame adjustment.
+A 178 ms report calls for 5,184 frames. The firmware uses all
+8,192 stereo frames of the allocated ring for USB ELD. Each 480-frame encoder
+read must leave room for at least 960 arriving frames. At the high-water mark
+the sender can therefore take a unit with 7,712 frames queued. The separate
+steady target remains 960 frames of audio after a read.
+
+Once normal packet pacing resumes, the explicit-feedback
+build requests 47.75 stereo frames per USB millisecond while this extra queue
+exceeds 120 frames above the 960-frame target. At nominal clock rates, the host
+sends one 47-frame packet and three 48-frame packets. The encoder continues to
+take 480 consecutive frames per unit. A new adjustment or an unusable queue
+reading clears the drain request. A stale snapshot expires after 50 ms.
+
+The sender regression models a host applying feedback immediately and one with
+32 ms of USB transfers already queued. With jitter in delivery, the filtered
+post-read queue returned to within 2.5 ms of its 20 ms target in 14.80 and
+14.82 seconds respectively. The same models with only the original 977 ppm
+drift correction took 74.46 and 74.47 seconds. All PCM samples reached the encoder in sequence.
+A host ignoring feedback retained the extra queue through a 24-second run with
+continuous output. Switching Off during the drain also preserved the stream.
+The host can also buffer audio upstream. End-to-end acoustic latency requires
+a separate measurement.
+
+On the Windows PC dongle, two live Game Mode cycles completed with one write
+per switch. The AirPods requested 4,512 and 3,696 frames on entry. The filtered
+USB queue settled within 2.5 ms of its 20 ms target in 23.3 and 18.0 seconds
+after the respective On adjustments, and 11.2 and 6.9 seconds after Off.
+Both cycles had zero active dropped or zero-filled frames and zero timeline
+recoveries. The listener reported clean playback through the first cycle.
+The 5,184-frame entry passed in the native regression. Linux host feedback
+behavior still needs a hardware check.
+
+On the Windows PC dongle, the earlier 8 ms polling build enumerated its feedback pipe,
+but a 20-second trace contained 19,990 playback packets of exactly 48 frames
+and no completed feedback reports. Changing only the three playback alternates'
+polling interval to 1 ms, with the original 8 ms publishing timer still in
+place, yielded 20,000 feedback values in 20 seconds. Windows
+sent 909 packets of 47 frames and 19,090 packets of 48 frames. The listener
+heard clean audio through both Game Mode switches. With little PCM queued,
+the sender completed the Off refill in 845 ms, with zero new active dropped
+or zero-filled frames and zero timeline recoveries. Receiver fill is inferred
+from packet timing. Linux host behavior and acoustic latency still need measurement.
+
+At 48 kHz, the full-speed endpoint accommodates 47–49 stereo frames per packet.
+Supplying the entire 9 ms Game Mode refill from USB would require 53.33 frames
+per millisecond. Receiver buffering therefore stays in the Bluetooth sender.
+See the [USB Audio 2.0 data formats specification, section 2.3.1.1](https://www.usb.org/document-library/audio-devices-rev-20-and-adopters-agreement)
+and [Windows USB Audio driver documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/usb-2-0-audio-drivers).
+
+For hardware validation, check enumeration and all playback formats on both
+hosts. Capture feedback IN and actual PCM OUT packet sizes together during
+steady playback, pause/resume and both Game Mode switches. Check queue depth,
+volume and simultaneous microphone operation on each host.
 
 ## Earlier validation
 

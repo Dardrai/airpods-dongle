@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Control AirPods through the dongle's existing USB HID interface (Python 3.10+)."""
 import argparse
+from contextlib import nullcontext
 import secrets
 import struct
 import sys
@@ -157,7 +158,12 @@ class SettingsClient:
                 if current[13] in (4, 5) or time.monotonic() >= until:
                     raise RuntimeError('Game Mode did not confirm')
                 time.sleep(.1)
-                current = read(typed_request(self.device, b'\x09', self.generation))
+                try:
+                    current = read(typed_request(self.device, b'\x09', self.generation))
+                except RequestRejected as error:
+                    # The SET was accepted. Poll its status without repeating it.
+                    if error.code != 2:
+                        raise Unconfirmed(f'Game Mode confirmation read failed: {error}') from error
         except RequestRejected as error:
             if error.code in (1, 2, 4):
                 raise
@@ -203,7 +209,14 @@ class SettingsClient:
         raise Unconfirmed(f'{name}: sent, but no fresh matching device report. It may have applied; use get {name} before retrying.')
 
     def basic(self, opcode, replace=False):
+        target = self.device.get(2)[8:18]
+        with getattr(self.device, 'transaction', nullcontext)():
+            return self._basic_locked(opcode, replace, target)
+
+    def _basic_locked(self, opcode, replace, target):
         before = self.device.get(2)
+        if before[8:18] != target:
+            raise RuntimeError('Pico connection or saved AirPods changed while waiting; no command sent')
         capability = 4 if opcode == 4 else 1
         if not struct.unpack_from('<H', before, 42)[0] & capability:
             raise Unsupported('Firmware does not support this connection command')

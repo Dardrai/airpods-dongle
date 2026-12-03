@@ -142,9 +142,10 @@ subsequent eligible attempts, which may happen immediately. A previous
 `disconnect` hold still overrides Auto until Connect, a button press or reboot.
 The policy is retained across restarts; the temporary disconnect hold is not.
 
-Pause playback and microphone use, wait for connection changes to finish and
-close competing control clients before changing the policy. Firmware refuses
-changes when flash storage cannot safely be updated. A successful save verifies
+Pause playback and microphone use and wait for connection changes to finish
+before changing the policy. Current NTPods and CLI builds coordinate commands on
+the same dongle. Close older control clients that write without the shared lock.
+Firmware refuses changes when flash storage cannot safely be updated. A successful save verifies
 the stored value before acknowledging it. An unchanged policy sends no write;
 the initial default Manual value does not require a saved record.
 

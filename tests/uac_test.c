@@ -186,6 +186,27 @@ static bool tud_audio_buffer_and_schedule_control_xfer(uint8_t rhport, const tus
     return true;
 }
 
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+static uint32_t feedback_value, feedback_queued, feedback_demand, feedback_updates;
+static unsigned feedback_failures;
+static uint32_t audio_slot_usb_feedback_q16(uint32_t now_us) {
+    assert(now_us == now);
+    return feedback_demand;
+}
+static bool feedback_arm(void) {
+    if (feedback_queued) return true;
+    if (feedback_failures) { --feedback_failures; return false; }
+    feedback_queued = feedback_value;
+    return true;
+}
+static bool tud_audio_n_fb_set(uint8_t func, uint32_t value) {
+    assert(func == 0);
+    feedback_value = value;
+    ++feedback_updates;
+    return feedback_arm();
+}
+#endif
+
 // All callback bodies and their state come from src/tinyusb/uac.c at test time.
 #include "uac.inc"
 
@@ -205,6 +226,10 @@ static void fixture(void) {
     atomic_store(&usb_host_available, false);
     atomic_store(&volume_notification_pending, false);
     now = speaker_last_packet_us = 0;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    feedback_value = feedback_queued = feedback_updates = feedback_failures = 0;
+    feedback_demand = 48u << 16;
+#endif
     mounted = usb_context = media_available = bt_changed = int_busy = interrupts_disabled = inject_volume_set = bt_known = false;
     starts = stops = pushes = reads = fifo_clears = mic_reads = mic_resets = 0;
     usb_tasks = media_tasks = debug_tasks = int_attempts = notifications = bt_sets = 0;
@@ -226,6 +251,9 @@ static void mount_host(void) {
     assert(usb_host_active()==usb_audio_available());
 }
 static void interface_alt(uint16_t itf, uint16_t alt, bool closing) {
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    if (itf == ITF_NUM_AUDIO_STREAMING_SPK) feedback_queued = 0;
+#endif
     tusb_control_request_t request = {.wIndex = itf, .wValue = alt};
     assert(closing ? tud_audio_set_itf_close_EP_cb(0, &request) : tud_audio_set_itf_cb(0, &request));
 }
@@ -830,8 +858,84 @@ static void presence_changes_coalesce_without_stale_audio(void) {
     assert(disconnects==2 && !usb_host_active() && media_available);
 }
 
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+// Same order as TinyUSB audiod_xfer_cb: host consumes the queued IN, application
+// may arm a replacement, then the class arms its cached value if still idle.
+static uint32_t host_feedback_poll(void) {
+    uint32_t observed = feedback_queued;
+    assert(observed);
+    feedback_queued = 0;
+    tud_audio_fb_done_cb(0);
+    feedback_arm();
+    return observed;
+}
+static void explicit_feedback_lifetime(void) {
+    int16_t pcm[96] = {0};
+    const uint32_t nominal = 48u << 16;
+    fixture();
+    open_speaker();
+    assert(feedback_updates == 1 && feedback_queued == nominal);
+    assert(packet(pcm, sizeof(pcm), sizeof(pcm), 1));
+    feedback_demand = nominal + 3072;
+    now += 1000;
+    assert(host_feedback_poll() == nominal && feedback_queued == nominal + 3072);
+    feedback_demand = nominal - 3072;
+    now += 500; service();
+    assert(feedback_queued == nominal + 3072);
+    now += 500;
+    assert(host_feedback_poll() == nominal + 3072 && feedback_queued == nominal - 3072);
+    for (unsigned i = 0; i < 10; ++i) {
+        now += 1000;
+        assert(host_feedback_poll() == nominal - 3072);
+        service();
+    }
+    assert(feedback_updates == 3); // Class rearmed every unchanged report.
+    interface_alt(ITF_NUM_AUDIO_STREAMING_MIC, 1, false);
+    assert(feedback_updates == 3 && feedback_queued == nominal - 3072);
+    // The endpoint callback can run before audio_task notices playback has stopped.
+    now = USB_PLAYBACK_IDLE_US;
+    assert(host_feedback_poll() == nominal - 3072 && feedback_queued == nominal);
+    interface_alt(ITF_NUM_AUDIO_STREAMING_SPK, 2, false);
+    assert(feedback_updates == 5 && feedback_queued == nominal);
+    interface_alt(ITF_NUM_AUDIO_STREAMING_SPK, 0, true);
+    interface_alt(ITF_NUM_AUDIO_STREAMING_SPK, 0, false);
+    now += 16000;
+    tud_audio_fb_done_cb(0);
+    service();
+    assert(feedback_updates == 5 && !feedback_queued);
+}
+static void explicit_feedback_recovers_failed_arm(void) {
+    const uint32_t nominal = 48u << 16;
+    int16_t pcm[96] = {0};
+    fixture();
+    now = UINT32_MAX - 4000u;
+    feedback_failures = 1;
+    open_speaker();
+    assert(!feedback_queued && feedback_updates == 1);
+    now += USB_FEEDBACK_RETRY_US;
+    service();
+    assert(feedback_queued == nominal && feedback_updates == 2);
+    assert(packet(pcm, sizeof(pcm), sizeof(pcm), 1));
+    for (unsigned change = 0; change < 2; ++change) {
+        // Either TinyUSB's own rearm fails or both the changed submission and fallback fail.
+        feedback_failures = change ? 2 : 1;
+        feedback_demand = change ? nominal + 3072 : nominal;
+        now += 1000;
+        assert(host_feedback_poll() == nominal && !feedback_queued && !feedback_failures);
+        now += USB_FEEDBACK_RETRY_US - 1; service();
+        assert(!feedback_queued);
+        ++now; service();
+        assert(feedback_queued == feedback_demand);
+    }
+}
+#endif
+
 int main(void) {
     cold_boot_has_controls_without_audio();
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    explicit_feedback_lifetime();
+    explicit_feedback_recovers_failed_arm();
+#endif
     headset_absence_closes_audio_even_during_recording();
     presence_changes_coalesce_without_stale_audio();
     service_cadence_preserves_open_endpoints();

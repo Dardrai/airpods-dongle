@@ -50,7 +50,7 @@ request, staged and committed exactly like ATT/AACP requests. Its first byte is:
 | 8: stop nearby finder | none | empty |
 | 9: audio profile status | none | profile status below |
 | 10: settings workflow lease | action u8, token u32 | acquire: version u8=1, token u32; renew/release: empty |
-| 11: audio trace | none, or USB selector 1 (read) or 2 (arm) | 512-byte version-1 event history by default. USB selectors return the 76-byte late-packet snapshot described in [Audio continuity](AUDIO-CONTINUITY.md#single-late-usb-packet). |
+| 11: audio trace | none, or USB selector 1, 2 or 3 | Default is the 512-byte event history. Selectors 1 and 2 read or arm the [late-packet snapshot](AUDIO-CONTINUITY.md#single-late-usb-packet). On the packet-paced explicit-feedback build, selector 3 reads the USB queue filter in 12 little-endian bytes: version u8=1, eligible u8, target frames u16, filtered post-read frames in Q8 u32, and parked frames u32. Use eligible samples to measure settling. |
 | 12: diagnostic BLE scan policy | enabled u8 (0/1) | empty; disabling expires after 120 seconds |
 | 15: phone input counters | none | read-only queue/decoder snapshot: v1 52 bytes, v2 64 bytes |
 | 16: physical volume snapshot | none | 24-byte version-1 status; capability 128 |
@@ -342,10 +342,12 @@ renew or release it. Acquisition while any lease is held returns busy.
 
 Acquire before reading hearing-mode or profile baselines. Hold the lease for the
 complete read/compare/write/verify action, including mode restoration. All raw
-ATT/AACP commits require it. Other clients' device-setting, audio-profile and
-Game Mode writes return busy while it is held; cached reports and local read-only
-snapshots remain available between transport requests. Basic pairing/reconnect
-commands return busy until the workflow ends.
+ATT/AACP commits require it. While it is held, device-setting, audio-profile,
+Game Mode, handover and reconnect-policy writes from either transport return
+busy. Two applications on the same USB dongle share a firmware client ID.
+The owner can still perform raw mode restoration and renew or release its lease.
+Cached reports and local read-only snapshots remain available between transport
+requests. Basic pairing/reconnect commands return busy until the workflow ends.
 
 The lease expires after five seconds without renewal or an owned raw commit,
 and after thirty seconds regardless of activity. Renew during cached mode polling.

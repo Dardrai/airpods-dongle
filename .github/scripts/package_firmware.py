@@ -16,6 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 CONFIGURATION = {"PICO_BOARD": "pico2_w", "CMAKE_BUILD_TYPE": "Release", "AIRPODS_USB_FLOAT": "ON",
                  "AIRPODS_HEAD_TRACKING": "ON", "AIRPODS_MIC_QUEUE_TIMING": "OFF",
+                 "AIRPODS_PIXEL_PACKET_PACING": "ON", "AIRPODS_USB_EXPLICIT_FEEDBACK": "ON",
                  "AIRPODS_EXPERIMENTAL_RADIO0076": "ON", "AIRPODS_ENABLE_BLUETOOTH_CALLS": "OFF",
                  "AACELD_CBR_BANDWIDTH": "20000"}
 FIRMWARE = {"airpods_dongle.uf2", "airpods_dongle.bin", "airpods_dongle.elf", "airpods_dongle.elf.map", "memory-check.json"}
@@ -93,6 +94,8 @@ def validate_memory(directory):
     require(memory.get("passed") is True and memory.get("hardware_tested") is False, "Offline memory gate did not pass")
     require(memory.get("firmware_sha256") == digest(directory / "airpods_dongle.elf") and
             memory.get("uf2_sha256") == digest(directory / "airpods_dongle.uf2"), "Memory receipt does not bind these firmware images")
+    require(memory.get("usb_explicit_feedback") is (CONFIGURATION["AIRPODS_USB_EXPLICIT_FEEDBACK"] == "ON"),
+            "USB feedback descriptor does not match the release configuration")
     require(memory.get("runtime_reserve_bytes") == 65536 and memory.get("remaining_after_peak_bytes", 0) >= 65536 and
             memory.get("fdk_pcm_bits") == 32 and memory.get("eld_cbr_bandwidth_hz") == 20000 and
             memory.get("usb_audio_mode") == "float", "Wrong codec format/bandwidth or missing 64 KiB reserve")
@@ -187,12 +190,20 @@ def self_test():
         (root / "CMakeCache.txt").write_text("PICO_BOARD:STRING=pico2_w\nAIRPODS_USB_FLOAT:BOOL=ON\n")
         assert cache_values(root / "CMakeCache.txt")["PICO_BOARD"] == "pico2_w"
         assert release_configuration(CONFIGURATION) == CONFIGURATION
-        try:
-            release_configuration({**CONFIGURATION, "AIRPODS_MIC_QUEUE_TIMING": "ON"})
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("Diagnostic firmware accepted for release")
+        for key in ("AIRPODS_MIC_QUEUE_TIMING", "AIRPODS_PIXEL_PACKET_PACING", "AIRPODS_USB_EXPLICIT_FEEDBACK"):
+            opposite = "OFF" if CONFIGURATION[key] == "ON" else "ON"
+            for value in (None, opposite):
+                cache = dict(CONFIGURATION)
+                if value is None:
+                    del cache[key]
+                else:
+                    cache[key] = value
+                try:
+                    release_configuration(cache)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"Unverified release option accepted: {key}={value}")
         binary = b"firmware fixture"
         block = bytearray(512)
         struct.pack_into("<8I", block, 0, 0x0a324655, 0x9e5d5157, 0x2000, 0x10000000, 256, 0, 1, 0xe48bff59)
@@ -218,7 +229,8 @@ def self_test():
         (root / "COMMIT.txt").write_text(commit + "\n")
         memory = dict(passed=True, hardware_tested=False, firmware_sha256=digest(root / "airpods_dongle.elf"),
                       uf2_sha256=digest(root / "airpods_dongle.uf2"), runtime_reserve_bytes=65536,
-                      remaining_after_peak_bytes=65880, fdk_pcm_bits=32, eld_cbr_bandwidth_hz=20000, usb_audio_mode="float")
+                      remaining_after_peak_bytes=65880, fdk_pcm_bits=32, eld_cbr_bandwidth_hz=20000,
+                      usb_audio_mode="float", usb_explicit_feedback=True)
         (root / "memory-check.json").write_text(json.dumps(memory))
         def seal():
             receipt = dict(commit=commit, version="0.1.62", configuration=CONFIGURATION, hardware_tested=False,
@@ -227,6 +239,18 @@ def self_test():
             (root / "SHA256SUMS").write_text("".join(f"{digest(root / name)}  {name}\n" for name in sorted(PAYLOADS)))
         seal()
         assert len(validate_package(root, commit, "0.1.62")) == 13
+        for wrong in ({**memory, "usb_explicit_feedback": False},
+                      {k: v for k, v in memory.items() if k != "usb_explicit_feedback"}):
+            (root / "memory-check.json").write_text(json.dumps(wrong))
+            seal()
+            try:
+                validate_package(root, commit, "0.1.62")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Unverified USB descriptor accepted")
+        (root / "memory-check.json").write_text(json.dumps(memory))
+        seal()
         for changes in ({"commit": "b" * 40}, {"version": "0.1.61"},
                         {"configuration": {**CONFIGURATION, "AIRPODS_EXPERIMENTAL_RADIO0076": "OFF"}},
                         {"configuration": {k: v for k, v in CONFIGURATION.items() if k != "AIRPODS_HEAD_TRACKING"}},

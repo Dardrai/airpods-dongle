@@ -106,6 +106,10 @@ uint16_t dongle_playback_trace(uint8_t *out,uint16_t cap) {
     if(cap<512)return 0;
     memset(out,0,512);out[0]=1;return 512;
 }
+uint16_t dongle_playback_usb_queue(uint8_t *out,uint16_t cap) {
+    if(cap<12)return 0;
+    memset(out,0,12);out[0]=1;return 12;
+}
 uint16_t dongle_playback_late_packet(bool arm,uint8_t *out,uint16_t cap) {
     if (cap<76) return 0;
     memset(out,0,76);out[0]=1;out[1]=arm?1:2;return 76;
@@ -184,6 +188,10 @@ int main(void) {
         assert(dongle_features_request(0,p,2,trace,75,&n)==7 && !n);
         assert(dongle_features_request(0,p,2,trace,76,&n)==0 && n==76 && trace[1]==3-selector);
     }
+    p[1]=3;
+    assert(dongle_features_request(1,p,2,trace,12,&n)==7 && !n);
+    assert(dongle_features_request(0,p,2,trace,11,&n)==7 && !n);
+    assert(dongle_features_request(0,p,2,trace,12,&n)==0 && n==12 && trace[0]==1);
     p[1]=0;
     assert(dongle_features_request(0,p,2,trace,76,&n)==1 && !n);
     const uint8_t scan_off[]={12,0},scan_on[]={12,1},bad_scan[]={12,2};

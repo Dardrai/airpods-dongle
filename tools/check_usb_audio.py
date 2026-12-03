@@ -57,7 +57,7 @@ def audio_hid_interface(motion_enabled):
     ))
 
 
-def validate(data, float_enabled=True, motion_enabled=False):
+def validate(data, float_enabled=True, motion_enabled=False, explicit_feedback=False):
     if len(data) < 9 or data[:2] != b'\x09\x02' or struct.unpack_from('<H', data, 2)[0] != len(data):
         raise ValueError('Incorrect configuration descriptor length')
     formats, interfaces, hid_interfaces = {}, set(), []
@@ -75,10 +75,20 @@ def validate(data, float_enabled=True, motion_enabled=False):
             interfaces.add(item[2])
             if item[5] == 3:
                 hid_interfaces.append(current)
-            if current[0] in (1, 2) and current[1]:
-                if current in formats:
-                    raise ValueError('Duplicate audio alternate setting')
-                formats[current] = {}
+            if current[0] in (1, 2):
+                feedback = explicit_feedback and current[0] == 1
+                if item[4] != (1 + int(feedback) if current[1] else 0):
+                    raise ValueError('Incorrect endpoint count for audio alternate setting')
+                if current[1]:
+                    if current in formats:
+                        raise ValueError('Duplicate audio alternate setting')
+                    formats[current] = {}
+        elif kind == 5 and size != 7:
+            raise ValueError('Invalid endpoint descriptor')
+        elif kind == 5 and current in ((1, 0), (2, 0)):
+            raise ValueError('Endpoint present on idle audio alternate')
+        elif kind == 5 and item[2] == 0x86 and current not in formats:
+            raise ValueError('Feedback endpoint assigned to another interface')
         elif current in formats:
             value = formats[current]
             if kind == 0x24 and item[2] == 1:
@@ -87,9 +97,18 @@ def validate(data, float_enabled=True, motion_enabled=False):
             elif kind == 0x24 and item[2] == 2:
                 value['subslot'], value['bits'] = item[4:6]
             elif kind == 5:
-                value['endpoint'] = item[2]
-                value['packet_bytes'] = struct.unpack_from('<H', item, 4)[0]
-                value['interval'] = item[6]
+                if 'endpoint' in value:
+                    if (not explicit_feedback or current[0] != 1 or 'feedback' in value or
+                            item != bytes((7, 5, 0x86, 0x11, 4, 0, 1))):
+                        raise ValueError('Unexpected or invalid audio feedback endpoint')
+                    value['feedback'] = dict(endpoint=item[2], packet_bytes=item[4], interval=item[6])
+                else:
+                    async_data = current[0] == 2 or explicit_feedback
+                    if item[3] != (0x05 if async_data else 0x09):
+                        raise ValueError('Incorrect audio data synchronization type')
+                    value['endpoint'] = item[2]
+                    value['packet_bytes'] = struct.unpack_from('<H', item, 4)[0]
+                    value['interval'] = item[6]
         offset += size
     expected = {
         (1, 1): dict(format=1, channels=2, subslot=2, bits=16, endpoint=1, packet_bytes=196, interval=1),
@@ -98,6 +117,10 @@ def validate(data, float_enabled=True, motion_enabled=False):
     if float_enabled:
         expected[(1, 2)] = dict(format=4, channels=2, subslot=4, bits=32, endpoint=1, packet_bytes=392, interval=1)
         expected[(1, 3)] = dict(format=1, channels=2, subslot=4, bits=32, endpoint=1, packet_bytes=392, interval=1)
+    if explicit_feedback:
+        for (itf, _), value in expected.items():
+            if itf == 1:
+                value['feedback'] = dict(endpoint=0x86, packet_bytes=4, interval=1)
     count = 6
     if formats != expected or interfaces != set(range(count)) or data[4] != count:
         raise ValueError('Linked USB interfaces or audio alternatives do not match their contract: %r' % formats)
@@ -156,7 +179,7 @@ def validate_control(data):
         raise ValueError('Control-only CDC/HID interface contract mismatch')
 
 
-def validate_firmware(data, float_enabled=True):
+def validate_firmware(data, float_enabled=True, explicit_feedback=False):
     devices = [elf_symbol(data, name) for name in ('desc_device', 'desc_device_control')]
     for descriptor, pid in zip(devices, (0x4015, 0x4005)):
         if (len(descriptor) != 18 or descriptor[:2] != b'\x12\x01' or
@@ -174,15 +197,16 @@ def validate_firmware(data, float_enabled=True):
     if motion_enabled and elf_symbol(data, 'desc_hid_audio') != AUDIO_REPORT:
         raise ValueError('Incorrect USB motion report descriptor')
     validate_control(elf_symbol(data, 'desc_configuration_control'))
-    return validate(elf_symbol(data, 'desc_configuration'), float_enabled, motion_enabled)
+    return validate(elf_symbol(data, 'desc_configuration'), float_enabled, motion_enabled, explicit_feedback)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('firmware', type=pathlib.Path)
     parser.add_argument('--s16-only', action='store_true')
+    parser.add_argument('--explicit-feedback', action='store_true')
     args = parser.parse_args()
-    print(json.dumps(validate_firmware(args.firmware.read_bytes(), not args.s16_only), indent=2))
+    print(json.dumps(validate_firmware(args.firmware.read_bytes(), not args.s16_only, args.explicit_feedback), indent=2))
 
 
 if __name__ == '__main__':

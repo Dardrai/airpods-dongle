@@ -141,7 +141,15 @@ static void btstack_run_loop_set_timer(void *a, unsigned b) {
 static void btstack_run_loop_add_timer(void *a) { (void)a; }
 static void btstack_run_loop_remove_timer(void *a) { (void)a; }
 static void *btstack_run_loop_get_timer_context(btstack_timer_source_t *t) { return t->context; }
-static uint32_t btstack_run_loop_get_time_ms(void) { return now; }
+static bool tick_after_clock_read;
+static uint32_t btstack_run_loop_get_time_ms(void) {
+    uint32_t sampled = now;
+    if (tick_after_clock_read) {
+        ++now;
+        tick_after_clock_read = false;
+    }
+    return sampled;
+}
 static unsigned a2dp_sample_rate(void) { return 48000; }
 static bool is_streaming;
 static void playback_idle_reset(void) { playback_idle_phase = PLAYBACK_RUNNING; }
@@ -185,6 +193,8 @@ static playback_trace_t playback_trace;
 #define PB_MAX(stat,value) do {uint32_t v=(value);if(v>playback_trace.stats[stat])playback_trace.stats[stat]=v;}while(0)
 #define PB_EVENT(kind,a,b) playback_trace_record(&playback_trace,time_us_32(),kind,a,b)
 static unsigned playback_pcm_lock,usb_recovery_drops,pcm_frame_samples=480;
+#define AUDIO_SLOT_COUNT_ELD 16
+static unsigned active_slot_count = AUDIO_SLOT_COUNT_ELD;
 static bool is_usb_streaming=true;
 static bool playback_released;
 static bool aacp_mic_usb_receiving(void) {return mic_usb_receiving;}

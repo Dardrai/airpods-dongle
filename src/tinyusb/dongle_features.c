@@ -113,6 +113,11 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
             if(size!=1)return DONGLE_RPC_ERROR_MALFORMED;
             *length=dongle_playback_status(out,capacity);return *length?0:DONGLE_RPC_ERROR_UNSUPPORTED;
         case DONGLE_FEATURE_READ_AUDIO_TRACE:
+            if (size==2 && p[1]==3) {
+                if (client!=DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+                *length=dongle_playback_usb_queue(out,capacity);
+                return *length ? 0 : DONGLE_RPC_ERROR_UNSUPPORTED;
+            }
             if (size==2 && (p[1]==1 || p[1]==2)) {
                 if (client!=DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
                 *length=dongle_playback_late_packet(p[1]==2,out,capacity);

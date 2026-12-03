@@ -12,6 +12,16 @@ The [AirPods CLI](CLI.md) exposes named `status`, `settings`, `get`, `set` and
 `help` commands over this same interface. It shares the host HID transport with
 the diagnostic tools and confirms setting writes through fresh device reports.
 
+All USB clients for one dongle share a basic command receipt on report 2 and
+a paged settings transaction on report 3. On Windows, NTPods and the CLI
+acquire the named mutex `Local\NTPods.DongleRpc.<UPPERCASE_USB_SERIAL>` before
+reading the target and current sequence for submission. They hold it through
+the matching basic receipt or the final settings response page. Each report
+has its own sequence counter. The Linux CLI uses an exclusive
+`flock` on the selected hidraw device for the same interval. A Game Mode
+switch can then wait for a background status read to finish. Once the device
+accepts the switch, confirmation uses read-only requests.
+
 ## Head tracking preview
 
 Build with `-DAIRPODS_HEAD_TRACKING=ON` for AirPods Pro 3 motion over USB HID.

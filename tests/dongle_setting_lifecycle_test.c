@@ -24,6 +24,7 @@ uint8_t dongle_reconnect_policy(bool set,bool automatic,bool *current) {(void)se
 uint16_t dongle_playback_diagnostics(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint16_t phone_sink_diagnostics(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint16_t dongle_playback_trace(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
+uint16_t dongle_playback_usb_queue(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint16_t dongle_playback_late_packet(bool arm,uint8_t *p,uint16_t n) {(void)arm;(void)p;(void)n;return 0;}
 uint16_t dongle_playback_inspect(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 void dongle_playback_inspect_enable(bool active) {(void)active;}

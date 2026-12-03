@@ -37,6 +37,9 @@ static unsigned waveform_frames;
 static unsigned transition_cost,transition_jobs;
 static unsigned transition_hundredths,waveform_encoder_hundredths;
 static unsigned transition_remainder,waveform_encoder_remainder;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+static uint32_t (*host_scheduled_rate)(uint32_t request);
+#endif
 static int16_t encoder_sample_s16(unsigned index) {
     return cur_codec==4?playback_pcm_quantize((float)encoder_pcm.q31[index]/2147483648.0f):encoder_pcm.s16[index];
 }
@@ -126,9 +129,18 @@ static void advance(unsigned ms) {
             }
             continue;
         }
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+        uint32_t host_rate = playback_usb_feedback_read(&usb_clock, time_us_32());
+        if (host_scheduled_rate) host_rate = host_scheduled_rate(host_rate);
+        ingress_fraction += (uint64_t)host_rate * (1000000 + drift_ppm);
+        const uint64_t denominator = (uint64_t)65536 * 1000000;
+        unsigned frames = (unsigned)(ingress_fraction / denominator);
+        ingress_fraction %= denominator;
+#else
         ingress_fraction+=(uint64_t)48*(1000000+drift_ppm);
         unsigned frames=(unsigned)(ingress_fraction/1000000u);
         ingress_fraction%=1000000u;
+#endif
         delayed_frames+=frames;
         if(usb_jitter && (now%17==0 || now%29==0))continue;
         while(delayed_frames) {
@@ -217,7 +229,7 @@ static void fixture(int ppm) {
     playback_game=(playback_game_t){.changed=true,.target=60};
     memset(&playback_pcm,0,sizeof(playback_pcm));
     memset(&playback_trace,0,sizeof(playback_trace));
-    assert(playback_pcm_reset(&playback_pcm,7680,false));
+    assert(playback_pcm_reset(&playback_pcm,audio_slot_capacity(),false));
     playback_pcm.primed_on_wire=true;
     playback_usb_clock_reset(&usb_clock);
     usb_recovery_drops=generated=encoded=previous=0;
@@ -228,6 +240,9 @@ static void fixture(int ppm) {
     request_wait=next_wait=0;
     check_sequence=ppm==0;have_previous=false;
     usb_jitter=variable_cost=false;delayed_frames=0;
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    host_scheduled_rate = NULL;
+#endif
     sink_frames=sink_underruns=0;sink_started=false;
     batch_limit=batch_packets=batch_frames=last_local_send=0;hold_audio=false;
     phone_priming_left=phone_priming_encoded=0;
@@ -1374,7 +1389,7 @@ static void waveform_start(double left,double right,bool antiphase,bool floating
     fixture(0);
     waveform_fixture=true;waveform_float=floating;waveform_antiphase=antiphase;
     waveform_hz[0]=left;waveform_hz[1]=right;waveform_frames=0;
-    playback_pcm_clear(&playback_pcm,7680);playback_pcm.primed_on_wire=true;
+    playback_pcm_clear(&playback_pcm,audio_slot_capacity());playback_pcm.primed_on_wire=true;
     generated=0;
     for(unsigned i=0;i<20;++i)ingress(48);
     while(now<600)step();

@@ -45,6 +45,7 @@ class FakeHid:
             struct.pack_into('<H', self.report, 18, data[20])
         else:
             assert data[7] in (4, 6)
+            self.report[7] = 7  # Device replies retain the original typed operation.
             if self.unsupported:
                 self.report[21] = 4
                 self.report[22] = 7

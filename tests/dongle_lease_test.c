@@ -44,8 +44,9 @@ int main(void){
     // Ownership spans the baseline read, write and verification, not just a PDU.
     assert(lease_owner==0 && transport_owner==-1);
     raw(1);assert(clients[1].failure==BUSY && att_sent==1);
-    const uint8_t setting[]={1,0x28,1,0,0,0};
-    transact(1,7,setting,sizeof(setting));assert(clients[1].failure==BUSY);
+    const uint8_t setting[]={DONGLE_FEATURE_WRITE_SETTING,0x28,1,0,0,0};
+    const uint8_t profile[]={DONGLE_FEATURE_CONFIGURE_AUDIO_PROFILE,1,0,0,0,0,0};
+    const uint8_t game[]={DONGLE_FEATURE_SET_GAME_MODE,1};
     const uint8_t snapshot[]={2};transact(1,7,snapshot,sizeof(snapshot));assert(clients[1].phase==COMPLETE);
     const uint8_t routing[]={20};transact(1,7,routing,sizeof(routing));assert(clients[1].phase==COMPLETE);
     const uint8_t handover[]={21,0,1,0,0,0,17,0,0,0};
@@ -53,12 +54,17 @@ int main(void){
     transact(0,7,handover,sizeof(handover));assert(clients[0].failure==BUSY && lease_owner==0);
     const uint8_t policy_set[]={23,1},policy_get[]={23};
     for(unsigned client=0;client<2;++client) {
+        // A second host app shares the owner's firmware client ID on USB.
+        transact(client,7,setting,sizeof(setting));assert(clients[client].failure==BUSY && lease_owner==0 && transport_owner<0);
+        transact(client,7,profile,sizeof(profile));assert(clients[client].failure==BUSY && lease_owner==0);
+        transact(client,7,game,sizeof(game));assert(clients[client].failure==BUSY && lease_owner==0);
         transact(client,7,policy_set,sizeof(policy_set));assert(clients[client].failure==BUSY && lease_owner==0);
         transact(client,7,policy_get,sizeof(policy_get));assert(clients[client].phase==COMPLETE && lease_owner==0);
     }
     raw(0);complete();raw(0);complete();assert(att_sent==3);
     lease(1,2,tokens[0]);assert(clients[1].failure==STALE && lease_owner==0);
     lease(0,2,tokens[0]);assert(clients[0].phase==COMPLETE && lease_owner<0);
+    transact(0,7,game,sizeof(game));assert(clients[0].phase==COMPLETE);
     acquire(1);raw(1);complete();assert(att_sent==4);
 
     fixture();acquire(0);raw(0);

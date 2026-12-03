@@ -17,6 +17,9 @@
 
 // Slot queue API (multicore-safe)
 void audio_slot_queue_init(void);
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+uint32_t audio_slot_usb_feedback_q16(uint32_t now_us);
+#endif
 void audio_slot_push_samples(const int16_t *src, uint16_t stereo_pair_count);
 void audio_slot_push_float(const float *src, uint16_t stereo_pair_count);
 void audio_slot_usb_reset(void);
@@ -76,6 +79,7 @@ uint16_t dongle_playback_adaptive_snapshot(uint8_t *out, uint16_t capacity);
 // Main thread under the Bluetooth lock; cumulative diagnostics for an explicit w request.
 void dongle_playback_work_report(void);
 uint16_t dongle_playback_trace(uint8_t *out, uint16_t capacity);
+uint16_t dongle_playback_usb_queue(uint8_t *out, uint16_t capacity);
 uint16_t dongle_playback_late_packet(bool arm, uint8_t *out, uint16_t capacity);
 enum { DONGLE_PLAYBACK_WORK_NONE, DONGLE_PLAYBACK_WORK_CONTROL, DONGLE_PLAYBACK_WORK_CDC };
 bool dongle_playback_probe_armed(void);

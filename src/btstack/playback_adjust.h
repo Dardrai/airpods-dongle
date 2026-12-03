@@ -12,6 +12,9 @@ typedef struct {
     uint16_t target;
     uint32_t goal_frames, started, sent_frames, next_unit_ms;
     uint32_t source_cursor;
+#if AIRPODS_PIXEL_PACKET_PACING
+    uint32_t refill_frames, refill_max_us;
+#endif
 } playback_adjust_t;
 
 static inline bool playback_adjust_busy(const playback_adjust_t *s) {

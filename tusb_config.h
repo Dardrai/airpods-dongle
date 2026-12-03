@@ -116,6 +116,12 @@ extern "C" {
 
 #define CFG_TUD_AUDIO_FUNC_1_DESC_LEN                                TUD_AUDIO_HEADSET_STEREO_DESC_LEN
 
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+#define CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP 1
+// Windows and Linux accept four-byte UAC2 feedback in 16.16 format at full speed.
+#define CFG_TUD_AUDIO_ENABLE_FEEDBACK_FORMAT_CORRECTION 0
+#endif
+
 // Audio format type I specifications
 // Speaker alt 1 is S16, alt 2 is IEEE float32, alt 3 is signed PCM32; mic remains S16.
 // NOTE: MAX_SAMPLE_RATE sizes the speaker (RX/OUT) endpoint. The mic (TX/IN)
