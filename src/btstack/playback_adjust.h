@@ -50,7 +50,7 @@ static inline void playback_adjust_request(playback_adjust_t *s, uint16_t delay,
     if (!delay || delay == UINT16_MAX) return;
     uint32_t ms = delay / 10u;
 #if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
-    // At 15 ms the buds anchor the receiver clock. Keep feeding at 10 ms when draining.
+    // In low-latency mode the buds anchor the receiver clock. Keep feeding at 10 ms when draining.
     // No source-clock work is requested, so a high valid report spends no drift budget.
     if (target == PLAYBACK_GAME_TARGET_MS && ms > target) return;
 #endif

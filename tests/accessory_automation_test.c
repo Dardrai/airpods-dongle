@@ -84,11 +84,19 @@ static void test_packet_and_choice_validation(void) {
 }
 
 static void test_pause_requires_delivery_then_quiescence(void) {
-    accessory_automation_t s;pause_sent(&s,100,7);
-    assert(!accessory_automation_poll(&s,200,false,false,7));
-    assert(s.phase==ACCESSORY_AUTO_PAUSE_SENT); // Enqueue and silence are not delivery.
+    accessory_automation_t s;
+    fixture(&s);ears(&s,0,0,100);
+    assert(!accessory_automation_poll(&s,100,true,true,0));
+    ears(&s,0,1,600); // User paused the player 500 ms ago. USB is still delivering silence.
+    assert(!accessory_automation_poll(&s,600,true,false,0));
+    ears(&s,0,0,2600);
+    assert(!accessory_automation_poll(&s,2600,false,false,1));
+
+    pause_sent(&s,100,7);
+    assert(accessory_automation_poll(&s,200,false,false,7)==ACCESSORY_AUTOMATION_CANCEL);
+    assert(s.phase==ACCESSORY_AUTO_IDLE); // Silence preceded delivery, even if a receipt arrives later.
     ears(&s,0,0,201);
-    assert(accessory_automation_poll(&s,201,false,false,7)==ACCESSORY_AUTOMATION_CANCEL);
+    assert(!accessory_automation_poll(&s,201,false,false,8));
     assert(!accessory_automation_poll(&s,300,false,false,8));
 
     pause_sent(&s,100,7);

@@ -1,15 +1,16 @@
 # USB Game Mode transitions
 
-## 15 ms receiver target
+## 30 ms receiver target
 
-The default Pico 2 W build requests a 15 ms AirPods receiver target in Game
-Mode and caps motion requests at 50 Hz when head tracking is enabled. It waits for a new delay
-report after writing the target. If that report is above 15 ms, the sender
-continues at 10 ms per packet and leaves the drain to the AirPods. Below-target
-reports use the existing bounded refill. Off still requests 150 ms. The Pico's
-20 ms USB queue target and its 60 ms transport recovery budget are separate.
+In 0.1.77, Game Mode requests a 30 ms receiver buffer and caps motion requests
+at 50 Hz. This gives the AirPods more room for timing variation than the
+15 ms preview. The target does not measure end-to-end latency. The Pico waits
+for a fresh delay report after the write. Above 30 ms it keeps sending one
+packet every 10 ms and lets the AirPods drain the excess. Below 30 ms it
+uses a bounded refill. Off requests 150 ms. The Pico separately targets a
+20 ms USB queue and allows 60 ms for individual transport stalls in Game Mode.
 
-The above-target 15 ms path performs no source-clock correction, so it accepts
+The above-target path performs no source-clock correction, so it accepts
 a fresh valid delay report even when the hypothetical difference exceeds
 500 ms. The report still has to follow the current target write within the
 existing two-second window. Zero, `0xffff`, stale revisions and pre-write
@@ -24,10 +25,24 @@ stream and waits for a new report before requesting Game Mode. A player pause
 that leaves AVDTP running retains the confirmed target. Bluetooth relay still
 prepares its target while suspended.
 
-On an automatic phone-to-PC return, the PC can start USB playback before it
-asks the AirPods to restore 150 ms. It confirms the write on that live stream.
-If Game Mode is enabled, the subsequent low-target request keeps the handoff's
-bounded refill and retry behavior.
+If Suspend interrupts a switch to Off, the Pico cancels the queued write
+or retires the outstanding report. It lets USB playback start and warm up
+before sending 150 ms again. Only a report following that send can finish
+the repair. Relay and microphone recovery also discard reports from the
+stopping stream. An explicit release still finishes its normal-buffer
+request before closing the owned link.
+
+Off cancels a queued Game Mode request before the next Bluetooth send
+grant. When a pending write times out, the sender frees the single AACP
+buffer-command slot before queuing a replacement. A low target already
+sent to the AirPods still requires restoration.
+
+On a phone-to-PC return or a resumed USB stream that needs restoration, the
+Pico sends the opening silent packets before requesting 150 ms. It refills
+the shortfall and waits for 500 ms of steady playback before requesting
+30 ms. A zero report can trigger a provisional refill but cannot confirm the
+restore. The Pico checks again on the same live stream. See
+[USB return and recovery](AUDIO-CONTINUITY.md#usb-return-and-recovery).
 
 During ordinary stereo playback with the microphone closed and normal buffering
 confirmed, the Pico can temporarily keep one extra 480-frame audio unit while
@@ -42,7 +57,7 @@ A2DP priority and requires its own measurement of pose rate, audio continuity
 and end-to-end delay. For a local 60 ms and 30 Hz comparison, configure with
 `-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=OFF`.
 
-In the native USB pipeline fixture, restoring a modeled receiver from 15 ms
+In the earlier native USB pipeline fixture, restoring a modeled receiver from 15 ms
 to 150 ms took about 1.2 seconds across two jittered USB runs. The modeled
 receiver stayed fed and the test observed continuous AAC-ELD timestamps.
 
@@ -123,9 +138,9 @@ pipeline.
 
 ### Implementation and ownership in the pitch-preserving builds
 
-From 0.1.67, Game Mode preserves both the controller-confirmed packet mask and
-the normal 200 ms controller flush timeout. It changes the receiver's 60/150 ms
-target and finite audio clock correction, without adding 3-Mbit EDR exclusions.
+In 0.1.67, Game Mode preserved both the controller-confirmed packet mask and
+the normal 200 ms controller flush timeout. It changed the receiver's 60/150 ms
+target and finite audio clock correction without adding 3-Mbit EDR exclusions.
 Startup confirmation and outstanding controller-command restoration retain
 their owner, epoch and late-reply fences. This policy change leaves the USB
 transition and PCM processing below unchanged.
@@ -156,9 +171,8 @@ one interval behind its next preparation deadline.
 Cancellation and reversal retain the finite, actual-sent-frame drift target.
 
 Direct USB AAC-ELD sends one 480-sample access unit per RTP packet in both modes,
-matching LibrePods' native encoder. The phone relay and call routes keep their
-grouped packets. More frequent USB-path sends need live controller and weak-signal
-checks, including packet gaps and completed packets.
+matching LibrePods' native encoder. The single-unit cap also applies through a
+relay handoff while the low target may still be active.
 
 Both 0.1.69 and the first 0.1.70 preview reset the RTP timestamp and AAC-ELD
 access-unit sequence when reopening the encoder. Bluetooth media recovery can
@@ -166,8 +180,9 @@ suspend and resume on the same channel, where BTstack keeps the RTP sequence
 number. The November 23 preview trace showed the RTP timestamp jump backward
 across such a recovery while the connection stayed up. LibrePods preserves both
 media counters on a feeding reset. The dongle now initializes them when a new
-media channel opens and keeps them through encoder recovery. AirPods playback
-after a live recovery still needs verification.
+media channel opens and keeps them through an encoder reset alone. In 0.1.77
+an accepted USB AAC-ELD Suspend followed by Start also resets the RTP sequence,
+media timestamp and Apple unit number together.
 
 The final unit blends the carried waveform back to the exact normal fractional
 FIR timeline. A splice is not mathematically transparent for all signals: a
@@ -176,7 +191,7 @@ bend. Do not describe synthetic pitch checks as listening acceptance.
 
 Delay corrections above 500 ms are rejected before changing the sample clock,
 matching Android's finite-work admission bound. This does not reject the
-15 ms above-target path, which leaves that clock unchanged. The existing
+30 ms above-target path, which leaves that clock unchanged. The existing
 ten-second safeguard remains.
 
 ## Asynchronous USB playback
@@ -205,8 +220,10 @@ Updating feedback on USB completion removes the wait for a separate publishing
 timer. The reserve, the encoded frame duration and the AirPods' receiver buffer
 still contribute to playback latency.
 
-Turning Game Mode on parks PCM in the Pico while the AirPods' receiver
-buffer drains. The usual 150 ms delay report calls for a 3,840-frame adjustment.
+### Earlier 60 ms entry and USB feedback tests
+
+The 60 ms comparison build parks PCM in the Pico while the AirPods' receiver
+buffer drains. A 150 ms delay report calls for a 3,840-frame adjustment.
 A 178 ms report calls for 5,184 frames. The firmware uses all
 8,192 stereo frames of the allocated ring for USB ELD. Each 480-frame encoder
 read must leave room for at least 960 arriving frames. At the high-water mark
@@ -390,15 +407,15 @@ Three recorded USB bursts crossed the 3,840-frame backlog limit by 5, 22
 and 94 stereo frames. Each triggered the same recovery as a prolonged
 stall, including a Bluetooth stream restart. Active USB AAC-ELD now uses
 up to one extra 480-frame access unit (10 ms) in the existing ring before
-trimming. The normal queue target and the 60 ms Game Mode target stay the
-same. Overwriting unread PCM or exhausting the extra room still triggers
+trimming. This extra room leaves both the USB queue target and receiver
+target unchanged. Overwriting unread PCM or exhausting the extra room still triggers
 recovery. The pipeline regression replays all three bursts and checks that
 the sender delivers every frame without a restart.
 
-During confirmed 60 ms USB Game Mode playback the bitrate controller also
+During confirmed USB Game Mode playback the bitrate controller also
 checks how much time the sender spent waiting for Bluetooth. A 44 ms wait
-followed by a 54.7 ms gap between submissions leaves less than one 10 ms
-packet of headroom. Repeated, distinct waits like this can lower the bitrate
+followed by a 54.7 ms gap between submissions leaves less than 10 ms of
+the 60 ms transport budget. Repeated, distinct waits like this can lower the bitrate
 one step even when they straddle a one-second observation boundary. An
 isolated wait still allows the stream to keep its current bitrate.
 

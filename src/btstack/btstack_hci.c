@@ -93,8 +93,9 @@ static struct {
 } radio_pending;
 static uint32_t radio_epoch;
 // Keep late-reply fencing past the 30-second LMP response window, then recover.
+#define CONTROLLER_REPLY_LIMIT_MS 35000u
 static void controller_reply_wait(uint32_t since) {
-    if ((uint32_t)(btstack_run_loop_get_time_ms() - since) >= 35000u)
+    if ((uint32_t)(btstack_run_loop_get_time_ms() - since) >= CONTROLLER_REPLY_LIMIT_MS)
         panic("Controller command reply stalled for 35000 ms");
 }
 static const uint16_t radio_opcodes[5]={HCI_OPCODE_HCI_READ_RSSI,HCI_OPCODE_HCI_READ_LINK_QUALITY,
@@ -106,7 +107,7 @@ static const hci_cmd_t write_a2dp_connection = {0xfd1a, "H11"};
 // Keep the stream lifetime independent of Game Mode so enabling it mid-track needs no new Start.
 static uint16_t priority_stream_cid, priority_stream_handle;
 static uint32_t priority_stream_session;
-static bool priority_unsupported, priority_declined;
+static bool priority_unavailable, priority_declined;
 static struct {
     bd_addr_t address;
     uint32_t sent_at, session;
@@ -142,7 +143,7 @@ void bt_hci_priority_snapshot(uint8_t out[9]) {
 
 static void priority_result(uint8_t status, uint8_t source) {
     priority.pending = false;
-    if (source != 3 && status == 1) priority_unsupported = true; // Unknown HCI command, controller-wide.
+    if (source != 3 && status == 1) priority_unavailable = true; // Unknown HCI command, controller-wide.
     if (priority.handle == HCI_CON_HANDLE_INVALID) {
         priority_forget(PRIORITY_ACL_LOST); // Release only the opcode fence for a retired link.
         return;
@@ -163,10 +164,17 @@ static void priority_result(uint8_t status, uint8_t source) {
 }
 
 static void priority_reconcile(enum priority_reason enable_reason) {
-    if ((!priority_stream_cid || priority_unsupported || priority_declined) &&
+    if ((!priority_stream_cid || priority_unavailable || priority_declined) &&
         !priority.pending && priority.confirmed != 1 && !priority.requested) return;
     uint32_t now = btstack_run_loop_get_time_ms();
     if (priority.pending && now - priority.sent_at >= 2000u) {
+        // The vendor completion has no link ID. A lost reply retires this optional
+        // hint until controller reset, without resetting a live audio connection.
+        if (now - priority.sent_at >= CONTROLLER_REPLY_LIMIT_MS) {
+            priority_unavailable = true;
+            priority.pending = false;
+            priority_forget(PRIORITY_TIMEOUT);
+        }
         if (priority.handle != HCI_CON_HANDLE_INVALID && priority.handle == priority_stream_handle &&
             priority.media_cid == priority_stream_cid && priority.session == priority_stream_session)
             priority_declined = true;
@@ -184,7 +192,7 @@ static void priority_reconcile(enum priority_reason enable_reason) {
         }
     }
     uint16_t cid = 0;
-    bool eligible = priority_stream_cid && !priority_unsupported && !priority_declined && selected_bonded &&
+    bool eligible = priority_stream_cid && !priority_unavailable && !priority_declined && selected_bonded &&
         dongle_playback_priority_scope(&cid) && cid == priority_stream_cid;
     hci_connection_t *acl = eligible ? hci_connection_for_handle(priority_stream_handle) : NULL;
     uint32_t session = acl ? aacp_control_session() : 0;
@@ -212,7 +220,7 @@ static void priority_reconcile(enum priority_reason enable_reason) {
         priority.session = session;
         priority.reason = enable_reason;
     }
-    if (priority.pending || priority_unsupported || priority.requested == (priority.confirmed == 1) ||
+    if (priority.pending || priority_unavailable || priority.requested == (priority.confirmed == 1) ||
         !hci_can_send_command_packet_now()) return;
     if (!priority.requested && priority.failed &&
         (priority.restore_attempts >= 3 || now - priority.sent_at < 500u)) return;
@@ -261,7 +269,7 @@ void bt_hci_priority_transition(enum priority_reason reason) {
 static void priority_event(const uint8_t *p, uint16_t size) {
     if (p[0] == BTSTACK_EVENT_STATE && size >= 3 && p[2] != HCI_STATE_WORKING) {
         priority_stream_cid = 0;
-        priority_unsupported = priority_declined = false;
+        priority_unavailable = priority_declined = false;
         priority.pending = false;
         priority_forget(PRIORITY_RESET);
     } else if (p[0] == HCI_EVENT_DISCONNECTION_COMPLETE && size == 6 && !p[2]) {
@@ -1187,7 +1195,7 @@ static btstack_packet_callback_registration_t hci_state_callback_registration;
 
 void bt_hci_init(void){
     priority_stream_cid = 0;
-    priority_unsupported = priority_declined = false;
+    priority_unavailable = priority_declined = false;
     priority.pending = false;
     priority_forget(PRIORITY_RESET);
     media_flush_forget();

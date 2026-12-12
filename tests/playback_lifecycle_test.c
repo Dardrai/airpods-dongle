@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <assert.h>
+#include <stdatomic.h>
 #include "../src/btstack/a2dp_priority.h"
 #include <stdio.h>
 #include <string.h>
@@ -90,6 +91,10 @@ static unsigned selected_retirements;
 static bool game_ready, game_eligible, send_synchronously;
 static bool audio_owned=true;
 static bool aacp_audio_owned(void) {return audio_owned;}
+// USB identity changes are driven by usb_game_verification_test.c.
+static struct {atomic_uint epoch;} encoder_job;
+static uint32_t aacp_audio_ownership_epoch(void) {return 1;}
+static uint32_t usb_mic_request_generation(void) {return 1;}
 static bool connection_requested=true;
 static bool aacp_takeover_pending(const uint8_t *peer) {return peer && peer[0] && connection_requested;}
 typedef struct {uint32_t revision,age_ms,nonce;uint8_t flags,stage,action;} aacp_routing_state_t;
@@ -114,6 +119,8 @@ static void set_led_game_feedback(bool enabled) {++game_feedback_count;game_feed
 static bool pcm_warm=true;
 static bool playback_pcm_warm(void) {return pcm_warm;}
 static uint32_t buffer_serial;
+static unsigned buffer_cancels;
+static void aacp_receive_buffer_cancel(void) { ++buffer_cancels; }
 static uint16_t buffer_target;
 static uint8_t buffer_result;
 void dongle_playback_receive_buffer_sent(uint32_t now);
@@ -134,8 +141,10 @@ static bool playback_profile_preflight(playback_options_t p, const uint8_t *peer
 static void *get_device_addr(void) { return address; }
 static uint32_t btstack_run_loop_get_time_ms(void) { return now; }
 static int a2dp_source_disconnect(uint16_t cid) { (void)cid; ++disconnects; return 0; }
+static uint16_t connect_cid=20;
+static uint8_t connect_status;
 static int avdtp_source_connect(uint8_t *peer, uint16_t *cid) {
-    ++connects; memcpy(connected_address, peer, 6); *cid = 20; return 0;
+    ++connects; memcpy(connected_address, peer, 6); *cid = connect_cid; return connect_status;
 }
 static void a2dp_demo_timer_stop(void *p) { (void)p; media_tracker.streaming = is_streaming = false; }
 static void aacp_disconnect(void) {game_ready=false;}
@@ -234,6 +243,7 @@ void avdtp_source_establish_stream(void);
 // The runner extracts these functions and this callback case from the firmware.
 #include "playback_cancel.inc"
 static void bt_hci_airpods_flush_timeout(bool enabled) {(void)enabled;}
+#define PB_EVENT(kind,a,b) ((void)0)
 #include "playback_lifecycle.inc"
 #define UNUSED(x) (void)(x)
 static uint16_t avdtp_subevent_streaming_connection_established_get_avdtp_cid(const uint8_t *p) {
@@ -295,6 +305,20 @@ static void media_failure_fixture(void) {
 }
 
 static void receiver_repair_follows_selected_pair(void) {
+    // Reusing the same CID and SEID cannot carry a deferred command or its receipt.
+    for(unsigned sent=0;sent<2;++sent) {
+        media_failure_fixture();
+        playback_game_queued(&playback_game,150,100,10);
+        if(sent) playback_game_observe_send(&playback_game,101,11,150,1);
+        unsigned before=buffer_cancels;
+        media_established(69,address,0,14);
+        assert((playback_game.waiting_tx || playback_game.waiting_report) && buffer_cancels==before);
+        media_established(70,address,0,14);
+        assert(buffer_cancels==before+!sent);
+        assert(!playback_game.waiting_tx && !playback_game.waiting_report);
+        assert(!playback_game_fresh_report(&playback_game,2,250,102));
+        assert(playback_game.repairing_receiver && !playback_game.requested && !playback_game.low_sent);
+    }
     media_failure_fixture();
     memcpy(game_peer,address,6);game_session=control_session;
     playback_game=(playback_game_t){.low_sent=true,.changed=true,.restore_failed=true,
@@ -573,18 +597,22 @@ static void game_receipts_follow_actual_send(void) {
     assert(!playback_game.changed && !playback_game.waiting_tx);
     buffer_result=0; dongle_playback_poll();
     assert(playback_game.phase==GAME_SENT);
-    // A fresh live report starts a bounded rate adjustment, without a reconnect.
+    // A high live report drains only on the 60 ms route.
     phone_opened=false;is_usb_streaming=true;
     playback_game=(playback_game_t){0}; media_tracker.streaming=true;
     playback_game_request(&playback_game,true);
     now+=10000; dongle_playback_poll(); now+=500; dongle_playback_poll();
     assert(playback_game.phase==GAME_SENT && playback_game.changed);
     ++delay_revision; reported_delay=1590; ++now; dongle_playback_poll();
+#if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
+    assert(!playback_adjust_busy(&playback_adjust));
+#else
     assert(playback_adjust.pending && playback_adjust.interval==11);
     assert(playback_game.phase==GAME_PENDING);
     playback_adjust_start(&playback_adjust,now);
     now+=990; playback_adjust_sent(&playback_adjust,43200,now,true);
     dongle_playback_poll();
+#endif
     assert(!playback_adjust_busy(&playback_adjust) && playback_game.phase==GAME_CONFIRMED);
     assert(media_tracker.streaming);
 }
@@ -647,7 +675,7 @@ static void standalone_boot_waits_for_explicit_connect_in_normal_mode(void) {
     assert(!playback_game.changed && !playback_game.waiting_report && buffer_target==150);
     is_usb_streaming=media_tracker.streaming=true;dongle_playback_poll();
     now+=500;dongle_playback_poll();
-    assert(playback_game.waiting_report && buffer_target==60);
+    assert(playback_game.waiting_report && buffer_target==PLAYBACK_GAME_TARGET_MS);
     ++delay_revision; reported_delay=600; ++now; dongle_playback_poll();
     assert(playback_game.phase==GAME_CONFIRMED);
     is_usb_streaming=media_tracker.streaming=false;
@@ -665,7 +693,7 @@ static void game_waits_for_encoder_warmup(void) {
 
 
 static uint64_t prepare_live_adjustment(unsigned interval) {
-    playback_game=(playback_game_t){.requested=true,.changed=true,.target=60,
+    playback_game=(playback_game_t){.requested=true,.changed=true,.target=PLAYBACK_GAME_TARGET_MS,
                                     .phase=GAME_CONFIRMED,.active=true};
     profile_pending=profile_reconnect=a2dp_connect_pending=false;
     game_ready=game_eligible=is_usb_streaming=media_tracker.streaming=pcm_warm=true;
@@ -674,7 +702,7 @@ static uint64_t prepare_live_adjustment(unsigned interval) {
     send_synchronously=true; buffer_result=0;
     now+=20000;
     playback_adjust=(playback_adjust_t){.running=true,.interval=(uint8_t)interval,
-                                       .started=now-20,.target=60};
+                                       .started=now-20,.target=PLAYBACK_GAME_TARGET_MS};
     media_tracker.time_audio_data_sent=now-5;
     media_tracker.samples_ready=960; media_tracker.acc_num_missed_samples=12345;
     timer_adds=timer_removes=scheduled_interval=0;
@@ -790,7 +818,7 @@ static void microphone_prepares_normal_buffer_and_binds_repair(bool call) {
     mic_prepare_open=mic_recovery_pending=mic_recovery_started=false;
     *demand=true; buffer_serial=20; delay_revision=10;
     assert(!dongle_playback_mic_ready());
-    // A fresh Pico boot may meet AirPods retaining 60 ms even before local metadata arrives.
+    // A fresh Pico boot may meet AirPods retaining a low target before local metadata arrives.
     playback_adjust_cancel(&playback_adjust);
     playback_game.changed=false; game_eligible=false; model_known=false;
     dongle_playback_poll(); assert(!dongle_playback_mic_ready());
@@ -810,7 +838,7 @@ static void microphone_prepares_normal_buffer_and_binds_repair(bool call) {
     assert(dongle_playback_mic_ready());
     // A missing model/profile after AACP reconnect is not evidence that an old
     // Game Mode request stopped applying on the already-connected AirPods.
-    playback_game.changed=true; playback_game.target=60; game_eligible=false;
+    playback_game.changed=true; playback_game.target=PLAYBACK_GAME_TARGET_MS; game_eligible=false;
     assert(!dongle_playback_mic_ready());
     playback_game.changed=false; playback_game.waiting_tx=true;
     assert(!dongle_playback_mic_ready());
@@ -850,16 +878,26 @@ static void microphone_prepares_normal_buffer_and_binds_repair(bool call) {
     mic_active=false; control_session=1; game_session=1;
 }
 
-static void game_changes_reset_continuity_without_packets(void) {
+static void game_commands_preserve_usb_history_until_clock_work(void) {
     playback_game=(playback_game_t){0};game_eligible=true;
+    bool previous_usb=is_usb_streaming;
+    is_usb_streaming=true;
     unsigned before=priority_mode_changes;
     output_continuity=(playback_continuity_t){.armed=true,.deficit_us=80000,.last_us=1000};
-    assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED && !output_continuity.armed);
+    assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED && output_continuity.armed);
+    assert(output_continuity.deficit_us==80000 && output_continuity.last_us==1000);
     assert(priority_mode_changes==before+1);
     output_continuity.armed=true;output_continuity.deficit_us=1000;
     assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED && output_continuity.armed);
     assert(priority_mode_changes==before+1);
-    assert(dongle_playback_game_mode(false)==DONGLE_ACCEPTED && !output_continuity.armed);
+    // Off can arrive before a queued low target gets a send grant, even
+    // before the next playback poll. The receiver has never seen that target.
+    unsigned cancels=buffer_cancels;
+    playback_game_queued(&playback_game,PLAYBACK_GAME_TARGET_MS,now,buffer_serial);
+    assert(dongle_playback_game_mode(false)==DONGLE_ACCEPTED && output_continuity.armed);
+    assert(output_continuity.deficit_us==1000);
+    is_usb_streaming=previous_usb;
+    assert(buffer_cancels==cancels+1 && !playback_game.waiting_tx && !playback_game.changed);
     assert(priority_mode_changes==before+2);
     output_continuity.armed=true;
     playback_adjust_cancel(&playback_adjust);
@@ -868,6 +906,16 @@ static void game_changes_reset_continuity_without_packets(void) {
     playback_adjust.pending=true;
     playback_adjust_cancel_stream(&media_tracker,now,10);
     assert(!output_continuity.armed);
+    // Off during a depleted return cancels the low target but keeps the refill.
+    is_usb_streaming=true;
+    playback_game=(playback_game_t){.requested=true,.target=150,.handoff=GAME_HANDOFF_RETURNED};
+    playback_adjust_request(&playback_adjust,10,150);
+    playback_adjust_start(&playback_adjust,now);
+    assert(dongle_playback_game_mode(false)==DONGLE_ACCEPTED);
+    assert(playback_adjust.running && playback_adjust.goal_frames==149*48);
+    assert(!playback_game.requested && playback_game.handoff==GAME_HANDOFF_NONE);
+    playback_adjust_cancel(&playback_adjust);
+    is_usb_streaming=previous_usb;
 }
 
 static void idle_inputs_and_preferences_do_not_reclaim_the_buds(void) {
@@ -954,7 +1002,8 @@ static void handover_restores_game_mode_only_on_its_original_owner(void) {
         media_tracker=(a2dp_media_sending_context_t){.avdtp_cid=40,.local_seid=1,.streaming=true};
         routing_state=(aacp_routing_state_t){.revision=20};
         playback_adjust=(playback_adjust_t){0};buffer_result=0;send_synchronously=true;
-        playback_game=(playback_game_t){.requested=true,.changed=true,.target=60,.phase=GAME_CONFIRMED,.low_latency_confirmed=true};
+        playback_game=(playback_game_t){.requested=true,.changed=true,.target=PLAYBACK_GAME_TARGET_MS,
+            .phase=GAME_CONFIRMED,.low_latency_confirmed=true};
         unsigned before=disconnects;now+=100;
         assert(dongle_routing_request(0,20,200+override)==DONGLE_ACCEPTED);
         assert(playback_release_pending && disconnects==before && playback_game.requested);
@@ -969,6 +1018,7 @@ static void handover_restores_game_mode_only_on_its_original_owner(void) {
     }
 }
 static void reconnect_policy_fixture(void) {
+    connect_cid=20;connect_status=0;
     passive_attempt.cid=0;passive_expirations=0;sdk_attempt=(avdtp_connection_t){.remote_addr={1}};
     is_usb_streaming=phone_opened=phone_active=call_active=call_opened=call_capture=false;
     usb_mic_wanted=mic_requested=mic_active=profile_pending=profile_reconnect=a2dp_connect_pending=a2dp_is_connected_flag=false;
@@ -1087,6 +1137,33 @@ static void reconnect_policy_is_verified_and_respects_manual_release(void) {
     reconnect_policy_fixture();
 }
 
+static void manual_connect_recovers_after_lost_sdk_callback(void) {
+    reconnect_policy_fixture();
+    now=1000;
+    assert(aacp_takeover_request(address));
+    avdtp_source_establish_stream();
+    assert(connects==1 && a2dp_connect_pending && passive_attempt.cid==20);
+    connection_requested=false; // The ten-second takeover intent has expired.
+    now+=59999;
+    playback_reconnect_poll(now);
+    assert(a2dp_connect_pending && !passive_expirations);
+    playback_reconnect_poll(++now);
+    assert(passive_expirations==1 && !a2dp_connect_pending && !media_tracker.avdtp_cid);
+    connect_cid=21;
+    assert(aacp_takeover_request(address));
+    avdtp_source_establish_stream();
+    assert(connects==2 && a2dp_connect_pending && passive_attempt.cid==21);
+    signaling_connect_failed(20,address); // Late completion for the retired request.
+    signaling_connect_failed(21,(uint8_t[6]){7});
+    assert(a2dp_connect_pending && media_tracker.avdtp_cid==21);
+    signaling_connect_failed(21,address);
+    assert(!a2dp_connect_pending && !passive_attempt.cid);
+    connect_status=1;
+    avdtp_source_establish_stream(); // Immediate SDK refusal has nothing to expire.
+    assert(connects==3 && !a2dp_connect_pending && !passive_attempt.cid && !media_tracker.avdtp_cid);
+    reconnect_policy_fixture();
+}
+
 static void passive_profile_survives_long_absence_and_one_lost_sdk_callback(void) {
     reconnect_policy_fixture();stored_automatic=true;playback_reconnect_policy_load();now=1000;
     for(unsigned trial=0;trial<24;++trial) {
@@ -1114,6 +1191,7 @@ static void passive_profile_survives_long_absence_and_one_lost_sdk_callback(void
     reconnect_policy_fixture();
 }
 int main(int argc,char **argv) {
+    manual_connect_recovers_after_lost_sdk_callback();
     explicit_connect_reopens_control_on_retained_media();
     passive_profile_survives_long_absence_and_one_lost_sdk_callback();
     if(argc==2 && !strcmp(argv[1],"pair_selection_race")) {selected_pair_waits_for_the_old_signaling_release();return 0;}
@@ -1145,7 +1223,7 @@ int main(int argc,char **argv) {
     inspect_enabled=true;inspect_deadline=now+10;
     now+=9;dongle_playback_poll();assert(inspect_enabled);
     ++now;dongle_playback_poll();assert(!inspect_enabled);
-    game_changes_reset_continuity_without_packets();
+    game_commands_preserve_usb_history_until_clock_work();
     headset_presence_follows_current_signaling();
     media_open_failure_retires_only_the_current_output();
     startup_rejection_cannot_leave_connected_but_silent_output();

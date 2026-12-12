@@ -158,13 +158,28 @@ typedef struct {
     uint8_t local_seid;
     int max_media_payload_size;
     unsigned codec_num_frames, codec_storage_count;
-    uint32_t time_audio_data_sent, samples_ready, acc_num_missed_samples, send_wait_start;
+    uint32_t time_audio_data_sent, samples_ready, acc_num_missed_samples, send_wait_start, rtp_timestamp;
     uint16_t usb_trim_credit;
     uint64_t sample_debt;
     bool codec_ready_to_send, streaming;
     btstack_timer_source_t audio_timer;
 } a2dp_media_sending_context_t;
 static a2dp_media_sending_context_t media_tracker;
+#if AIRPODS_USB_ELD_RTP_RESTART
+static uint16_t aaceld_frame_sequence;
+static unsigned rtp_resets;
+#define PB_EVENT(kind,a,b) ((void)++rtp_resets)
+#ifdef PLAYBACK_SDK_RTP
+extern void rtp_sdk_test_open_channel(uint16_t, uint8_t, uint16_t);
+extern bool rtp_sdk_test_restart(uint16_t, uint8_t, uint16_t);
+extern uint16_t rtp_sdk_test_next_sequence(void);
+#define playback_rtp_restart rtp_sdk_test_restart
+#else
+static bool playback_rtp_restart(uint16_t cid, uint8_t seid, uint16_t media) {
+    return cid==10 && seid==5 && media==0x40 && endpoint.state==AVDTP_STREAM_ENDPOINT_STREAMING;
+}
+#endif
+#endif
 #ifdef USB_GAME_VERIFICATION_TEST
 static playback_usb_verification_t usb_game_verification;
 static bool playback_usb_verify_scope(bool activity);
@@ -233,8 +248,7 @@ static uint8_t avdtp_subevent_signaling_reject_get_signal_identifier(const uint8
 static void accept(unsigned signal, uint8_t seid) {
     const uint8_t *packet = &seid;
     // BTstack changes its endpoint state before delivering the local signalling callback.
-    if ((playback_restart_pending() || manual_restart.awaiting || manual_restart.stopped ||
-         manual_restart.phase==RESTART_CANCELLED) && seid == media_tracker.local_seid) {
+    if (seid == media_tracker.local_seid) {
         if (signal == AVDTP_SI_SUSPEND) endpoint.state = AVDTP_STREAM_ENDPOINT_OPENED;
         if (signal == AVDTP_SI_START) endpoint.state = AVDTP_STREAM_ENDPOINT_STREAMING;
     }
@@ -244,6 +258,14 @@ static void accept(unsigned signal, uint8_t seid) {
     }
 }
 static void fixture(void) {
+#if AIRPODS_USB_ELD_RTP_RESTART
+    rtp_resets=0;
+    aaceld_frame_sequence=41;
+    retained_usb.media_cid=0;
+#ifdef PLAYBACK_SDK_RTP
+    rtp_sdk_test_open_channel(10,5,41);
+#endif
+#endif
     memset(&manual_restart,0,sizeof manual_restart);
     restart_worker_busy=false;
     local_accept=true;
@@ -251,6 +273,7 @@ static void fixture(void) {
     memset(&playback_claim,0,sizeof playback_claim);
     memset(&media_tracker, 0, sizeof(media_tracker));
     media_tracker.avdtp_cid = 10; media_tracker.local_seid = 5;
+    media_tracker.rtp_timestamp = 40*480;
     media_tracker.streaming = is_streaming = a2dp_is_connected_flag = finish_scan_avdtp_codec = true;
     media_tracker.audio_timer.active = true;
     assert(playback_pcm_reset(&playback_pcm, 7680, false));
@@ -292,6 +315,43 @@ static void suspend_idle(void) {
     assert(playback_idle_phase == PLAYBACK_SUSPENDED);
     assert(get_a2dp_connected_flag());
 }
+#if AIRPODS_USB_ELD_RTP_RESTART
+static void check_packet_origin(bool reset) {
+    assert(rtp_resets==(unsigned)reset);
+    assert(media_tracker.rtp_timestamp==(reset ? 0u : 40u*480u));
+    assert(aaceld_frame_sequence==(reset ? 1u : 41u));
+#ifdef PLAYBACK_SDK_RTP
+    assert(rtp_sdk_test_next_sequence()==(reset ? 1u : 41u));
+#endif
+}
+static void retained_usb_needs_a_confirmed_boundary(void) {
+    fixture();set_usb_streaming(true);
+    playback_idle_poll(now); playback_idle_poll(now+=72000);
+    assert(!suspends && !starts);check_packet_origin(false); // Windows kept sending silence.
+    set_usb_streaming(false);set_usb_streaming(true);
+    playback_idle_poll(++now);assert(!suspends && !starts);check_packet_origin(false);
+    for(unsigned path=0;path<6;++path) {
+        fixture();
+        if(path==1) {
+            set_usb_streaming(true);audio_owned=false;dongle_playback_ownership_changed(false);
+            assert(suspends==1);accept(AVDTP_SI_SUSPEND,5);
+            audio_owned=true;dongle_playback_ownership_changed(true);
+        } else {
+            suspend_idle();now+=72000;set_usb_streaming(true);
+        }
+        check_packet_origin(false);
+        playback_idle_poll(++now);assert(starts==1);
+        accept(AVDTP_SI_START,6);check_packet_origin(false);
+        if(path==2) playback_restart_channel_changed(); // recycled CIDs
+        if(path==3) mic_requested=true;
+        if(path==4) media_tracker.codec_ready_to_send=true;
+        if(path==5) { audio_owned=false;dongle_playback_ownership_changed(false); }
+        accept(AVDTP_SI_START,5);
+        check_packet_origin(path<2);
+        assert(!retained_usb.media_cid || !media_tracker.streaming);
+    }
+}
+#endif
 static void usb_onset_survives_restart(void) {
     fixture(); suspend_idle();
     unsigned before=priority_starts;
@@ -530,6 +590,9 @@ static void manual_restart_verifies_program_on_the_original_input(void) {
         assert(starts==1 && resets==1);
         accept(AVDTP_SI_START,5);
         assert(manual_restart.phase==RESTART_PRIMING && playback_pcm.priming==4800 && media_tracker.streaming);
+#if AIRPODS_USB_ELD_RTP_RESTART
+        check_packet_origin(!relay);
+#endif
         unsigned accepted_epoch=atomic_load(&encoder_job.epoch);
         accept(AVDTP_SI_START,5);
         assert(atomic_load(&encoder_job.epoch)==accepted_epoch && manual_restart.phase==RESTART_PRIMING);
@@ -1286,6 +1349,9 @@ static void passive_media_open_does_not_start_silent_pc(void) {
     now+=1000;playback_idle_poll(now);assert(media_tracker.streaming); // Quiet passages leave the owned stream intact.
 }
 int main(void) {
+#if AIRPODS_USB_ELD_RTP_RESTART
+    retained_usb_needs_a_confirmed_boundary();
+#endif
     passive_media_open_does_not_start_silent_pc();
     automatic_return_requires_live_selected_usb_audio();
     fixture();

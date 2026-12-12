@@ -126,7 +126,7 @@ static void test_game_packet_timing(void) {
     playback_adjust_t a = {0};
     playback_adjust_request(&a, 1520, target); // Pixel177's fresh 152 ms On report.
 #if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
-    assert(target == 15 && !playback_adjust_busy(&a) && !a.failed && !a.goal_frames);
+    assert(target == 30 && !playback_adjust_busy(&a) && !a.failed && !a.goal_frames);
     assert(playback_adjust_interval(&a) == 10);
 #else
     assert(target == 60 && a.pending && a.interval == 11 && a.goal_frames == 82u * 48u);

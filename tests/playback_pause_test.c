@@ -31,6 +31,7 @@ static void pipeline_received(unsigned frames) {
 }
 
 static void usb_media_cancel_volume(void) {}
+static void aacp_receive_buffer_cancel(void) { assert(false); }
 static void bridge_call_stop(void) { assert(false); }
 static bool playback_game_eligible(void) { return true; }
 void bt_hci_priority_transition(enum priority_reason reason) {
@@ -118,12 +119,12 @@ static void short_usb_pause_respects_the_live_receiver_target(void) {
         assert(packets[i].frames == 480 && packets[i].input == 1);
         assert(packets[i].ms - packets[i - 1].ms == 10);
     }
-    // At 15 ms the open stream cannot safely switch to a 20 ms idle cadence.
-    // The wider target keeps its existing legal packet grouping.
+    // The low-latency stream must keep its 10 ms cadence through the idle tail.
     for (unsigned i = before_pause; i < after_pause; ++i) {
         assert(packets[i].input == 0);
-        assert(packets[i].frames <= PLAYBACK_GAME_TARGET_MS * 48u);
-        assert(packets[i].ms - packets[i - 1].ms <= PLAYBACK_GAME_TARGET_MS);
+        unsigned max_ms = PLAYBACK_GAME_TARGET_MS == 30u ? 10u : PLAYBACK_GAME_TARGET_MS;
+        assert(packets[i].frames <= max_ms * 48u);
+        assert(packets[i].ms - packets[i - 1].ms <= max_ms);
     }
 }
 
@@ -192,7 +193,7 @@ static void low_target_receipts_keep_usb_idle_and_relay_packet_cadence(void) {
         pause_run_until(120);
         assert(packet_count && !suspend_recovery_pending && !encoder_resets && media_tracker.streaming);
         assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows);
-        bool low_cap = PLAYBACK_GAME_TARGET_MS < 20u && state != NORMAL_CONFIRMED;
+        bool low_cap = PLAYBACK_GAME_TARGET_MS == 30u && state != NORMAL_CONFIRMED;
         unsigned expected_frames = low_cap || route == USB_ACTIVE ? 480 :
             route == PHONE_RELAY ? 960 :
             (state == LOW_CONFIRMED || state == OFF_REQUESTED || state == LOW_QUEUED) ? 960 : 1440;
@@ -215,11 +216,11 @@ static void delayed_send(unsigned spacing_ms) {
 }
 
 static void usb_generation_change_starts_a_fresh_continuity_measurement(void) {
-    if (PLAYBACK_GAME_TARGET_MS != 15u) return;
+    if (PLAYBACK_GAME_TARGET_MS != 30u) return;
     pause_fixture();
     pause_run_until(100);
-    for (unsigned i = 0; i < 8; ++i) delayed_send(12);
-    assert(output_continuity.deficit_us > 15000u && output_continuity.over_budget);
+    for (unsigned i = 0; i < 16; ++i) delayed_send(12);
+    assert(output_continuity.deficit_us > 30000u && output_continuity.over_budget);
     assert(!playback_transport_stale && !playback_encoder_busy() && !media_tracker.codec_storage_count);
     uint32_t previous_epoch = encoder_job.epoch_at_prepare;
     unsigned sent_before = packet_count;
@@ -233,16 +234,16 @@ static void usb_generation_change_starts_a_fresh_continuity_measurement(void) {
 }
 
 static void game_mode_off_preserves_a_latched_recovery(void) {
-    if (PLAYBACK_GAME_TARGET_MS != 15u) return;
+    if (PLAYBACK_GAME_TARGET_MS != 30u) return;
     pause_fixture();
     pause_run_until(100);
-    for (unsigned i = 0; i < 10; ++i) delayed_send(12);
+    for (unsigned i = 0; i < 19; ++i) delayed_send(12);
     assert(playback_transport_stale && output_continuity.over_budget);
     assert(!playback_metrics.recoveries && media_tracker.streaming);
     uint16_t sequence_before = aaceld_frame_sequence;
     uint32_t timestamp_before = media_tracker.rtp_timestamp;
     assert(dongle_playback_game_mode(false) == DONGLE_ACCEPTED);
-    assert(!playback_game.requested && !output_continuity.armed);
+    assert(!playback_game.requested && output_continuity.over_budget);
     assert(playback_transport_stale); // Preference changes cannot erase a measured transport fault.
     allow_recovery = true;
     playback_audio_work(now);

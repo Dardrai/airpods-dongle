@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIGURATION = {"PICO_BOARD": "pico2_w", "CMAKE_BUILD_TYPE": "Release", "AIRPODS_USB_FLOAT": "ON",
                  "AIRPODS_HEAD_TRACKING": "ON", "AIRPODS_MIC_QUEUE_TIMING": "OFF",
                  "AIRPODS_PIXEL_PACKET_PACING": "ON", "AIRPODS_USB_EXPLICIT_FEEDBACK": "ON",
-                 "AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL": "ON",
+                 "AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL": "ON", "AIRPODS_USB_ELD_RTP_RESTART": "ON",
                  "AIRPODS_EXPERIMENTAL_RADIO0076": "ON", "AIRPODS_ENABLE_BLUETOOTH_CALLS": "OFF",
                  "AACELD_CBR_BANDWIDTH": "20000"}
 FIRMWARE = {"airpods_dongle.uf2", "airpods_dongle.bin", "airpods_dongle.elf", "airpods_dongle.elf.map", "memory-check.json"}
@@ -93,8 +93,8 @@ def validate_images(uf2, binary):
 
 
 def validate_source_identity(binary, commit):
-    stamps = re.findall(rb"APDG_SOURCE:([0-9a-f]{40}|unverified):GAME_MS:(15|60)\x00", binary)
-    target = b"15" if CONFIGURATION["AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL"] == "ON" else b"60"
+    stamps = re.findall(rb"APDG_SOURCE:([0-9a-f]{40}|unverified):GAME_MS:([0-9]+)\x00", binary)
+    target = b"30" if CONFIGURATION["AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL"] == "ON" else b"60"
     require(stamps == [(commit.encode("ascii"), target)], "Firmware was not built from this clean commit and Game Mode configuration")
 
 
@@ -202,7 +202,7 @@ def self_test():
         assert cache_values(root / "CMakeCache.txt")["PICO_BOARD"] == "pico2_w"
         assert release_configuration(CONFIGURATION) == CONFIGURATION
         for key in ("AIRPODS_MIC_QUEUE_TIMING", "AIRPODS_PIXEL_PACKET_PACING", "AIRPODS_USB_EXPLICIT_FEEDBACK",
-                    "AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL"):
+                    "AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL", "AIRPODS_USB_ELD_RTP_RESTART"):
             opposite = "OFF" if CONFIGURATION[key] == "ON" else "ON"
             for value in (None, opposite):
                 cache = dict(CONFIGURATION)
@@ -217,7 +217,7 @@ def self_test():
                 else:
                     raise AssertionError(f"Unverified release option accepted: {key}={value}")
         commit = "a" * 40
-        binary = b"firmware fixture\x00APDG_SOURCE:" + commit.encode("ascii") + b":GAME_MS:15\x00"
+        binary = b"firmware fixture\x00APDG_SOURCE:" + commit.encode("ascii") + b":GAME_MS:30\x00"
         block = bytearray(512)
         struct.pack_into("<8I", block, 0, 0x0a324655, 0x9e5d5157, 0x2000, 0x10000000, 256, 0, 1, 0xe48bff59)
         block[32:32 + len(binary)] = binary
@@ -267,14 +267,15 @@ def self_test():
             raise AssertionError("Stale firmware relabeled for a new checkout")
         (root / "COMMIT.txt").write_text(commit + "\n")
         seal()
-        for stale_build in (binary.replace(b":GAME_MS:15", b":GAME_MS:60"),
+        for stale_build in (binary.replace(b":GAME_MS:30", b":GAME_MS:15"),
+                            binary.replace(b":GAME_MS:30", b":GAME_MS:60"),
                             binary.replace(commit.encode("ascii"), b"unverified")):
             try:
                 validate_source_identity(stale_build, commit)
             except ValueError:
                 pass
             else:
-                raise AssertionError("An unverified or 60 ms build passed release admission")
+                raise AssertionError("An unverified build or incorrect Game Mode target passed release admission")
         for wrong in ({**memory, "usb_explicit_feedback": False},
                       {k: v for k, v in memory.items() if k != "usb_explicit_feedback"}):
             (root / "memory-check.json").write_text(json.dumps(wrong))

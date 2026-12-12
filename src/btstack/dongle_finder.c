@@ -33,19 +33,34 @@ static bool selected_key(uint8_t address[6],uint8_t key[16]) {
     const uint8_t *selected=(const uint8_t *)get_device_addr();
     return selected && aacp_pair_irk(address,key) && !memcmp(selected,address,6);
 }
+// Control requests can arrive before the next scan poll. Retire the old session
+// before checking ownership, reporting its readings or extending its lease.
+static bool finder_identity(uint64_t now,uint8_t address[6],uint8_t key[16]) {
+    bool valid=selected_key(address,key);
+    if(active && (now-lease>=LEASE_MS || !valid || memcmp(address,pair,6) || memcmp(key,irk,16)))clear();
+    return valid;
+}
+static bool check_session(uint64_t now) {
+    uint8_t address[6],key[16];
+    bool valid=finder_identity(now,address,key);
+    memset(key,0,sizeof(key));
+    return valid;
+}
 bool dongle_finder_active(void) { return active; }
 uint8_t dongle_finder_start(uint8_t client) {
     if(client>=DONGLE_CLIENT_COUNT)return DONGLE_MALFORMED;
-    if(active && owner!=client)return DONGLE_BUSY;
+    uint64_t now=dongle_uptime_ms();
     uint8_t address[6],key[16];
-    if(!selected_key(address,key))return DONGLE_UNSUPPORTED;
+    if(!finder_identity(now,address,key)){memset(key,0,sizeof(key));return DONGLE_UNSUPPORTED;}
+    if(active && owner!=client){memset(key,0,sizeof(key));return DONGLE_BUSY;}
     clear();memcpy(pair,address,6);memcpy(irk,key,16);memset(key,0,sizeof(key));
-    owner=client;active=true;lease=dongle_uptime_ms();
+    owner=client;active=true;lease=now;
     if(!++session)++session;
     return DONGLE_ACCEPTED;
 }
 uint8_t dongle_finder_stop(uint8_t client) {
     if(client>=DONGLE_CLIENT_COUNT)return DONGLE_MALFORMED;
+    if(active)check_session(dongle_uptime_ms());
     if(active && owner!=client)return DONGLE_BUSY;
     clear();return DONGLE_ACCEPTED;
 }
@@ -117,21 +132,18 @@ static void observe(const ble_scan_report_t *r,unsigned slot,void *context) {
 void dongle_finder_poll(void) {
     if(!active)return;
     uint64_t now=dongle_uptime_ms();
-    const uint8_t *selected=(const uint8_t *)get_device_addr();
-    if(!selected || memcmp(selected,pair,6) || now-lease>=LEASE_MS){clear();return;}
-    uint8_t address[6],key[16];
-    bool current=selected_key(address,key) && !memcmp(key,irk,16);
-    memset(key,0,sizeof(key));
-    if(!current){clear();return;}
+    check_session(now);
+    if(!active)return;
     ble_scan_stats_t stats;ble_scan_get_stats(&stats);
     if(stats.pause_reasons || !stats.scan_requested)return;
     ble_scan_visit(observe,&now);
 }
 uint16_t dongle_finder_snapshot(uint8_t client,uint8_t *out,uint16_t cap) {
-    if(!out || cap<DONGLE_NEARBY_FINDER_SIZE || client>=DONGLE_CLIENT_COUNT || (active && owner!=client))return 0;
+    if(!out || cap<DONGLE_NEARBY_FINDER_SIZE || client>=DONGLE_CLIENT_COUNT)return 0;
     uint64_t now=dongle_uptime_ms();
+    bool identity=check_session(now);
+    if(active && owner!=client)return 0;
     if(active)lease=now;
-    uint8_t address[6],key[16];bool identity=selected_key(address,key);memset(key,0,sizeof(key));
     ble_scan_stats_t stats;ble_scan_get_stats(&stats);
     memset(out,0,DONGLE_NEARBY_FINDER_SIZE);out[DONGLE_NEARBY_FINDER_OFFSET_VERSION]=DONGLE_NEARBY_FINDER_VERSION;
     uint64_t age=heard?now-heard_at:UINT64_MAX;

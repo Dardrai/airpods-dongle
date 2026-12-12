@@ -15,6 +15,7 @@ RELEASE_PLAYBACK_FLAGS = [
     "-DAIRPODS_PIXEL_PACKET_PACING=1",
     "-DAIRPODS_USB_EXPLICIT_FEEDBACK=1",
 ]
+RELEASE_RESTART_FLAGS = [*RELEASE_PLAYBACK_FLAGS, "-DAIRPODS_USB_ELD_RTP_RESTART=1"]
 
 
 def uac_sources(directory):
@@ -479,7 +480,10 @@ def main():
     }
     tests["head_motion_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["head_motion"]]
     tests["usb_game_verification_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["usb_game_verification"]]
+    tests["usb_game_verification_fresh_rtp"] = [*RELEASE_RESTART_FLAGS, *tests["usb_game_verification"]]
     tests["playback_idle_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["playback_idle"]]
+    tests["playback_idle_fresh_rtp"] = [*RELEASE_RESTART_FLAGS, *tests["playback_idle"]]
+    tests["playback_lifecycle_game_low_latency"] = [*RELEASE_PLAYBACK_FLAGS, *tests["playback_lifecycle"]]
     tests["aacp_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["aacp"]]
     tests["playback_pause_game_low_latency"] = [*RELEASE_PLAYBACK_FLAGS, *tests["playback_pause"]]
     tests["usb_low_latency_timing"] = [*RELEASE_PLAYBACK_FLAGS, "-Wno-unused-function",

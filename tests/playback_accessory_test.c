@@ -92,6 +92,9 @@ static void test_wear_and_signal(void) {
     ++pause_receipt;now+=200;is_usb_streaming=false;playback_accessory_poll();
     ear(0,0);assert(plays==1);ear(0,0);assert(plays==1);
     fixture();ear(0,0);ear(1,0);assert(!pauses); // An idle player is never resumed.
+    fixture();ear(0,0);signal();now+=500;ear(1,0); // Windows still sends silence after Pause.
+    assert(!pauses && is_usb_streaming);
+    now+=2000;ear(0,0);assert(!plays);
     fixture();ear(0,0);float bad[]={NAN,INFINITY};
     playback_accessory_signal(bad,1,true);ear(0,1);assert(!pauses);
     fixture();ear(0,0);float quiet[]={0x1p-25f,-0x1p-25f};

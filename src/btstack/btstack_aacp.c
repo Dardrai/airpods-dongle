@@ -227,7 +227,7 @@ static struct {
 static struct {
     uint8_t peer[6], other[6];
     uint8_t tx[144], stage, tx_kind;
-    bool have_other, known, relinquished, pending, queued, confirmed;
+    bool have_other, known, relinquished, pending, queued, confirmed, caller_listed;
     enum route_topology topology;
     uint8_t call_host[6];
     enum remote_playback remote;
@@ -588,7 +588,17 @@ static bool routing_request_takeover(const uint8_t peer[6],bool automatic) {
     routing.since = btstack_run_loop_get_time_ms();
     return true;
 }
-bool aacp_takeover_request(const uint8_t peer[6]) { return routing_request_takeover(peer,false); }
+bool aacp_takeover_request(const uint8_t peer[6]) {
+    if (!routing_request_takeover(peer,false)) return false;
+    // Only an explicit Connect gives a retained stereo session another retry budget.
+    // Repeated establishes and automatic returns must not keep the timer alive.
+    if (aacp_session && !memcmp(peer,aacp_addr,6) && aacp_attempts>=AACP_MAX_ATTEMPTS &&
+        !aacp_cid && !retiring_aacp_cid && !closing_aacp_cid) {
+        aacp_attempts=0;
+        aacp_schedule_retry();
+    }
+    return true;
+}
 
 bool aacp_bud_activity_wanted(void) {
     return routing.topology==TOPO_BOTH && !aacp_audio_owned() && aacp_control_ready();
@@ -804,6 +814,7 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         }
     } else if (aacp_route_devices(packet, size, local, other, &sole)) {
         if(sole)foreign_call=false;
+        if (foreign_call && !memcmp(other,routing.call_host,6)) routing.caller_listed=true;
         if (sole || (packet[8] && memcmp(other,update_media_host,6)))
             memset(update_media_host,0,sizeof(update_media_host));
         bool changed = memcmp(other, routing.other, 6) != 0;
@@ -870,12 +881,16 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         }
         if (type == 1 && !from_local) {
             foreign_call = true;
+            routing.caller_listed=from_other;
             memcpy(routing.call_host,source,6);
         } else if (foreign_call) {
             bool same_caller = !memcmp(source,routing.call_host,6);
             bool anonymous_end = anonymous && !type &&
                 (!routing_peer_listed() || !memcmp(routing.other,routing.call_host,6));
-            if (!same_caller && !anonymous_end && !(from_local && type)) return;
+            // A call can precede its host list. Only a previously listed caller can
+            // be displaced, and only music from the named replacement confirms it.
+            bool replacement_music=routing.caller_listed && routing.topology==TOPO_BOTH && from_other && type==2;
+            if (!same_caller && !anonymous_end && !replacement_music && !(from_local && type)) return;
             foreign_call = false;
         }
         // A named music source can arrive before the first connected-host list.
@@ -997,13 +1012,17 @@ bool aacp_model_game_supported(void) {
 }
 uint32_t aacp_receive_buffer_serial(void) { return receive_buffer_serial; }
 uint16_t aacp_receive_buffer_last(void) { return receive_buffer_last; }
+static bool receive_buffer_route_ready(uint16_t milliseconds) {
+    // Game Mode yields to a microphone. Normal restoration
+    // must still be able to run before starting the microphone.
+    return aacp_audio_owned() && (milliseconds==150 || (!aacp_mic_requested() && !aacp_mic_active()));
+}
 uint8_t aacp_receive_buffer(uint16_t milliseconds) {
     if (milliseconds!=PLAYBACK_GAME_TARGET_MS && milliseconds!=150) return DONGLE_MALFORMED;
     if (!aacp_control_ready()) return DONGLE_DISCONNECTED;
-    if (!aacp_audio_owned()) return DONGLE_BUSY;
+    if (!receive_buffer_route_ready(milliseconds)) return DONGLE_BUSY;
     if (!aacp_model_game_supported()) return DONGLE_UNSUPPORTED;
-    if ((milliseconds==PLAYBACK_GAME_TARGET_MS && (aacp_mic_requested() || aacp_mic_active())) ||
-        aacp_tx_count>=AACP_TX_QUEUE_LEN-2) return DONGLE_BUSY;
+    if (aacp_tx_count>=AACP_TX_QUEUE_LEN-2) return DONGLE_BUSY;
     for (unsigned i=0;i<aacp_tx_count;++i)
         if (aacp_tx_get((aacp_tx_head+i)%AACP_TX_QUEUE_LEN).data==receive_buffer_tx) return DONGLE_BUSY;
     if (l2cap_get_remote_mtu_for_local_cid(aacp_cid)<sizeof(receive_buffer_tx)) return DONGLE_UNSUPPORTED;
@@ -1385,6 +1404,14 @@ static void aacp_handle_can_send_now(void) {
         if (aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
         return;
     }
+    if (p.data==receive_buffer_tx &&
+        !receive_buffer_route_ready((uint16_t)dongle_u32(p.data+AACP_CONTROL_COMMAND_OFFSET_VALUE))) {
+        // A microphone or ownership change can race the first grant or a retry.
+        // Retiring an unsent target must not advance the playback receipt.
+        aacp_receive_buffer_cancel();
+        if (aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
+        return;
+    }
     if ((p.data==setting_tx || p.data==research_tx) &&
         (!dongle_rpc_transport_current() || aacp_mic_requested() || aacp_mic_active() ||
          (p.data==research_tx && research_tx[AACP_OFFSET_OPCODE]==AACP_OPCODE_EQUALIZER &&
@@ -1448,7 +1475,7 @@ static void aacp_handle_can_send_now(void) {
         dongle_playback_accessory_event(setting_tx,sizeof(setting_tx));
     }
     if (p.data==receive_buffer_tx) {
-        receive_buffer_last=(uint16_t)dongle_u32(p.data+7);
+        receive_buffer_last=(uint16_t)dongle_u32(p.data+AACP_CONTROL_COMMAND_OFFSET_VALUE);
         if (++receive_buffer_serial==0) ++receive_buffer_serial;
         dongle_playback_receive_buffer_sent(now);
     }

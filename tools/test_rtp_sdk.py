@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from test_volume_sdk import function
-from test import RELEASE_PLAYBACK_FLAGS, playback_lifecycle_sources
+from test import RELEASE_PLAYBACK_FLAGS, RELEASE_RESTART_FLAGS, playback_lifecycle_sources, usb_game_verification_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,12 +65,15 @@ def main():
         subprocess.run([str(binary)], check=True)
         # Link the dongle's send loop to those same pinned functions and inspect the submitted bytes.
         playback_lifecycle_sources(Path(directory))
+        usb_game_verification_sources(Path(directory))
         sdk_object = Path(directory) / "rtp-sdk.o"
         subprocess.run([args.cc, *flags, *sdk_compile_args(args.sdk), "-I", directory,
                         "-Dmain=rtp_sdk_unit_main", "-c", str(ROOT / "tests/rtp_sdk_test.c"),
                         "-o", str(sdk_object)], check=True)
         for name, source, configuration in (
             ("pipeline", "playback_pipeline_test.c", []),
+            ("idle-restart", "playback_idle_test.c", RELEASE_RESTART_FLAGS),
+            ("game-restart", "usb_game_verification_test.c", RELEASE_RESTART_FLAGS),
             ("pause-release", "playback_pause_test.c", RELEASE_PLAYBACK_FLAGS),
             ("pipeline-release", "usb_low_latency_timing_test.c", RELEASE_PLAYBACK_FLAGS),
         ):

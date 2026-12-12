@@ -92,8 +92,8 @@ Sources: [LibrePods battery parser](https://github.com/Ripthulhu/librepods/blob/
 
 ### Audio timing
 
-The 15 ms receiver mode leaves above-target draining to the AirPods while
-continuing to send 480-frame units at the ordinary 10 ms cadence. A high,
+The 15 ms preview and the 30 ms target in 0.1.77 both leave above-target
+draining to the AirPods and send 480-frame units every 10 ms. A high,
 fresh report does not ask the Pico to perform a large clock correction. The
 500 ms limit remains on paths that actually request finite clock work,
 including the 60 ms comparison and normal-buffer restoration. Receipt

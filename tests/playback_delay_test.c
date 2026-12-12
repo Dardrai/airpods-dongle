@@ -58,6 +58,7 @@ uint8_t avdtp_source_set_configuration(uint16_t cid, uint8_t local, uint8_t remo
 }
 bool aacp_model_game_supported(void) { return model_supported; }
 
+#define PB_EVENT(kind,a,b) ((void)0)
 #include "playback_delay_report.inc"
 static void receive_report(uint8_t cid, uint8_t seid, uint16_t size) {
     uint8_t bytes[8]={0,6,0,cid,0,seid,0x58,2};

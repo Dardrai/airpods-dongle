@@ -1685,6 +1685,43 @@ static void test_a2dp_priority_reply_fencing(void) {
     }
 }
 
+static void test_lost_priority_reply_is_terminal_until_controller_reset(void) {
+    uint8_t out[9];
+    for (unsigned restore=0;restore<2;++restore) {
+        flush_fixture();
+        now=UINT32_MAX-1200u;
+        bt_hci_priority_transition(PRIORITY_START);
+        if (restore) {
+            priority_ack(0);
+            bt_hci_priority_transition(PRIORITY_SUSPEND);
+        }
+        assert(priority_writes==1+restore);
+        uint8_t disconnected[]={HCI_EVENT_DISCONNECTION_COMPLETE,4,0,0x11,0,0x13};
+        hci_packet_handler(HCI_EVENT_PACKET,0,disconnected,sizeof(disconnected));
+        credit_connections[0].con_handle=0x44;
+        ++priority_session;
+        bt_hci_priority_transition(PRIORITY_START);
+        now+=34999;
+        bt_hci_phone_poll();
+        assert(priority.pending && priority_writes==1+restore);
+        ++now;
+        bt_hci_phone_poll();
+        bt_hci_priority_snapshot(out);
+        assert(out[1]==(8|16) && out[6]==UINT8_MAX && out[7]==4 && out[8]==PRIORITY_TIMEOUT);
+        priority_ack(0); // Ambiguous late reply cannot confirm the replacement.
+        now+=60000;
+        bt_hci_priority_transition(PRIORITY_ARM);
+        bt_hci_priority_snapshot(out);
+        assert(priority_writes==1+restore && out[1]==(8|16) && out[6]==UINT8_MAX);
+        uint8_t off[]={BTSTACK_EVENT_STATE,1,0};
+        priority_event(off,sizeof(off));
+        bt_hci_priority_transition(PRIORITY_START);
+        assert(priority_writes==2+restore && priority_handle==0x44 && priority_value==1);
+        priority_ack(0);
+        assert(priority.confirmed==1 && !priority.pending);
+    }
+}
+
 static void test_a2dp_priority_restore_failures(void) {
     uint8_t out[9];
     flush_fixture();
@@ -1746,6 +1783,7 @@ int main(void) {
     test_a2dp_priority_tracks_stream();
     test_a2dp_priority_stays_on_selected_scope();
     test_a2dp_priority_reply_fencing();
+    test_lost_priority_reply_is_terminal_until_controller_reset();
     test_a2dp_priority_restore_failures();
     test_reopened_media_can_recover_failed_priority_restore();
     test_unanswered_controller_commands_recover_after_grace();

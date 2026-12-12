@@ -85,14 +85,31 @@ enum {
 };
 enum { GAME_HANDOFF_NONE, GAME_HANDOFF_RETURNED, GAME_HANDOFF_RESTORE, GAME_HANDOFF_RETRY,
        GAME_HANDOFF_VERIFY_RESTART };
+// A 150 ms restore can have one recheck on its original warm USB stream.
+// A zero CID leaves cold preparation, relay and capture on their normal paths.
+typedef struct {
+    uint32_t session, ownership, mic_generation, encoder_epoch;
+    uint16_t cid, media_cid;
+    uint8_t seid;
+    bool retried, zero_seen, refill_pending;
+} playback_restore_check_t;
 typedef struct {
     bool requested, changed, failed, restore_failed, active;
     bool waiting_tx, waiting_report, low_latency_confirmed, restore_admitting, initial_normal;
-    bool low_sent, repairing_receiver;
-    uint8_t phase, handoff;
+    bool low_sent, repairing_receiver, zero_restart_used;
+    uint8_t phase, handoff, restore_zero_reports;
     uint16_t target;
     uint32_t active_since, sent_since, tx_revision, report_revision, usb_start_revision;
+    playback_restore_check_t restore_check;
 } playback_game_t;
+static inline void playback_game_clear_check(playback_game_t *s) {
+    s->restore_check=(playback_restore_check_t){0};
+    s->restore_zero_reports=0;
+}
+// Idle Start and the target writer must agree on which one goes first.
+static inline bool playback_game_after_usb_start(const playback_game_t *s) {
+    return s->requested || s->repairing_receiver || s->handoff==GAME_HANDOFF_RETURNED;
+}
 static inline uint16_t playback_game_transport_budget_ms(const playback_game_t *s) {
     if (s->low_sent) return PLAYBACK_GAME_TRANSPORT_BUDGET_MS;
     if (!s->changed) return 150u;
@@ -109,12 +126,14 @@ static inline void playback_game_request(playback_game_t *s, bool enabled) {
     if (!enabled && (s->failed || s->restore_failed) && !s->waiting_tx && !s->waiting_report) {
         // A local clock fault can follow a valid normal-buffer report; remeasure on retry.
         s->requested=s->failed=s->restore_failed=s->restore_admitting=false;
+        playback_game_clear_check(s);
         s->handoff=GAME_HANDOFF_NONE;
         if (!s->changed) s->target=0;
         s->phase=GAME_RESTORING;
         return;
     }
     if (s->requested==enabled) return;
+    if (!s->waiting_tx && !s->waiting_report) playback_game_clear_check(s);
     s->handoff=GAME_HANDOFF_NONE;
     s->requested=enabled;
     if (enabled) {
@@ -127,7 +146,15 @@ static inline void playback_game_request(playback_game_t *s, bool enabled) {
 }
 static inline void playback_game_queued(playback_game_t *s, uint16_t target,
                                          uint32_t now, uint32_t tx_revision) {
-    s->initial_normal=target==150 && !s->requested && !s->changed && !s->target;
+    if (target==150 && s->waiting_report && s->restore_check.cid) {
+        // A second normal write needs its own report and a full measured refill.
+        s->restore_check.retried=true;
+        s->restore_check.zero_seen=false;
+        s->restore_check.refill_pending=false;
+    } else {
+        playback_game_clear_check(s);
+        s->initial_normal=target==150 && !s->requested && !s->changed && !s->target;
+    }
     s->restore_admitting=false;
     s->target=target; s->changed=true; s->waiting_tx=true; s->waiting_report=false;
     if (target!=PLAYBACK_GAME_TARGET_MS) s->low_latency_confirmed=false;
@@ -143,26 +170,33 @@ static inline void playback_game_observe_send(playback_game_t *s, uint32_t now,
     if (last==PLAYBACK_GAME_TARGET_MS) s->low_sent=true;
     s->phase=s->target==PLAYBACK_GAME_TARGET_MS ? GAME_SENT : GAME_RESTORING;
 }
+static inline void playback_game_retire_target(playback_game_t *s) {
+    // Keep an unfinished restore. A queued low target only matters if it reached the link.
+    bool restore=s->low_sent || (s->changed && s->target==150);
+    *s=(playback_game_t){.requested=s->requested,.changed=restore,.low_sent=s->low_sent,
+        .repairing_receiver=restore,.zero_restart_used=s->zero_restart_used,
+        .phase=restore ? GAME_RESTORING : s->requested ? GAME_PENDING : GAME_OFF};
+}
 static inline void playback_game_session_lost(playback_game_t *s) {
-    if (s->low_sent || (s->waiting_tx && s->target==PLAYBACK_GAME_TARGET_MS)) {
-        // Only a low target actually sent on the old link can survive loss of that link.
-        *s=(playback_game_t){.requested=s->requested,.changed=s->low_sent,.low_sent=s->low_sent,
-            .repairing_receiver=s->low_sent,
-            .phase=s->low_sent ? GAME_RESTORING : s->requested ? GAME_PENDING : GAME_OFF};
+    s->zero_restart_used=false;
+    playback_game_clear_check(s);
+    if (s->low_sent || s->waiting_tx || s->waiting_report) {
+        playback_game_retire_target(s);
         return;
     }
     s->handoff=GAME_HANDOFF_NONE;
     s->low_latency_confirmed=s->restore_admitting=false;
-    s->waiting_tx=s->waiting_report=false;
     if (s->changed) s->phase=GAME_RESTORING;
     else { s->target=0; s->phase=s->requested ? GAME_PENDING : GAME_OFF; }
 }
-static inline bool playback_game_fresh_report(const playback_game_t *s, uint32_t revision,
-                                              uint16_t delay, uint32_t arrival) {
-    if (!s->waiting_report || revision==s->report_revision || !delay || delay==UINT16_MAX ||
-        (uint32_t)(arrival-s->sent_since)>=2000u) return false;
+static inline bool playback_game_report_current(const playback_game_t *s, uint32_t revision,
+                                                uint32_t arrival) {
+    return s->waiting_report && revision!=s->report_revision && (uint32_t)(arrival-s->sent_since)<2000u;
+}
+static inline bool playback_game_plausible_delay(const playback_game_t *s, uint16_t delay) {
+    if (!delay || delay==UINT16_MAX) return false;
 #if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
-    // A fresh above-target report at 15 ms leaves source cadence unchanged.
+    // A fresh above-target report in low-latency mode leaves source cadence unchanged.
     // The finite-work cap belongs only to paths that actually adjust that clock.
     if (s->target==PLAYBACK_GAME_TARGET_MS && delay>s->target*10u) return true;
 #endif
@@ -170,14 +204,39 @@ static inline bool playback_game_fresh_report(const playback_game_t *s, uint32_t
     // differ from the requested buffer, but a >500 ms correction is implausible.
     return delay <= (s->target+500u)*10u;
 }
+static inline bool playback_game_fresh_report(const playback_game_t *s, uint32_t revision,
+                                              uint16_t delay, uint32_t arrival) {
+    return playback_game_report_current(s,revision,arrival) && playback_game_plausible_delay(s,delay);
+}
+static inline void playback_game_observe_restore(playback_game_t *s, uint32_t revision,
+                                                  uint16_t delay, uint32_t arrival) {
+    // At most one explicit zero per actual send. It neither confirms the
+    // target nor extends the two-second report deadline.
+    if (!s->restore_check.zero_seen && !delay && playback_game_report_current(s,revision,arrival)) {
+        s->restore_check.zero_seen=true;
+        // The callback records evidence. Only the playback loop can check
+        // the live sender and consume this one opportunity for a refill.
+        s->restore_check.refill_pending=!s->restore_check.retried;
+        ++s->restore_zero_reports;
+    } else if (s->restore_zero_reports && !s->waiting_tx && revision!=s->report_revision &&
+               (int32_t)(arrival-s->sent_since)>=0 && playback_game_plausible_delay(s,delay)) {
+        // Even a late positive estimate invalidates empty-buffer evidence.
+        // Only a timely one can finish the restore in playback_game_step.
+        s->restore_zero_reports=0;
+        s->restore_check.refill_pending=false;
+    }
+}
+static inline void playback_game_restore_failed(playback_game_t *s) {
+    s->waiting_tx=s->waiting_report=s->restore_admitting=false;
+    s->failed=s->restore_failed=true;
+    s->handoff=GAME_HANDOFF_NONE;
+    s->phase=GAME_FAILED;
+}
 static inline uint16_t playback_game_queue_restore(playback_game_t *s, uint32_t now) {
     s->phase=GAME_RESTORING;
     if (!s->restore_admitting) { s->restore_admitting=true; s->sent_since=now; }
     if ((uint32_t)(now-s->sent_since)<2000u) return 150;
-    s->restore_admitting=false;
-    s->failed=s->restore_failed=true;
-    s->handoff=GAME_HANDOFF_NONE;
-    s->phase=GAME_FAILED;
+    playback_game_restore_failed(s);
     return 0;
 }
 // Selects the configured Game Mode target or normal buffering; transport acceptance is recorded separately.
@@ -190,6 +249,8 @@ static inline uint16_t playback_game_step(playback_game_t *s, bool available,
         s->waiting_report=false;
         s->low_latency_confirmed=s->target==PLAYBACK_GAME_TARGET_MS;
         if (s->target==150) {
+            playback_game_clear_check(s);
+            s->zero_restart_used=false;
             s->changed=s->low_sent=false;
             // Keep an enable failure visible only while the user still wants Game Mode.
             if (!s->requested) {
@@ -205,9 +266,14 @@ static inline uint16_t playback_game_step(playback_game_t *s, bool available,
         } else s->phase=GAME_CONFIRMED;
     }
     if ((s->waiting_tx || s->waiting_report) && (uint32_t)(now-s->sent_since)>=2000) {
+        if (s->target==150) {
+            if (available && eligible && active && s->waiting_report &&
+                s->restore_check.cid && !s->restore_check.retried) return 150;
+            playback_game_restore_failed(s);
+            return 0;
+        }
         s->waiting_tx=s->waiting_report=false; s->failed=true;
         s->handoff=GAME_HANDOFF_NONE;
-        if (s->target==150) s->restore_failed=true;
         s->phase=GAME_FAILED;
     }
     if (s->changed && (!s->requested || !active || !eligible || s->failed || s->phase==GAME_RESTORING)) {

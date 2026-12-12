@@ -524,6 +524,32 @@ static void test_stale_channel_events(void) {
     assert(aacp_cid == 0 && !aacp_connected && !aacp_connect_timer.active);
 }
 
+static void test_explicit_connect_rearms_exhausted_control_channel(void) {
+    for (unsigned async=0;async<2;++async) {
+        fixture();
+        create_result=!async;
+        aacp_connect(peer);
+        for (unsigned i=0;i<AACP_MAX_ATTEMPTS;++i) {
+            fire(&aacp_connect_timer);
+            if (async) opened(aacp_cid,4,peer);
+        }
+        now+=20000;
+        aacp_connect(peer);
+        assert(!aacp_cid && !aacp_connect_timer.active && aacp_session);
+        assert(aacp_takeover_request(peer));
+        assert(aacp_connect_timer.active && !aacp_attempts);
+        create_result=0;
+        fire(&aacp_connect_timer);
+        uint16_t cid=aacp_cid;
+        assert(cid && connects==AACP_MAX_ATTEMPTS+1);
+        assert(aacp_takeover_request(peer));
+        assert(aacp_cid==cid && !aacp_connect_timer.active && aacp_attempts==1);
+        opened(cid,0,peer);
+        assert(aacp_takeover_request(peer));
+        assert(aacp_connected && aacp_cid==cid && !aacp_connect_timer.active);
+    }
+}
+
 static void test_bounded_connect_and_send_timeouts(void) {
     fixture();
     create_result = 1;
@@ -1396,6 +1422,29 @@ static void test_pair_keys_and_receive_buffer_policy(void) {
     drain(); assert(aacp_receive_buffer_last()==150 && buffer_send_callbacks==2);
 }
 
+static void test_game_buffer_rechecks_route_before_send(void) {
+    for(unsigned route=0;route<4;++route) {
+        fixture();ready();model_report_for("A3063","9B47");
+        unsigned before=sends;
+        uint32_t serial=aacp_receive_buffer_serial();
+        assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_ACCEPTED);
+        send_result=1;event(L2CAP_EVENT_CAN_SEND_NOW,aacp_cid);send_result=0;
+        if(route==0)usb_capture_wanted=true;
+        if(route==1)call_capture_wanted=true;
+        if(route==2)aacp_mic_remote_active=true;
+        if(route==3)routing_authority(false);
+        assert(aacp_tx_enqueue(aacp_mic_stop_bytes,sizeof(aacp_mic_stop_bytes)));
+        drain();
+        assert(sends==before+1 && stops==1 && !buffer_send_callbacks && aacp_receive_buffer_serial()==serial);
+        assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_BUSY);
+        if(route==3)assert(aacp_receive_buffer(150)==DONGLE_BUSY);
+        else {
+            assert(aacp_receive_buffer(150)==DONGLE_ACCEPTED);drain();
+            assert(aacp_receive_buffer_last()==150 && buffer_send_callbacks==1);
+        }
+    }
+}
+
 static void test_microphone_consumer_ownership(void) {
     fixture();ready();
     int16_t pcm[8];
@@ -1937,6 +1986,30 @@ static void test_foreign_call_protects_current_peer(void) {
     fixture();ready();route_source(local_host,1);
     assert(!foreign_call && aacp_audio_owned()); // A call on this host is not a foreign call.
 }
+static void test_only_confirmed_replacement_music_retires_departed_caller(void) {
+    const uint8_t phone[]={20,21,22,23,24,25}, replacement[]={30,31,32,33,34,35};
+    uint8_t list[25]={4,0,4,0,0x2e,0,0,0,2};
+    memcpy(list+9,local_host,6);memcpy(list+17,replacement,6);
+    fixture();ready();route_devices(true);route_source(phone,1);
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,list,sizeof(list)-1);
+    route_source(replacement,2);
+    assert(foreign_call && !aacp_takeover_request(peer)); // Truncated list, stranger's music.
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,list,sizeof(list));
+    route_source(replacement,0);route_source(NULL,0);
+    assert(foreign_call && !aacp_takeover_request(peer)); // Neither idle event is a takeover.
+    now+=1000;route_source(replacement,2);
+    assert(!foreign_call && aacp_other_host_audio_active() && !aacp_audio_owned());
+    now+=1000;route_source(replacement,0);route_source(NULL,0);
+    assert(!aacp_other_host_audio_active() && aacp_takeover_request(peer));
+
+    fixture();ready();route_devices(true);route_source(replacement,1);
+    route_source(phone,2); // The next caller is still missing from the list.
+    assert(foreign_call && !aacp_takeover_request(peer));
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,list,sizeof(list));
+    route_source(phone,2);
+    assert(foreign_call && !aacp_takeover_request(peer)); // Old music cannot retire the new caller.
+}
+
 static void test_foreign_call_cancels_queued_takeover(void) {
     const uint8_t phone[6]={20,21,22,23,24,25};
     for(unsigned stage=0;stage<=3;++stage) {
@@ -2369,6 +2442,7 @@ static void test_peer_close_finishes_on_failure_timeout_and_replacement(void) {
     drain();control(replacement);assert(aacp_control_ready());
 }
 int main(void) {
+    test_explicit_connect_rearms_exhausted_control_channel();
     fixture();ready();
     const uint8_t update_role_packet[]={4,0,4,0,8,0,2,0,0,0};
     uint8_t update_packet[]={4,0,4,0,0x4f,0,6,0,0,0,0,0,0,1};
@@ -2412,6 +2486,7 @@ int main(void) {
     test_source_none_is_known_without_ownership();
     test_update_protects_named_media_before_first_device_list();
     test_foreign_call_protects_current_peer();
+    test_only_confirmed_replacement_music_retires_departed_caller();
     test_foreign_call_cancels_queued_takeover();
     test_foreign_call_resets_with_control_peer();
     test_cancelled_unowned_request_rejects_late_ownership();
@@ -2451,6 +2526,7 @@ int main(void) {
     test_typed_setting_timeout_reset_and_retry();
     test_settings_invalid_replacement_and_stale_ear_events();
     test_pair_keys_and_receive_buffer_policy();
+    test_game_buffer_rechecks_route_before_send();
     puts("AACP startup, lifecycle and packet validation passed");
     return 0;
 }

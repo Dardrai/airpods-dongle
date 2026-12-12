@@ -83,14 +83,16 @@ static inline void accessory_automation_packet(accessory_automation_t *s, const 
     }
 }
 
-// signal_recent authorizes Pause; source_active is fresh nonzero PCM, not an open USB endpoint.
+// A recent audio session alone cannot prove that the player is still running.
 static inline uint8_t accessory_automation_poll(accessory_automation_t *s, uint32_t now,
     bool signal_recent, bool source_active, uint32_t pause_receipt) {
     uint8_t result=s->cancel ? ACCESSORY_AUTOMATION_CANCEL : ACCESSORY_AUTOMATION_NONE;
     s->cancel=false;
     accessory_automation_duck(s,now);
-    if(s->phase==ACCESSORY_AUTO_PAUSE_SENT && pause_receipt!=s->pause_receipt)
-        s->phase=ACCESSORY_AUTO_PAUSE_DELIVERED;
+    if(s->phase==ACCESSORY_AUTO_PAUSE_SENT) {
+        if(pause_receipt!=s->pause_receipt)s->phase=ACCESSORY_AUTO_PAUSE_DELIVERED;
+        else if(!source_active)accessory_automation_cancel_media(s); // Quiet before delivery is not our pause.
+    }
     if(((s->phase==ACCESSORY_AUTO_PAUSE_SENT || s->phase==ACCESSORY_AUTO_PAUSE_DELIVERED ||
          s->phase==ACCESSORY_AUTO_PLAY_SENT) && (uint32_t)(now-s->pause_since)>=1500u) ||
        (s->phase==ACCESSORY_AUTO_PAUSED && (uint32_t)(now-s->pause_since)>=120000u))
@@ -100,7 +102,7 @@ static inline uint8_t accessory_automation_poll(accessory_automation_t *s, uint3
         s->resume_pending=false;
         if(s->phase==ACCESSORY_AUTO_PLAY_SENT || s->phase==ACCESSORY_AUTO_PLAY_REQUESTED)
             accessory_automation_cancel_media(s);
-        if(s->phase==ACCESSORY_AUTO_IDLE && signal_recent && s->ear_enabled) {
+        if(s->phase==ACCESSORY_AUTO_IDLE && signal_recent && source_active && s->ear_enabled) {
             s->phase=ACCESSORY_AUTO_PAUSE_REQUESTED;
             result|=ACCESSORY_AUTOMATION_PAUSE;
         }

@@ -4,6 +4,8 @@
 
 #include "classic/avdtp_source.h"
 #include "l2cap.h"
+#include "../src/btstack/playback_eld.h"
+#include "../src/btstack/playback_rtp_restart.h"
 
 // Real BTstack headers and functions, with a controllable endpoint/controller.
 #undef log_error
@@ -26,7 +28,7 @@ static uint8_t hci_status;
 static void (*on_handoff)(void);
 
 avdtp_stream_endpoint_t *avdtp_get_stream_endpoint_for_seid(uint16_t id){
-    return present && id == seid ? &endpoint : NULL;
+    return present && id == endpoint.sep.seid ? &endpoint : NULL;
 }
 uint16_t l2cap_get_remote_mtu_for_local_cid(uint16_t cid){
     assert(cid == media_cid);
@@ -66,12 +68,18 @@ uint8_t hci_send_acl_packet_buffer(int size){
 
 #include "rtp_sdk.inc"
 
-void rtp_sdk_test_open(uint16_t next_sequence){
+void rtp_sdk_test_open_channel(uint16_t cid, uint8_t local_seid, uint16_t next_sequence){
     avdtp_reset_stream_endpoint(&endpoint);
+    endpoint.sep.seid = local_seid;
+    endpoint.sep.type = AVDTP_SOURCE;
+    endpoint.sep.media_type = AVDTP_AUDIO;
+    endpoint.sep.capabilities.media_codec.media_codec_type = AVDTP_CODEC_NON_A2DP;
+    endpoint.state = AVDTP_STREAM_ENDPOINT_STREAMING;
     endpoint.sequence_number = next_sequence;
     endpoint.l2cap_media_cid = media_cid;
     endpoint.connection = &connection;
-    connection.avdtp_cid = 1;
+    connection.avdtp_cid = cid;
+    connection.state = AVDTP_SIGNALING_CONNECTION_OPENED;
     channel.local_cid = media_cid;
     channel.remote_cid = 0x60;
     channel.con_handle = 7;
@@ -81,6 +89,18 @@ void rtp_sdk_test_open(uint16_t next_sequence){
     hci_status = ERROR_CODE_SUCCESS;
     on_handoff = NULL;
     sends = releases = last_size = 0;
+}
+
+void rtp_sdk_test_open(uint16_t next_sequence){
+    rtp_sdk_test_open_channel(1, seid, next_sequence);
+}
+
+uint16_t rtp_sdk_test_next_sequence(void){
+    return endpoint.sequence_number;
+}
+
+bool rtp_sdk_test_restart(uint16_t cid, uint8_t local_seid, uint16_t expected_media_cid){
+    return playback_rtp_restart(cid, local_seid, expected_media_cid);
 }
 
 const uint8_t *rtp_sdk_test_last_packet(uint16_t *size){
@@ -101,6 +121,7 @@ static uint16_t packet_sequence(void){ return (uint16_t)((last[2] << 8) | last[3
 
 static void try_reentrant_send(void){
     // HCI already freed its buffer; the same endpoint is still committing this packet.
+    assert(!playback_rtp_restart(1, seid, media_cid));
     assert(!reserved && send_skip(0) == BTSTACK_ACL_BUFFERS_FULL);
     l2cap_reserve_packet_buffer();  // A different protocol now owns it.
 }
@@ -113,7 +134,67 @@ static void reopen_and_send(void){
     assert(send_skip(0) == ERROR_CODE_SUCCESS && packet_sequence() == 0);
 }
 
+static void restart_requires_current_streaming_source(void){
+    rtp_sdk_test_open(42);
+    assert(!playback_rtp_restart(0, seid, media_cid));
+    assert(!playback_rtp_restart(1, 0, media_cid));
+    assert(!playback_rtp_restart(1, seid, 0));
+    assert(!playback_rtp_restart(2, seid, media_cid));
+    assert(!playback_rtp_restart(1, seid + 1, media_cid));
+    assert(!playback_rtp_restart(1, seid, media_cid + 1));
+    present = false;
+    assert(!playback_rtp_restart(1, seid, media_cid));
+    present = true;
+    endpoint.connection = NULL;
+    assert(!playback_rtp_restart(1, seid, media_cid));
+    endpoint.connection = &connection;
+    connection.state = AVDTP_SIGNALING_CONNECTION_IDLE;
+    assert(!playback_rtp_restart(1, seid, media_cid));
+    connection.state = AVDTP_SIGNALING_CONNECTION_OPENED;
+    endpoint.sep.type = AVDTP_SINK;
+    assert(!playback_rtp_restart(1, seid, media_cid));
+    endpoint.sep.type = AVDTP_SOURCE;
+    endpoint.sep.capabilities.media_codec.media_codec_type = AVDTP_CODEC_SBC;
+    assert(!playback_rtp_restart(1, seid, media_cid));
+    endpoint.sep.capabilities.media_codec.media_codec_type = AVDTP_CODEC_NON_A2DP;
+    endpoint.request_can_send_now = true;
+    assert(!playback_rtp_restart(1, seid, media_cid));
+    endpoint.request_can_send_now = false;
+    endpoint.close_stream = 1;
+    assert(!playback_rtp_restart(1, seid, media_cid));
+    endpoint.close_stream = 0;
+    endpoint.state = AVDTP_STREAM_ENDPOINT_OPENED; // Suspend accepted, still waiting for Start.
+    assert(!playback_rtp_restart(1, seid, media_cid));
+    assert(endpoint.sequence_number == 42 && sends == 0 && !reserved);
+}
+
+static void restart_first_au_retries_identically(void){
+    rtp_sdk_test_open(UINT16_MAX);
+    assert(rtp_sdk_test_restart(1, seid, media_cid));
+    assert(endpoint.sequence_number == 1 && sends == 0 && !reserved);
+    uint8_t au[8] = {0, 0, 0, 0, 0x00, 0x68, 0x34, 0x00};
+    uint16_t used = 0;
+    assert(playback_eld_append(au, sizeof(au), &used, 1, 4));
+    hci_status = BTSTACK_ACL_BUFFERS_FULL;
+    assert(avdtp_source_stream_send_media_payload_rtp(1, seid, 0, 0, au, used) == hci_status);
+    assert(endpoint.sequence_number == 1 && sends == 0 && !reserved);
+    uint8_t refused_packet[12 + sizeof(au)];
+    memcpy(refused_packet, acl + 8, sizeof(refused_packet));
+    hci_status = ERROR_CODE_SUCCESS;
+    assert(avdtp_source_stream_send_media_payload_rtp(1, seid, 0, 0, au, used) == ERROR_CODE_SUCCESS);
+    assert(last_size == sizeof(refused_packet) && !memcmp(last, refused_packet, last_size));
+    assert(packet_sequence() == 1 && endpoint.sequence_number == 2 && sends == 1);
+    assert(!memcmp(last + 4, "\x00\x00\x00\x00", 4) && last[12] == 0xb0 && last[13] == 1);
+    used = 0;
+    assert(playback_eld_append(au, sizeof(au), &used, 2, 4));
+    assert(avdtp_source_stream_send_media_payload_rtp(1, seid, 0, 480, au, used) == ERROR_CODE_SUCCESS);
+    assert(packet_sequence() == 2 && endpoint.sequence_number == 3 && sends == 2);
+    assert(!memcmp(last + 4, "\x00\x00\x01\xe0", 4) && last[12] == 0xb0 && last[13] == 2);
+}
+
 int main(void){
+    restart_requires_current_streaming_source();
+    restart_first_au_retries_identically();
     rtp_sdk_test_open(42);
     present = false;
     assert(send_skip(9) == ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER);
@@ -179,6 +260,6 @@ int main(void){
     assert(l2cap_send_prepared(media_cid, 1) == BTSTACK_ACL_BUFFERS_FULL && reserved);
     hci_release_packet_buffer();
     assert(l2cap_send_prepared_owned(media_cid, 1) == BTSTACK_ACL_BUFFERS_FULL && !reserved);
-    puts("Pinned RTP header, retries, buffer ownership and endpoint lifecycle passed");
+    puts("Pinned RTP header, restart, retries, buffer ownership and endpoint lifecycle passed");
     return 0;
 }

@@ -41,10 +41,12 @@ The LED is off while disconnected, solid while connected, and blinks while
 searching for AirPods to pair. Game Mode On gives two brief pulses. Off gives
 three seconds of darkness before the LED returns to its connection indication.
 
-During USB AAC-ELD playback, Game Mode requests a 15 ms receiver target by
-default. The Pico sends audio at its original pitch and uses USB Audio Class 2
-feedback to maintain a separate 20 ms playback reserve.
-[Game Mode and USB feedback](docs/GAME-TRANSITION.md#fixed-pcm-packet-pacing)
+Game Mode asks the AirPods for a **30 ms receiver buffer**. Actual listening
+latency also depends on the host and the Bluetooth link. After a phone handoff
+or a pause that stops Bluetooth audio, the Pico restores normal buffering
+before requesting Game Mode again. USB AAC-ELD keeps the original pitch and
+uses USB feedback to target a separate 20 ms playback reserve.
+[Game Mode and USB feedback](docs/GAME-TRANSITION.md)
 
 **Manual** is the default. Press once or choose **Connect** to request audio.
 The AirPods can also initiate a connection themselves.
@@ -129,6 +131,7 @@ cmake -S . -B build -G Ninja \
   -DAIRPODS_HEAD_TRACKING=ON \
   -DAIRPODS_PIXEL_PACKET_PACING=ON \
   -DAIRPODS_USB_EXPLICIT_FEEDBACK=ON \
+  -DAIRPODS_USB_ELD_RTP_RESTART=ON \
   -DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=ON \
   -DAIRPODS_EXPERIMENTAL_RADIO0076=ON
 cmake --build build --parallel 2

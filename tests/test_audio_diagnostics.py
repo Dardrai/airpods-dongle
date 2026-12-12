@@ -190,6 +190,20 @@ class AudioDiagnosticsTests(unittest.TestCase):
         with self.assertRaises(diagnostics.Unsupported):
             diagnostics._transaction(FakeHid(b'', unsupported=True), bytes((18, 1)))
 
+    def test_trace_distinguishes_zero_receipt_refill_and_new_packet_origin(self):
+        data = bytearray(512)
+        data[:3] = bytes((1, 16, 5))
+        struct.pack_into('<4I', data, 128, 100, 18, 150, 8)
+        struct.pack_into('<4I', data, 144, 200, 19, 150, 0)
+        struct.pack_into('<4I', data, 160, 300, 15, 20000, 38000)
+        struct.pack_into('<4I', data, 176, 400, 17, 19200, 41)
+        struct.pack_into('<4I', data, 192, 500, 16, (1 << 16) | 5328, 2**32-48)
+        write, report, loss, origin, refill = diagnostics.decode_trace(data)['events']
+        self.assertEqual((write['target_ms'], report['pending_target_ms'], report['delay_tenths_ms']), (150, 150, 0))
+        self.assertEqual((loss['kind'], loss['accepted_audio_deficit_us']), ('usb_zero_restore_restart', 20000))
+        self.assertEqual((origin['previous_timestamp'], origin['previous_au']), (19200, 41))
+        self.assertEqual((refill['stop'], refill['goal_frames'], refill['gained_frames']), ('reserve', 5328, -48))
+
     def test_trace_layout_and_bounds(self):
         data = bytearray(512)
         data[:3] = bytes((1, 16, 6))

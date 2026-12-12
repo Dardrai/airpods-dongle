@@ -6,7 +6,7 @@
 
 typedef struct {
     uint32_t last_us, deficit_us, over_budget_since_us;
-    uint32_t generation; // Caller-owned source/encoder generation; reset on change.
+    uint32_t generation, session; // Source epoch and control connection that own this clock.
     bool armed, over_budget;
 } playback_continuity_t;
 
@@ -23,7 +23,8 @@ static inline bool playback_continuity_sent_guarded(playback_continuity_t *state
         state->last_us = now_us;
         return false;
     }
-    uint64_t elapsed = (uint64_t)state->deficit_us + (uint32_t)(now_us - state->last_us);
+    uint32_t previous_us = state->deficit_us;
+    uint64_t elapsed = (uint64_t)previous_us + (uint32_t)(now_us - state->last_us);
     state->last_us = now_us;
     elapsed = elapsed > packet_us ? elapsed - packet_us : 0;
     state->deficit_us = elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
@@ -37,7 +38,11 @@ static inline bool playback_continuity_sent_guarded(playback_continuity_t *state
         state->over_budget = true;
         state->over_budget_since_us = now_us;
     }
-    return (uint32_t)(now_us - state->over_budget_since_us) >= catchup_us;
+    uint32_t over_us = now_us - state->over_budget_since_us;
+    if (over_us < catchup_us) return false;
+    // Only a sender already repaying lost time gets one packet interval
+    // past the original deadline. Never move the deadline on each send.
+    return !catchup_us || state->deficit_us >= previous_us || over_us - catchup_us >= packet_us;
 }
 
 static inline bool playback_continuity_sent(playback_continuity_t *state,

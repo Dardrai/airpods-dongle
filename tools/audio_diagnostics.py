@@ -280,7 +280,9 @@ TRACE_STATS = ('usb_packets', 'usb_frames', 'usb_gap_max_us', 'usb_bad_packets',
 TRACE_EVENTS = {1: 'drop', 2: 'zero_fill', 3: 'timer_late', 4: 'send_wait',
                 5: 'timeline_recovery', 6: 'controller_flush', 7: 'usb_error',
                 8: 'format', 9: 'game', 10: 'airpods_credit_gap', 11: 'usb_eld_gap',
-                12: 'usb_rtp_skip', 13: 'usb_duplex_catchup', 14: 'usb_phase_deficit'}
+                12: 'usb_rtp_skip', 13: 'usb_duplex_catchup', 14: 'usb_phase_deficit',
+                15: 'usb_zero_restore_restart', 16: 'usb_refill', 17: 'usb_rtp_restart',
+                18: 'buffer_write', 19: 'delay_report'}
 
 
 def decode_trace(data):
@@ -323,8 +325,18 @@ def decode_trace(data):
             event.update(skipped_rtp_numbers=a, rtp_timestamp=b)
         elif kind == 13:
             event.update(already_dropped_usb_frames=a, pre_catchup_debt_frames=b)
-        elif kind == 14:
+        elif kind in (14, 15):
             event.update(accepted_audio_deficit_us=a, over_budget_us=b)
+        elif kind == 16:
+            event.update(goal_frames=a & 0xffff, gained_frames=b if b < 2**31 else b - 2**32,
+                         stop={0: 'complete', 1: 'reserve', 2: 'deferred', 3: 'failed',
+                               4: 'cancelled'}.get(a >> 16, 'unknown'))
+        elif kind == 17:
+            event.update(previous_timestamp=a, previous_au=b)
+        elif kind == 18:
+            event.update(target_ms=a, previous_report_revision=b)
+        elif kind == 19:
+            event.update(pending_target_ms=a or None, delay_tenths_ms=b)
         result['events'].append(event)
     return result
 

@@ -6,13 +6,14 @@ set(PICO_BOARD pico2_w CACHE STRING "Board type")
 set(PICOTOOL_FORCE_FETCH_FROM_GIT 1)
 set(PICOTOOL_GIT_BRANCH 2041936441b48a3cc53ae3da9e805229fe8f4e18)
 include(pico_sdk_import.cmake)
-project(airpods_dongle VERSION 0.1.76 LANGUAGES C CXX ASM)
+project(airpods_dongle VERSION 0.1.77 LANGUAGES C CXX ASM)
 option(AIRPODS_USB_FLOAT "Expose float and integer PCM32 USB input alongside S16 compatibility" ON)
 option(AIRPODS_HEAD_TRACKING "Expose the AirPods Pro 3 motion preview over USB HID" OFF)
 option(AIRPODS_MIC_QUEUE_TIMING "Trace compressed microphone queue overruns" OFF)
 option(AIRPODS_PIXEL_PACKET_PACING "Pace USB AAC-ELD transitions using fixed PCM frames" ON)
+option(AIRPODS_USB_ELD_RTP_RESTART "Restart USB AAC-ELD counters after accepted AVDTP Suspend and Start" ON)
 option(AIRPODS_USB_EXPLICIT_FEEDBACK "Use asynchronous UAC2 playback with explicit 48 kHz clock feedback" ON)
-option(AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL "Use the 15 ms Game Mode receiver target with 50 Hz head tracking; OFF selects 60 ms" ON)
+option(AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL "Use the 30 ms Game Mode receiver target with 50 Hz head tracking; OFF selects 60 ms" ON)
 option(AIRPODS_ENABLE_BLUETOOTH_CALLS "Experimental HFP/SCO calls; CYW43 firmware can stall (pico-sdk issue 1461)" OFF)
 option(AIRPODS_EXPERIMENTAL_RADIO0076 "Offline-review .0076 radio preview; not hardware-qualified" OFF)
 set(AACELD_CBR_BANDWIDTH 20000 CACHE STRING "AAC-ELD CBR bandwidth in Hz; 0 uses FDK automatic selection")
@@ -61,7 +62,7 @@ set(source_identity "${CMAKE_CURRENT_BINARY_DIR}/source_identity.c")
 add_custom_target(airpods_source_stamp
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
         --source "${CMAKE_CURRENT_LIST_DIR}" --output "${source_identity}"
-        --game-target "$<IF:$<BOOL:${AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL}>,15,60>"
+        --game-target "$<IF:$<BOOL:${AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL}>,30,60>"
     BYPRODUCTS "${source_identity}"
     VERBATIM)
 add_custom_command(OUTPUT "${codec_fingerprint}"
@@ -173,6 +174,7 @@ target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_lhdc_fingerp
     "-Wl,--undefined=airpods_phone_worker_storage_bytes")
 target_compile_definitions(airpods_dongle PRIVATE
     $<$<BOOL:${AIRPODS_PIXEL_PACKET_PACING}>:AIRPODS_PIXEL_PACKET_PACING=1>
+    $<$<BOOL:${AIRPODS_USB_ELD_RTP_RESTART}>:AIRPODS_USB_ELD_RTP_RESTART=1>
     $<$<BOOL:${AIRPODS_USB_EXPLICIT_FEEDBACK}>:AIRPODS_USB_EXPLICIT_FEEDBACK=1>
     $<$<BOOL:${AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL}>:AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1>
     AIRPODS_DONGLE_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}

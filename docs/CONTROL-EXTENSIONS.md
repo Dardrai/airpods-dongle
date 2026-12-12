@@ -743,6 +743,12 @@ byte 7 equal to 1, status 0, the expected value in bytes 3 and 6, and no
 pending, failure or timeout flag. A status read on an untouched link carries
 no command receipt.
 
+After two seconds without a reply, the timeout and pending flags appear together.
+A late reply can still retire the outstanding command. At 35 seconds without a
+reply the firmware clears pending, reports unknown priority and keeps failure
+and timeout set. The reply has no connection ID, so the firmware leaves this
+optional command unavailable until the controller resets. Audio keeps running.
+
 In version 3, Start and Suspend refer to Bluetooth media-stream transitions.
 A host can keep the stream open while rendering silence. Priority can be
 requested again when eligible playback resumes. There is no trial timer.

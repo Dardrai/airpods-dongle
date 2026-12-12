@@ -44,7 +44,7 @@ if __name__ == "__main__":
     mode.add_argument("--source", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--label", default="FDK")
-    parser.add_argument("--game-target", choices=("15", "60"))
+    parser.add_argument("--game-target", choices=("30", "60"))
     args = parser.parse_args()
     if args.source:
         if not args.game_target:

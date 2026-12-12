@@ -151,8 +151,8 @@ negotiated media MTU. Packets contain at most three access units. The RTP
 timestamp advances by 480 per access unit accepted by the Bluetooth stack, using
 the inherited 48 kHz sample clock. Failed sends retain the packet and timestamp.
 
-Steady USB playback sends one access unit per packet. From 0.1.76, a retained
-15 ms receiver target also limits the USB silence tail and relay handoff to one
+Steady USB playback sends one access unit per packet. A retained low-latency
+target also limits the USB silence tail and relay handoff to one
 unit per packet. Closing the USB playback endpoint does not by itself suspend
 AVDTP or restore the receiver target. The cap therefore remains through a
 pending Game Mode Off request until a fresh report confirms the 150 ms restore.
@@ -169,9 +169,10 @@ Overflow discards old whole stereo frames rather than replaying a stale backlog.
 
 If a prepared packet cannot be sent for 200 ms, the firmware requests transport
 recovery through Suspend. Only a confirmed Suspend permits encoder-history reset,
-followed by Start. RTP numbering, media timestamps
-and the 12-bit Apple access-unit sequence remain continuous on the same media
-channel; a new channel initializes its own counters. A rejected request or
+followed by Start. In 0.1.77, a confirmed USB AAC-ELD Suspend and Start on
+the same media channel reset the RTP sequence and 12-bit Apple access-unit
+number to 1 and the media timestamp to 0. An encoder reset alone preserves
+all three. A new channel initializes its own counters. A rejected request or
 three-second recovery timeout closes the connection. It does not fabricate a
 successful restart.
 
@@ -179,22 +180,23 @@ The SDK patch keeps AACP and signaling non-flushable. When the controller
 supports that distinction, media alone gets a 200 ms automatic flush timeout.
 Controller handling of that timeout still needs a USB Bluetooth capture.
 
-## 0.1.76 low-latency continuity
+## Low-latency continuity
 
-The 15 ms receiver target, 20 ms USB PCM reserve and broader 60 ms transport
+The 30 ms receiver target, 20 ms USB PCM reserve and broader 60 ms transport
 stall tolerance are separate budgets. During steady, owned USB AAC-ELD playback
 with the low target confirmed, the sender now measures elapsed time against the
 audio duration in packets accepted by the Bluetooth stack. Faster submissions
-of retained PCM repay this deficit. If it stays above 15 ms for a further 15 ms
-catch-up opportunity, the sender invokes the existing confirmed Suspend/Start
-recovery. Priming, microphone use and finite target adjustments do not participate
+of retained PCM repay this deficit. After 30 ms above budget, a falling
+deficit gets up to one final 10 ms packet interval to reach the budget.
+Otherwise the sender invokes the existing confirmed Suspend/Start recovery.
+Priming, microphone use and finite target adjustments do not participate
 in this check. A Game Mode Off write does not clear an already-latched recovery
 decision.
 
 This changes neither the 480-frame access-unit duration nor the accepted-packet
 numbering introduced in 0.1.75. Elapsed time does not create RTP skips, and a
 refused send keeps its packet identity. Off still requests 150 ms and performs
-its bounded refill; that target write alone is not a decoder restart.
+its bounded refill. Writing that target does not restart the encoder.
 
 Trace event 14, `usb_phase_deficit`, records the accepted-audio deficit and how
 long it remained over budget. See the [trace layout](docs/AUDIO-CONTINUITY.md#trace-protocol)

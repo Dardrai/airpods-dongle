@@ -44,6 +44,32 @@ static void report(unsigned slot,uint8_t prand,int8_t rssi){
     if(record_count<=slot)record_count=slot+1;
 }
 static uint32_t field(const uint8_t *p,unsigned at){return dongle_u32(p+at);}
+static void check_reads_before_poll(void) {
+    uint8_t out[24];
+    for(unsigned change=0;change<4;++change) {
+        assert(dongle_finder_start(0)==DONGLE_ACCEPTED);
+        report(0,0x5a,-60);dongle_finder_poll();
+        assert(dongle_finder_snapshot(0,out,24)==24 && field(out,8)==1);
+        if(change==0) {
+            now+=LEASE_MS-1;
+            assert(dongle_finder_snapshot(0,out,24)==24 && field(out,8)==1);
+            now+=LEASE_MS-1;
+            assert(!dongle_finder_snapshot(1,out,24)); // A different client cannot renew it.
+            ++now;
+        } else if(change==1)selected_peer[0]++;
+        else if(change==2)key_fixture[0]^=1;
+        else identity=false;
+        assert(dongle_finder_snapshot(0,out,24)==24);
+        assert(!dongle_finder_active() && !(out[1]&0x7f) && out[2]==127 && !field(out,8));
+        if(change==1)selected_peer[0]--;
+        if(change==2)key_fixture[0]^=1;
+        identity=true;
+    }
+    assert(dongle_finder_start(0)==DONGLE_ACCEPTED);
+    now+=LEASE_MS;
+    assert(dongle_finder_start(1)==DONGLE_ACCEPTED);
+    assert(dongle_finder_stop(1)==DONGLE_ACCEPTED);
+}
 int main(void){
     uint8_t out[24];assert(dongle_finder_snapshot(0,out,24)==24 && out[1]==0x80 && out[2]==127);
     identity=false;assert(dongle_finder_start(0)==DONGLE_UNSUPPORTED);identity=true;
@@ -78,8 +104,10 @@ int main(void){
     now=UINT32_MAX-10;assert(dongle_finder_start(0)==1);now=(UINT64_C(1)<<32)+20;dongle_finder_poll();assert(dongle_finder_active());
     report(0,0x5d,-40);dongle_finder_poll();dongle_finder_snapshot(0,out,24);
     assert((out[1]&0x7f)==2 && field(out,4)==0);
-    now+=UINT64_C(1)<<32;dongle_finder_snapshot(0,out,24);dongle_finder_poll();
+    now+=UINT64_C(1)<<32;lease=now-1; // Isolate age saturation from lease expiry.
+    dongle_finder_snapshot(0,out,24);dongle_finder_poll();
     dongle_finder_snapshot(0,out,24);assert((out[1]&0x7f)==3 && field(out,4)==UINT32_MAX-1u);
     dongle_finder_stop(0);for(unsigned i=0;i<16;i++)assert(irk[i]==0);
+    check_reads_before_poll();
     puts("finder: selected IRK, address rotation, two pairs, long gaps, HQ mic pause, cancellation, lease and wrap passed");
 }

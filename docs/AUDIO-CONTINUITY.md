@@ -1,9 +1,84 @@
 # USB audio continuity and float transport
 
-## 0.1.76 low-latency continuity, 10 December 2026
+## USB return and recovery
 
-The follow-up addresses two sender behaviors exposed by the 15 ms receiver
-target. A brief USB pause left AVDTP running but changed the silence tail to
+Version 0.1.77 requests **30 ms** for steady Game Mode. On a phone handoff
+or a Bluetooth restart after a USB pause, the Pico first restores normal
+buffering at **150 ms**. The USB queue still targets 960 frames (20 ms)
+during steady playback. A receiver report describes the delay at the time
+of the reply. It cannot establish when a listener heard the audio.
+
+The Pico now counts accepted audio from the first warm packet through a
+buffer request and its reply. A reply that leaves the clock at 10 ms keeps
+this history. Actual clock adjustments, new USB or encoder generations,
+control session replacement and ownership loss start a new measurement.
+Steady normal playback retains only the last packet as an anchor. A pending
+target cannot trigger the 30 ms guard until it is confirmed.
+
+An unconfirmed 150 ms restore on the returning USB stream can get one more
+write after two seconds. Each write needs its own fresh positive report.
+Missing reports stay distinct from reports valued at zero. If both writes
+received zero and the second timed out, the next steady packet can trigger
+one verified Suspend/Start only if the independent sender deficit is still
+over budget after catch-up. That decision expires 100 ms after the deadline.
+A verified normal target or a new connection re-arms this fallback.
+
+Cold USB startup also gets a single normal recheck. With fixed-pitch
+packet pacing, a first zero received within 500 ms of an actual 150 ms
+write allows one provisional 150 ms refill on a healthy, current USB sender.
+The Bluetooth callback records the zero and leaves the decision to the
+playback loop. It can wait within that same window for the first warm packet
+in the matching encoder and control session. A sender already over budget
+is ineligible. A USB refill keeps the normal timer until a complete packet
+is due, even if the previous encode finishes during this decision.
+A positive report supersedes this work. A
+missing reply, duplicate zero or a zero on the recheck starts no extra
+adjustment. A zero never confirms the target. iOS 26.1's pending-transition
+handler appears to calculate the full shortfall for an explicit zero.
+The scope checks, 500 ms guard and independent recheck are Pico policy.
+
+The same recheck covers the intermediate normal write if the first Game
+Mode request times out after a phone handoff or a retained USB restart.
+A zero on the Game Mode write does not count as a zero on the normal write.
+The returning USB stream rebuilds the measured shortfall
+below 150 ms, even if the first report is already positive. An estimate
+at or above 150 ms requires no drain. The normal refill finishes before
+500 ms of steady playback and the next low target request. Turning Game
+Mode off during this refill cancels the low request and lets the refill
+finish. In a PC test, 13 ms on return and a subsequent 5 ms response to
+Game Mode still sounded distorted. A full normal refill followed by the
+same low target sounded clean. A report alone cannot verify playback.
+
+An earlier PC trial requested 30 ms before the first silent packet.
+On a distorted return the AirPods reported zero, then 13 ms on the 15 ms
+request. Switching to 150 ms on that stream produced a 21 ms report and
+a 129 ms refill that cleared the distortion. In 0.1.77, the Pico requests
+30 ms only after the normal refill and settling period. If the last silent packet
+waits for a send grant, the sender carries at most one packet of timing
+debt into the first music packet. The running USB reserve stays at 20 ms.
+
+On the 15 ms preview with the full refill, one PC pause and four phone
+handoffs recovered automatically. The pause sounded clean. The listener
+heard a brief glitch at the start of PC music after handoffs. The 30 ms
+release target still needs its own listening and latency checks.
+
+USB packets can still arrive while the old sender waits for Suspend.
+On admission of a new sender, reset pending USB loss along with sample
+debt. Keep the retained onset, cumulative drop counts and normal detection
+of new losses. A duplicate Start acknowledgement cannot retire new loss.
+
+Version 0.1.77 enables `AIRPODS_USB_ELD_RTP_RESTART` by default. A confirmed
+AVDTP Suspend followed by Start on the retained USB AAC-ELD channel starts
+RTP and Apple unit numbering at 1 with a fresh sample origin of 0.
+A player pause that leaves Bluetooth streaming, a USB
+endpoint edge alone, and an encoder reset alone all preserve numbering.
+The host tests check both arrangements against the pinned Bluetooth stack.
+The tests cannot predict how the AirPods will render either sequence.
+
+## Low-latency continuity
+
+The 0.1.76 preview addressed two sender behaviors exposed by the 15 ms
+receiver target. A brief USB pause left AVDTP running but changed the silence tail to
 two 10 ms access units per packet. Separately, repeated 12 ms submissions of
 10 ms audio could accumulate a delivery deficit without crossing the existing
 60 ms transport stall threshold. Turning Game Mode Off changed buffering but
@@ -11,7 +86,7 @@ did not establish a fresh decoder boundary. The reported stretched or repeated
 audio is a hardware observation; its exact receiver-side mechanism is not
 established by these software regressions.
 
-The sender now keeps one 480-frame access unit per packet while the 15 ms
+The sender keeps one 480-frame access unit per packet while the low
 target may still be active, including USB closure and relay handoff. Requesting
 Off or sending the 150 ms command does not immediately lift that cap: a fresh
 restore report must retire the low target first. The ordinary USB reserve stays
@@ -20,22 +95,25 @@ at 20 ms, and the broader transport recovery budget stays at 60 ms.
 During steady, owned USB playback with the low target confirmed, elapsed time
 between accepted packets accumulates against the audio duration actually
 submitted. Retained PCM sent faster than real time repays the deficit. The
-firmware allows a deficit above 15 ms another 15 ms to catch up; if it remains
-over budget, it invokes the existing confirmed Suspend/Start recovery. The
-check excludes priming, microphone use and finite target adjustments. Turning
+0.1.77 firmware allows a deficit above 30 ms another 30 ms to catch up. If the
+deficit is still falling at that deadline, the sender allows up to one more
+10 ms packet interval. This deadline stays fixed. A flat or growing deficit
+after the initial window, or a deficit still above budget at 40 ms, triggers
+the existing confirmed Suspend/Start recovery. The check excludes priming,
+microphone use and finite target adjustments. Turning
 Game Mode Off does not erase an already-latched recovery decision. A target
 change and its bounded refill are distinct from a confirmed transport restart.
 
 No inferred RTP skips are introduced. Accepted packets and Apple access units
 retain their normal numbering, refused sends retain their identity, and media
 timestamps survive encoder resets on the same media channel. Host regressions
-cover the actual 15 ms, fixed-PCM and explicit-USB-feedback configuration, with
+cover the 30 ms target, fixed-PCM pacing, explicit USB feedback,
 short-jitter catch-up and 60/150 ms receiver controls. The pinned SDK tests also
 exercise serialized RTP headers through the new pause and timing cases.
 
 See the [0.1.76 investigation](archive/2026-12-10-low-latency-continuity.md) for
 the failing-before evidence and validation details, and
-[AAC-ELD protocol notes](../aac-eld-apple.md#0176-low-latency-continuity) for the
+[AAC-ELD protocol notes](../aac-eld-apple.md#low-latency-continuity) for the
 wire continuity contract. Hardware acceptance remains open: Bluetooth stack
 acceptance and successful restart signaling do not prove radio delivery,
 receiver buffer occupancy or audible recovery.
@@ -356,7 +434,7 @@ modulo u32. History retains its chronological order across serial wrap. No audio
 payloads, Bluetooth keys or personal profiles are exported.
 
 From 0.1.76, event 14 (`usb_phase_deficit`) records a persistent accepted-send
-deficit during confirmed 15 ms USB playback. It is emitted when the deficit
+deficit during confirmed USB Game Mode playback. It is emitted when the deficit
 stays over the receiver budget through the catch-up opportunity and marks the
 stream for transport recovery. Its timestamp is the accepted submission that
 made that decision. The collector retains the raw `a` and `b` fields and adds:
@@ -364,13 +442,23 @@ made that decision. The collector retains the raw `a` and `b` fields and adds:
 | Raw field | Decoded field | Meaning |
 | --- | --- | --- |
 | `a` | `accepted_audio_deficit_us` | Accumulated elapsed time minus accepted audio duration, after crediting catch-up submissions, in microseconds. |
-| `b` | `over_budget_us` | Elapsed microseconds since that deficit first exceeded 15 ms without subsequently returning within budget. |
+| `b` | `over_budget_us` | Time in microseconds that this deficit has continuously exceeded the receiver budget (30 ms in 0.1.77, 15 ms in the earlier preview). |
 
 The event uses the existing 16-byte event record. Feature 11 remains version 1
 and exactly 512 bytes, with the same statistics, paging and sticky USB recovery
 decision layout. The later recovery decision can record its existing
 `stale_send` reason; event 14 distinguishes cumulative phase loss from a single
 long submit gap. Neither event field measures actual AirPods buffer occupancy.
+
+Version 0.1.77 adds these events to the same ring.
+
+| Event | Meaning |
+| --- | --- |
+| 15, `usb_zero_restore_restart` | Same fields as 14, with two explicit zero reports and an expired restore. |
+| 16, `usb_refill` | Requested frames, signed frames submitted ahead of elapsed time and completion, reserve stop, deferral or failure. |
+| 17, `usb_rtp_restart` | Previous sample timestamp and next unsent Apple unit at a fresh numbering boundary. |
+| 18, `buffer_write` | Sent target in ms and preceding report revision. |
+| 19, `delay_report` | Pending target if any and reported delay in tenths of a millisecond. Timing associates a reply with a write. The report carries no transaction ID. |
 
 ### Single late USB packet
 
@@ -427,6 +515,8 @@ source delay alone does not skip packet numbers. Apple audio-unit counters
 remain consecutive and media timestamps advance by the encoded sample count.
 A refused packet retains its number for retry. These counters continue across
 an encoder reset on the same media channel and start over on a new channel.
+In 0.1.77, a confirmed USB AAC-ELD Suspend/Start pair also starts fresh
+numbering on a retained channel. See [USB return and recovery](#usb-return-and-recovery).
 
 The former gap heuristic used elapsed preparation time and the recorded source
 debt to infer a missing unit. Rejecting gaps with a whole source unit still
@@ -520,14 +610,15 @@ playback; Symfonium USB exclusive. Confirm the actual selected alternative on
 each path; Symfonium float support is not assumed. Compare Game Mode and scanning
 separately if faults persist with clean source counters.
 
-Also verify live Game Mode switching, approximately 60 ms latency, stems, cold
+Also verify live Game Mode switching, measured end-to-end latency, stems, cold
 USB startup, case-return reconnect and microphone coexistence with companion
 apps closed. Inspect complete unit time, USB service timing and the linked
 memory receipt before another listening trial. Preserve the rollback and pairing.
 Restore the previous NTPods processes after standalone testing is finished.
 
 
-A media submission gap longer than the selected 60/150 ms receiver window also
+A media submission gap longer than the transport budget (60 ms in Game Mode,
+150 ms with normal buffering) also
 requests confirmed recovery from the main loop. Successful submission alone is
 not enough to classify a stream as healthy after a long outage. The check is
 inactive for startup/pause gaps because the send-history boundary resets with
