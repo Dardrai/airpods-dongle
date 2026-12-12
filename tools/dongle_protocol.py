@@ -145,6 +145,7 @@ FEATURES = {
     'airpods_update_transport': 26,
     'restart_audio': 27,
     'read_battery_state': 28,
+    'game_buffer': 29,
 }
 SETTINGS_LEASE_ACTIONS = {'acquire': 0, 'renew': 1, 'release': 2}
 RECONNECT_POLICIES = {'manual': 0, 'automatic': 1}
@@ -271,6 +272,16 @@ LAYOUTS = {
         'groups': {'action': {'acquire': 0, 'renew': 1, 'release': 2, 'set_level': 3}},
         'flag_groups': (),
         'constants': {'lease_milliseconds': 5000},
+    },
+    'game_buffer': {
+        'size': 2,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'target': (1, 1)},
+        'signed': (),
+        'groups': {'target': {'ms_15': 15, 'ms_30': 30, 'ms_60': 60}},
+        'flag_groups': (),
+        'constants': {},
     },
     'firmware_version': {
         'size': 6,

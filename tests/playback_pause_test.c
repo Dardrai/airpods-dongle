@@ -46,10 +46,10 @@ static void pause_fixture(void) {
     playback_idle_phase = PLAYBACK_RUNNING;
     playback_game = (playback_game_t) {
         .requested = true, .changed = true, .low_sent = true,
-        .low_latency_confirmed = true, .target = PLAYBACK_GAME_TARGET_MS,
+        .low_latency_confirmed = true, .target = PLAYBACK_GAME_DEFAULT_MS,
         .phase = GAME_CONFIRMED,
     };
-    receiver_buffer_ms = PLAYBACK_GAME_TARGET_MS;
+    receiver_buffer_ms = PLAYBACK_GAME_DEFAULT_MS;
     memset(&playback_pcm, 0, sizeof(playback_pcm));
     memset(&playback_trace, 0, sizeof(playback_trace));
     assert(playback_pcm_reset(&playback_pcm, audio_slot_capacity(), false));
@@ -86,7 +86,7 @@ static void pause_run_until(uint32_t end) {
 }
 
 static void print_packet_schedule(unsigned from, const char *phase) {
-    fprintf(stderr, "%s target=%u ms:", phase, PLAYBACK_GAME_TARGET_MS);
+    fprintf(stderr, "%s target=%u ms:", phase, PLAYBACK_GAME_DEFAULT_MS);
     for (unsigned i = from; i < packet_count; ++i)
         fprintf(stderr, " %ums/%uAU", packets[i].ms, packets[i].frames / 480u);
     fputc('\n', stderr);
@@ -104,7 +104,7 @@ static void short_usb_pause_respects_the_live_receiver_target(void) {
     set_usb_streaming(false);
     assert(media_tracker.streaming && is_streaming && !playback_pcm.used);
     assert(playback_pcm.primed_on_wire && !playback_pcm.priming);
-    assert(playback_game.target == PLAYBACK_GAME_TARGET_MS && playback_game.low_sent);
+    assert(playback_game.target == PLAYBACK_GAME_DEFAULT_MS && playback_game.low_sent);
     pause_run_until(300); // No one-second idle Suspend has been requested yet.
     unsigned after_pause = packet_count;
     print_packet_schedule(before_pause, "USB closed");
@@ -122,7 +122,7 @@ static void short_usb_pause_respects_the_live_receiver_target(void) {
     // The low-latency stream must keep its 10 ms cadence through the idle tail.
     for (unsigned i = before_pause; i < after_pause; ++i) {
         assert(packets[i].input == 0);
-        unsigned max_ms = PLAYBACK_GAME_TARGET_MS == 30u ? 10u : PLAYBACK_GAME_TARGET_MS;
+        unsigned max_ms = PLAYBACK_GAME_STEADY_PACING ? 10u : PLAYBACK_GAME_DEFAULT_MS;
         assert(packets[i].frames <= max_ms * 48u);
         assert(packets[i].ms - packets[i - 1].ms <= max_ms);
     }
@@ -173,18 +173,18 @@ static void low_target_receipts_keep_usb_idle_and_relay_packet_cadence(void) {
                 playback_game_queued(&playback_game, 150, now, 0);
                 playback_game_observe_send(&playback_game, now, 1, 150, 0);
             }
-            assert(!playback_game_step(&playback_game, true, true, true, now, true));
+            assert(!playback_game_step(&playback_game, true, true, true, now, true,PLAYBACK_GAME_DEFAULT_MS));
             assert(!playback_game.changed && !playback_game.low_sent && playback_game.target == 150);
             receiver_buffer_ms = 150;
             if (state == LATE_LOW) {
                 // dongle_playback_receive_buffer_sent records any actual low write,
                 // including a queued low receipt that arrives after Off supersedes it.
                 playback_game.low_sent = true;
-                receiver_buffer_ms = PLAYBACK_GAME_TARGET_MS;
+                receiver_buffer_ms = PLAYBACK_GAME_DEFAULT_MS;
             }
         } else if (state == LOW_QUEUED) {
             playback_game = (playback_game_t) {.requested = true};
-            playback_game_queued(&playback_game, PLAYBACK_GAME_TARGET_MS, now, 0);
+            playback_game_queued(&playback_game, PLAYBACK_GAME_DEFAULT_MS, now, 0);
             receiver_buffer_ms = 150;
             assert(!playback_game.low_sent && playback_game.changed && playback_game.waiting_tx);
         }
@@ -193,7 +193,7 @@ static void low_target_receipts_keep_usb_idle_and_relay_packet_cadence(void) {
         pause_run_until(120);
         assert(packet_count && !suspend_recovery_pending && !encoder_resets && media_tracker.streaming);
         assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows);
-        bool low_cap = PLAYBACK_GAME_TARGET_MS == 30u && state != NORMAL_CONFIRMED;
+        bool low_cap = PLAYBACK_GAME_STEADY_PACING && state != NORMAL_CONFIRMED;
         unsigned expected_frames = low_cap || route == USB_ACTIVE ? 480 :
             route == PHONE_RELAY ? 960 :
             (state == LOW_CONFIRMED || state == OFF_REQUESTED || state == LOW_QUEUED) ? 960 : 1440;
@@ -216,7 +216,7 @@ static void delayed_send(unsigned spacing_ms) {
 }
 
 static void usb_generation_change_starts_a_fresh_continuity_measurement(void) {
-    if (PLAYBACK_GAME_TARGET_MS != 30u) return;
+    if (!PLAYBACK_GAME_STEADY_PACING) return;
     pause_fixture();
     pause_run_until(100);
     for (unsigned i = 0; i < 16; ++i) delayed_send(12);
@@ -234,7 +234,7 @@ static void usb_generation_change_starts_a_fresh_continuity_measurement(void) {
 }
 
 static void game_mode_off_preserves_a_latched_recovery(void) {
-    if (PLAYBACK_GAME_TARGET_MS != 30u) return;
+    if (!PLAYBACK_GAME_STEADY_PACING) return;
     pause_fixture();
     pause_run_until(100);
     for (unsigned i = 0; i < 19; ++i) delayed_send(12);

@@ -4,9 +4,11 @@
 #include "btstack_tlv.h"
 #include "hardware/flash.h"
 #include "slot_storage.h"
+#include "btstack/playback_game_target.h"
 
 #define SLOT_TAG 0x4150534cu // APSL; distinct from BTstack's bond tags.
 #define RECONNECT_TAG 0x41505243u // APRC; independent of pairing records.
+#define GAME_BUFFER_TAG 0x41504742u // APGB
 #define LEGACY_PAGE (PICO_FLASH_SIZE_BYTES - 2u * FLASH_SECTOR_SIZE - FLASH_PAGE_SIZE)
 
 typedef struct {
@@ -76,33 +78,59 @@ void read_slot2_mac(uint8_t mac[MAC_LEN]) { read_mac(1, mac); }
 bool write_slot1_mac(const uint8_t mac[MAC_LEN]) { return write_field(offsetof(slot_record_t, mac[0]), mac, MAC_LEN); }
 bool write_slot2_mac(const uint8_t mac[MAC_LEN]) { return write_field(offsetof(slot_record_t, mac[1]), mac, MAC_LEN); }
 
-bool read_reconnect_policy(bool *automatic) {
+static bool preference_valid(uint32_t tag, uint8_t value) {
+    if (tag == RECONNECT_TAG) return value <= 1;
+    return tag == GAME_BUFFER_TAG && playback_game_low_target(value);
+}
+
+static bool read_preference(uint32_t tag, uint8_t *value, bool allow_missing) {
     const btstack_tlv_t *tlv;
     void *context;
-    if (!automatic) return false;
-    *automatic = false;
+    if (!value) return false;
+    *value = tag == GAME_BUFFER_TAG ? PLAYBACK_GAME_DEFAULT_MS : 0;
     btstack_tlv_get_instance(&tlv, &context);
     if (!tlv) return false;
-    int length = tlv->get_tag(context, RECONNECT_TAG, NULL, 0);
-    if (!length) return true;
+    int length = tlv->get_tag(context, tag, NULL, 0);
+    if (!length) return allow_missing;
     uint8_t record[2];
     if (length != sizeof(record) ||
-        tlv->get_tag(context, RECONNECT_TAG, record, sizeof(record)) != sizeof(record) ||
-        record[0] != 1 || record[1] > 1) return false;
-    *automatic = record[1] != 0;
+        tlv->get_tag(context, tag, record, sizeof(record)) != sizeof(record) ||
+        record[0] != 1 || !preference_valid(tag, record[1])) return false;
+    *value = record[1];
     return true;
 }
 
-bool write_reconnect_policy(bool automatic) {
-    bool current;
+static bool write_preference(uint32_t tag, uint8_t value) {
+    uint8_t current;
     // Validate first so a newer format survives a firmware downgrade.
-    if (!read_reconnect_policy(&current)) return false;
-    if (current == automatic) return true;
+    if (!preference_valid(tag, value) || !read_preference(tag, &current, true)) return false;
+    if (current == value) return true;
     const btstack_tlv_t *tlv;
     void *context;
     btstack_tlv_get_instance(&tlv, &context);
     if (!tlv) return false;
-    uint8_t record[2] = {1, automatic ? 1 : 0};
-    if (tlv->store_tag(context, RECONNECT_TAG, record, sizeof(record)) != 0) return false;
-    return read_reconnect_policy(&current) && current == automatic;
+    const uint8_t record[2] = {1, value};
+    if (tlv->store_tag(context, tag, record, sizeof(record)) != 0) return false;
+    // Missing data cannot confirm a write, even when restoring the default.
+    return read_preference(tag, &current, false) && current == value;
+}
+
+bool read_reconnect_policy(bool *automatic) {
+    if (!automatic) return false;
+    uint8_t current;
+    bool ok = read_preference(RECONNECT_TAG, &current, true);
+    *automatic = current != 0;
+    return ok;
+}
+
+bool write_reconnect_policy(bool automatic) {
+    return write_preference(RECONNECT_TAG, automatic);
+}
+
+bool read_game_buffer_ms(uint8_t *milliseconds) {
+    return read_preference(GAME_BUFFER_TAG, milliseconds, true);
+}
+
+bool write_game_buffer_ms(uint8_t milliseconds) {
+    return write_preference(GAME_BUFFER_TAG, milliseconds);
 }

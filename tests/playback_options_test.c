@@ -7,7 +7,7 @@
 static uint16_t step_with_report(playback_game_t *s, bool available, bool eligible, bool active,
                                  uint32_t now, uint32_t revision, uint16_t delay) {
     bool fresh=available && playback_game_fresh_report(s,revision,delay,now);
-    return playback_game_step(s,available,eligible,active,now,fresh);
+    return playback_game_step(s,available,eligible,active,now,fresh,PLAYBACK_GAME_DEFAULT_MS);
 }
 
 static void test_profiles(void) {
@@ -98,7 +98,7 @@ static void test_eld_wire_ceiling_and_received_configuration(void) {
     assert(playback_eld_au_ceiling(220000,false)*800u<=playback_eld_bitrate(out));
 }
 static void test_game_confirmation_and_restore(void) {
-    const uint16_t target = PLAYBACK_GAME_TARGET_MS;
+    const uint16_t target = PLAYBACK_GAME_DEFAULT_MS;
     playback_game_t s={0}; playback_game_request(&s,true);
     assert(!step_with_report(&s,true,true,true,100,10,1500));
     assert(!step_with_report(&s,true,true,true,599,10,1500));
@@ -122,11 +122,12 @@ static void test_game_confirmation_and_restore(void) {
     assert(step_with_report(&s,true,true,true,1302,14,600)==150);
 }
 static void test_game_packet_timing(void) {
-    const uint16_t target = PLAYBACK_GAME_TARGET_MS;
+    const uint16_t target = PLAYBACK_GAME_DEFAULT_MS;
     playback_adjust_t a = {0};
     playback_adjust_request(&a, 1520, target); // Pixel177's fresh 152 ms On report.
 #if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
-    assert(target == 30 && !playback_adjust_busy(&a) && !a.failed && !a.goal_frames);
+    assert(target == 60u && !playback_adjust_busy(&a) && !a.failed && !a.goal_frames);
+    assert(PLAYBACK_GAME_DEFICIT_MS == 30);
     assert(playback_adjust_interval(&a) == 10);
 #else
     assert(target == 60 && a.pending && a.interval == 11 && a.goal_frames == 82u * 48u);
@@ -172,7 +173,7 @@ static void test_normal_boot_preparation(void) {
     playback_game_request(&s,true);
     assert(s.requested && step_with_report(&s,true,true,true,2002,0,1500)==150);
     playback_game_queued(&s,150,2002,1);playback_game_observe_send(&s,2003,2,150,0);
-    assert(step_with_report(&s,true,true,true,2004,1,1500)==PLAYBACK_GAME_TARGET_MS && !s.changed && s.requested);
+    assert(step_with_report(&s,true,true,true,2004,1,1500)==PLAYBACK_GAME_DEFAULT_MS && !s.changed && s.requested);
 }
 static void test_catalog_preflight(void) {
     playback_options_t automatic={0,0,0}, aac={2,0,220000}, eld={3,1,174000};
@@ -199,7 +200,7 @@ static void test_catalog_preflight(void) {
     assert(playback_options_aac_supported(aac,0x20,8,4,96000));
 }
 static void test_game_faults_wrap_and_session_loss(void) {
-    const uint16_t target = PLAYBACK_GAME_TARGET_MS;
+    const uint16_t target = PLAYBACK_GAME_DEFAULT_MS;
     playback_game_t s={0}; playback_game_request(&s,true);
     assert(!step_with_report(&s,true,false,true,0,0,UINT16_MAX) && s.phase==GAME_UNSUPPORTED);
     playback_game_queued(&s,target,UINT32_MAX-999,UINT32_MAX);
@@ -255,6 +256,7 @@ static void test_game_report_clock_work_budget(void) {
     const uint16_t bounded_targets[] = {60,150};
     for (unsigned i=0;i<sizeof(bounded_targets)/sizeof(*bounded_targets);++i) {
         uint16_t target=bounded_targets[i],limit=(target+500u)*10u;
+        if (PLAYBACK_GAME_STEADY_PACING && playback_game_low_target(target)) continue;
         playback_game_t game={.waiting_report=true,.target=target,.sent_since=100,.report_revision=7};
         assert(playback_game_fresh_report(&game,8,limit,101));
         assert(!playback_game_fresh_report(&game,8,limit+1u,101));
@@ -269,8 +271,8 @@ static void test_game_report_clock_work_budget(void) {
     for (unsigned i=0;i<sizeof(high_reports)/sizeof(*high_reports);++i) {
         uint16_t report=high_reports[i];
         playback_game_t game={.requested=true};
-        playback_game_queued(&game,PLAYBACK_GAME_TARGET_MS,100,7);
-        playback_game_observe_send(&game,101,8,PLAYBACK_GAME_TARGET_MS,10);
+        playback_game_queued(&game,PLAYBACK_GAME_DEFAULT_MS,100,7);
+        playback_game_observe_send(&game,101,8,PLAYBACK_GAME_DEFAULT_MS,10);
         assert(!playback_game_fresh_report(&game,10,report,102)); // Cached serial.
         assert(!playback_game_fresh_report(&game,11,report,100)); // Before the write.
         assert(!playback_game_fresh_report(&game,11,report,2101)); // Expired receipt.
@@ -279,10 +281,10 @@ static void test_game_report_clock_work_budget(void) {
         bool fresh=playback_game_fresh_report(&game,11,report,102);
         assert(fresh);
         playback_adjust_t adjust={0};
-        playback_adjust_request(&adjust,report,PLAYBACK_GAME_TARGET_MS);
+        playback_adjust_request(&adjust,report,PLAYBACK_GAME_DEFAULT_MS);
         assert(!playback_adjust_busy(&adjust) && !adjust.failed && !adjust.goal_frames);
         assert(playback_adjust_interval(&adjust)==10);
-        assert(!playback_game_step(&game,true,true,true,102,fresh));
+        assert(!playback_game_step(&game,true,true,true,102,fresh,PLAYBACK_GAME_DEFAULT_MS));
         assert(game.phase==GAME_CONFIRMED && !game.failed && !game.waiting_report);
     }
 #endif
@@ -290,30 +292,30 @@ static void test_game_report_clock_work_budget(void) {
 int main(void) {
     // Off shares the same uncertain receiver state as a reconnect until a fresh 150 ms receipt.
     playback_game_t off={.requested=true};
-    playback_game_queued(&off,PLAYBACK_GAME_TARGET_MS,1,1);
-    playback_game_observe_send(&off,2,2,PLAYBACK_GAME_TARGET_MS,10);
-    assert(!playback_game_step(&off,true,true,true,3,true));
+    playback_game_queued(&off,PLAYBACK_GAME_DEFAULT_MS,1,1);
+    playback_game_observe_send(&off,2,2,PLAYBACK_GAME_DEFAULT_MS,10);
+    assert(!playback_game_step(&off,true,true,true,3,true,PLAYBACK_GAME_DEFAULT_MS));
     playback_game_request(&off,false);
-    assert(playback_game_step(&off,true,true,true,4,false)==150);
+    assert(playback_game_step(&off,true,true,true,4,false,PLAYBACK_GAME_DEFAULT_MS)==150);
     playback_game_queued(&off,150,4,2);
     assert(!off.repairing_receiver && playback_game_transport_budget_ms(&off)==PLAYBACK_GAME_TRANSPORT_BUDGET_MS);
     playback_game_observe_send(&off,5,3,150,11);
     assert(playback_game_transport_budget_ms(&off)==PLAYBACK_GAME_TRANSPORT_BUDGET_MS);
-    assert(!playback_game_step(&off,true,true,true,2005,false) && off.restore_failed);
+    assert(!playback_game_step(&off,true,true,true,2005,false,PLAYBACK_GAME_DEFAULT_MS) && off.restore_failed);
     assert(playback_game_transport_budget_ms(&off)==PLAYBACK_GAME_TRANSPORT_BUDGET_MS);
     playback_game_request(&off,false);
-    assert(playback_game_step(&off,true,true,true,2006,false)==150);
+    assert(playback_game_step(&off,true,true,true,2006,false,PLAYBACK_GAME_DEFAULT_MS)==150);
     playback_game_queued(&off,150,2006,3);
     playback_game_observe_send(&off,2007,4,150,11);
     assert(step_with_report(&off,true,true,true,2008,12,1200)==0);
     assert(playback_game_transport_budget_ms(&off)==150u);
     // A queued, unsent command cannot leave the receiver in low latency.
     playback_game_t s={.requested=true};
-    playback_game_queued(&s,PLAYBACK_GAME_TARGET_MS,0,9);
+    playback_game_queued(&s,PLAYBACK_GAME_DEFAULT_MS,0,9);
     playback_game_session_lost(&s);
     assert(!s.changed && !s.repairing_receiver && s.phase==GAME_PENDING);
-    playback_game_queued(&s,PLAYBACK_GAME_TARGET_MS,1,9);
-    playback_game_observe_send(&s,2,10,PLAYBACK_GAME_TARGET_MS,30);
+    playback_game_queued(&s,PLAYBACK_GAME_DEFAULT_MS,1,9);
+    playback_game_observe_send(&s,2,10,PLAYBACK_GAME_DEFAULT_MS,30);
     playback_game_session_lost(&s);
     assert(s.low_sent && s.repairing_receiver && s.changed);
     assert(playback_game_transport_budget_ms(&s)==PLAYBACK_GAME_TRANSPORT_BUDGET_MS);
@@ -326,7 +328,7 @@ int main(void) {
     assert(!playback_game_fresh_report(&s,32,6501,100));
     assert(!playback_game_fresh_report(&s,32,1100,1600));
     bool fresh=playback_game_fresh_report(&s,32,1100,1599);
-    assert(fresh && !playback_game_step(&s,true,true,true,2500,fresh));
+    assert(fresh && !playback_game_step(&s,true,true,true,2500,fresh,PLAYBACK_GAME_DEFAULT_MS));
     assert(!s.low_sent && !s.repairing_receiver && !s.changed && s.requested);
     assert(playback_game_transport_budget_ms(&s)==150);
     test_game_packet_timing();

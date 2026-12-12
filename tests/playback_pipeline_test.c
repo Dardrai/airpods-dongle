@@ -1078,7 +1078,7 @@ static void usb_normal_burst_stays_bounded(void) {
         media_last_sent_us=time_us_32()-(fault==EXPIRED?80000u:55000u);
         if (fault==NO_SEND_CREDIT) media_tracker.usb_trim_credit=0;
         if (fault==OWNER_CHANGED) audio_owned=false;
-        if (fault==LOW_BUFFER) receiver_buffer_ms=PLAYBACK_GAME_TARGET_MS;
+        if (fault==LOW_BUFFER) receiver_buffer_ms=PLAYBACK_GAME_DEFAULT_MS;
         if (fault==TRANSITION) playback_game.waiting_report=true;
         unsigned cap=fault==REAL_OVERFLOW?4800:4320;
         for (unsigned left=cap+6-playback_pcm.used; left;) {

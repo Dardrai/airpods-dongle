@@ -41,8 +41,13 @@ The LED is off while disconnected, solid while connected, and blinks while
 searching for AirPods to pair. Game Mode On gives two brief pulses. Off gives
 three seconds of darkness before the LED returns to its connection indication.
 
-Game Mode asks the AirPods for a **30 ms receiver buffer**. Actual listening
-latency also depends on the host and the Bluetooth link. After a phone handoff
+Game Mode defaults to a **60 ms receiver buffer**. To see the saved target,
+run `python tools/airpods.py get game-buffer`. Pause playback and microphone
+use, then run `python tools/airpods.py set game-buffer 30` to try a shorter
+buffer. Choose **15**, **30** or **60** ms. The dongle remembers your choice
+across reboots. [CLI instructions](docs/CLI.md#game-mode-receiver-buffer)
+
+Actual listening latency also depends on the host and the Bluetooth link. After a phone handoff
 or a pause that stops Bluetooth audio, the Pico restores normal buffering
 before requesting Game Mode again. USB AAC-ELD keeps the original pitch and
 uses USB feedback to target a separate 20 ms playback reserve.

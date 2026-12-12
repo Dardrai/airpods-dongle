@@ -62,6 +62,15 @@ request, staged and committed exactly like ATT/AACP requests. Its first byte is:
 | 23: reconnect policy | query: none; set: mode u8 (0 Manual, 1 Automatic) | version u8=1, effective mode u8 |
 | 24: firmware version | none | version u8=1, major u8, minor u8, patch u16 little-endian, variant u8 (0 standard, 1 experimental radio0076) |
 | 28: battery state | none | 44-byte version-1 AACP battery snapshot; accepted control session required |
+| 29: Game Mode receiver buffer | omit target to read, or supply target in ms as u8 | USB only, version u8=1 and saved target u8 |
+
+Use `[29]` to query the preference and `[29, ms]` to save 15, 30 or 60 ms
+while playback and capture are idle. A new dongle defaults to 60 ms.
+An active stream (even silent USB audio), a connection change or a settings
+lease can block a write. Read back the selection after saving. This preference
+applies to the next Game Mode entry on either source. Feature 4 still controls
+the switch and feature 9 reports its progress. Older firmware may support
+those two features without supporting feature 29.
 
 Feature 24 reports the running firmware's project version, so a host can tell whether a
 newer release exists without entering BOOTSEL. It is read-only, allowed for every client
@@ -240,9 +249,9 @@ controller-confirmed packet-type mask. It no longer adds the former `0x2204`
 Status/Packet Type Changed admission remain; an unknown or failed baseline is
 not reported as confirmed. Toggling Game Mode does not issue another packet-type
 command. Existing restoration debt keeps the same owner/epoch, command-credit,
-timeout, late-reply and disconnect fences. Receiver buffer targets stay at 60 ms
-for Game Mode and 150 ms for normal mode. Direct USB playback briefly changes
-speed while adjusting the receiver buffer. See [USB Game Mode transitions](GAME-TRANSITION.md).
+timeout, late-reply and disconnect fences. The receiver target defaults to
+60 ms for Game Mode and stays at 150 ms for normal mode. Fixed-PCM USB playback
+keeps its pitch during refills. See [USB Game Mode transitions](GAME-TRANSITION.md).
 
 The override expires after 120 seconds, including across timer wrap. Repeated
 enable requests and playback polling do not renew it. Disable, selected-peer or
@@ -469,16 +478,14 @@ negotiated AAC-ELD and that endpoint's advertised delay-reporting support.
 The AAC-ELD Set Configuration also selects the delay-reporting service category;
 advertising support alone does not enable reports. Reports must match both the
 active connection ID and local stream endpoint.
-Firmware requests the reviewed 60 ms receive buffer with AACP control `0B`
-after 500 ms of stereo readiness. Firmware 0.1.16 can enter or leave Game Mode
-during USB playback. A fresh report selects a finite interval change: 1.1 when
-the delay exceeds the target, or 0.9 when below. The absolute difference is the
-drift goal, minus 10 ms of headroom on entry when the difference exceeds 10 ms.
-The adjustment begins between complete media packets. USB PCM is resampled at
-the matching ratio so fixed-rate ingress does not become a new latency backlog.
-Successful media sends measure drift against nominal elapsed frames; reaching
-the goal returns pacing to normal. After an automatic multipoint return, a fresh
-60 ms receipt can report less than 60 ms already buffered. If the USB stream
+Firmware requests the selected receiver buffer with AACP control `0B`
+after 500 ms of stereo readiness. The standard USB sender keeps its 10 ms
+cadence above target. Below target, it can send packets at 9 ms intervals
+to refill the receiver. On Game Mode entry it allows 10 ms of headroom
+when the difference exceeds 10 ms. The adjustment begins between complete
+media packets. Successful sends measure drift against nominal elapsed frames.
+Reaching the goal returns pacing to normal. After an automatic multipoint
+return, a fresh receipt can report less audio buffered than requested. If the USB stream
 keeps playing but four successive packets show too little net refill progress
 after 300 ms, the dongle resumes normal pacing and logs `[GAME] clock deferred`.
 The confirmed low-latency setting stays enabled. This stream keeps its measured

@@ -1408,18 +1408,25 @@ static void test_pair_keys_and_receive_buffer_policy(void) {
     bd_addr_t next={7,8,9,10,11,12}; aacp_connect(next);
     assert(!aacp_pair_irk(address,key) && !aacp_pair_case_key(address,key));
     fixture(); ready();
-    assert(!aacp_model_game_supported() && aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_UNSUPPORTED);
+    assert(!aacp_model_game_supported() && aacp_receive_buffer(PLAYBACK_GAME_DEFAULT_MS)==DONGLE_UNSUPPORTED);
     model_report_for("A3063","9A348"); assert(aacp_model_game_supported());
-    assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS + 1)==DONGLE_MALFORMED);
+    assert(aacp_receive_buffer(PLAYBACK_GAME_DEFAULT_MS + 1)==DONGLE_MALFORMED);
+    assert(aacp_receive_buffer(0)==DONGLE_MALFORMED && aacp_receive_buffer(0x10f)==DONGLE_MALFORMED);
     uint32_t serial=aacp_receive_buffer_serial();
-    assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_ACCEPTED && aacp_receive_buffer_serial()==serial);
-    assert(dongle_u32(receive_buffer_tx+AACP_CONTROL_COMMAND_OFFSET_VALUE)==PLAYBACK_GAME_TARGET_MS);
+    assert(aacp_receive_buffer(PLAYBACK_GAME_DEFAULT_MS)==DONGLE_ACCEPTED && aacp_receive_buffer_serial()==serial);
+    assert(dongle_u32(receive_buffer_tx+AACP_CONTROL_COMMAND_OFFSET_VALUE)==PLAYBACK_GAME_DEFAULT_MS);
     assert(aacp_receive_buffer(150)==DONGLE_BUSY);
-    drain(); assert(aacp_receive_buffer_serial()!=serial && aacp_receive_buffer_last()==PLAYBACK_GAME_TARGET_MS);
+    drain(); assert(aacp_receive_buffer_serial()!=serial && aacp_receive_buffer_last()==PLAYBACK_GAME_DEFAULT_MS);
     assert(buffer_send_callbacks==1);
     usb_capture_wanted=true;
-    assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_BUSY && aacp_receive_buffer(150)==DONGLE_ACCEPTED);
+    assert(aacp_receive_buffer(PLAYBACK_GAME_DEFAULT_MS)==DONGLE_BUSY && aacp_receive_buffer(150)==DONGLE_ACCEPTED);
     drain(); assert(aacp_receive_buffer_last()==150 && buffer_send_callbacks==2);
+    usb_capture_wanted=false;
+    for (unsigned ms=15;ms<=60;ms*=2) {
+        assert(aacp_receive_buffer(ms)==DONGLE_ACCEPTED);
+        assert(dongle_u32(receive_buffer_tx+AACP_CONTROL_COMMAND_OFFSET_VALUE)==ms);
+        drain(); assert(aacp_receive_buffer_last()==ms);
+    }
 }
 
 static void test_game_buffer_rechecks_route_before_send(void) {
@@ -1427,7 +1434,7 @@ static void test_game_buffer_rechecks_route_before_send(void) {
         fixture();ready();model_report_for("A3063","9B47");
         unsigned before=sends;
         uint32_t serial=aacp_receive_buffer_serial();
-        assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_ACCEPTED);
+        assert(aacp_receive_buffer(PLAYBACK_GAME_DEFAULT_MS)==DONGLE_ACCEPTED);
         send_result=1;event(L2CAP_EVENT_CAN_SEND_NOW,aacp_cid);send_result=0;
         if(route==0)usb_capture_wanted=true;
         if(route==1)call_capture_wanted=true;
@@ -1436,7 +1443,7 @@ static void test_game_buffer_rechecks_route_before_send(void) {
         assert(aacp_tx_enqueue(aacp_mic_stop_bytes,sizeof(aacp_mic_stop_bytes)));
         drain();
         assert(sends==before+1 && stops==1 && !buffer_send_callbacks && aacp_receive_buffer_serial()==serial);
-        assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_BUSY);
+        assert(aacp_receive_buffer(PLAYBACK_GAME_DEFAULT_MS)==DONGLE_BUSY);
         if(route==3)assert(aacp_receive_buffer(150)==DONGLE_BUSY);
         else {
             assert(aacp_receive_buffer(150)==DONGLE_ACCEPTED);drain();
@@ -1531,7 +1538,7 @@ static void test_usb_duplex_headroom_scope(void) {
     uint8_t packet[29]={4,0,4,0,0x58,0,1,0};
     packet[26]=2;
     fixture();ready();model_report_for("A3063","9A348");
-    assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_ACCEPTED);drain();
+    assert(aacp_receive_buffer(PLAYBACK_GAME_DEFAULT_MS)==DONGLE_ACCEPTED);drain();
     usb_capture_wanted=true;assert(aacp_mic_update_owner(false));aacp_mic_start();drain();
     assert(!aacp_mic_usb_receiving());
     audio(packet,aacp_cid,sizeof(packet));

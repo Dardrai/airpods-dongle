@@ -113,7 +113,7 @@ static inline bool playback_game_after_usb_start(const playback_game_t *s) {
 static inline uint16_t playback_game_transport_budget_ms(const playback_game_t *s) {
     if (s->low_sent) return PLAYBACK_GAME_TRANSPORT_BUDGET_MS;
     if (!s->changed) return 150u;
-    return s->target == PLAYBACK_GAME_TARGET_MS ? PLAYBACK_GAME_TRANSPORT_BUDGET_MS : s->target;
+    return playback_game_low_target(s->target) ? PLAYBACK_GAME_TRANSPORT_BUDGET_MS : s->target;
 }
 // One post-priming USB check; TX/report/adjustment remain in playback_game_t.
 typedef struct {
@@ -157,9 +157,9 @@ static inline void playback_game_queued(playback_game_t *s, uint16_t target,
     }
     s->restore_admitting=false;
     s->target=target; s->changed=true; s->waiting_tx=true; s->waiting_report=false;
-    if (target!=PLAYBACK_GAME_TARGET_MS) s->low_latency_confirmed=false;
+    if (!playback_game_low_target(target)) s->low_latency_confirmed=false;
     s->sent_since=now; s->tx_revision=tx_revision;
-    s->phase=target==PLAYBACK_GAME_TARGET_MS ? GAME_PENDING : GAME_RESTORING;
+    s->phase=playback_game_low_target(target) ? GAME_PENDING : GAME_RESTORING;
 }
 static inline void playback_game_observe_send(playback_game_t *s, uint32_t now,
                                                uint32_t tx_revision, uint16_t last,
@@ -167,8 +167,8 @@ static inline void playback_game_observe_send(playback_game_t *s, uint32_t now,
     if (!s->waiting_tx || tx_revision==s->tx_revision || last!=s->target) return;
     s->waiting_tx=false; s->waiting_report=true; s->sent_since=now;
     s->report_revision=report_revision;
-    if (last==PLAYBACK_GAME_TARGET_MS) s->low_sent=true;
-    s->phase=s->target==PLAYBACK_GAME_TARGET_MS ? GAME_SENT : GAME_RESTORING;
+    if (playback_game_low_target(last)) s->low_sent=true;
+    s->phase=playback_game_low_target(s->target) ? GAME_SENT : GAME_RESTORING;
 }
 static inline void playback_game_retire_target(playback_game_t *s) {
     // Keep an unfinished restore. A queued low target only matters if it reached the link.
@@ -198,7 +198,7 @@ static inline bool playback_game_plausible_delay(const playback_game_t *s, uint1
 #if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
     // A fresh above-target report in low-latency mode leaves source cadence unchanged.
     // The finite-work cap belongs only to paths that actually adjust that clock.
-    if (s->target==PLAYBACK_GAME_TARGET_MS && delay>s->target*10u) return true;
+    if (playback_game_low_target(s->target) && delay>s->target*10u) return true;
 #endif
     // The buds report their current delay in tenths of a millisecond. It may
     // differ from the requested buffer, but a >500 ms correction is implausible.
@@ -242,12 +242,12 @@ static inline uint16_t playback_game_queue_restore(playback_game_t *s, uint32_t 
 // Selects the configured Game Mode target or normal buffering; transport acceptance is recorded separately.
 static inline uint16_t playback_game_step(playback_game_t *s, bool available,
                                            bool eligible, bool active, uint32_t now,
-                                           bool fresh_report) {
+                                           bool fresh_report, uint8_t game_buffer_ms) {
     if (active && !s->active) s->active_since=now;
     s->active=active;
     if (fresh_report) {
         s->waiting_report=false;
-        s->low_latency_confirmed=s->target==PLAYBACK_GAME_TARGET_MS;
+        s->low_latency_confirmed=playback_game_low_target(s->target);
         if (s->target==150) {
             playback_game_clear_check(s);
             s->zero_restart_used=false;
@@ -279,20 +279,20 @@ static inline uint16_t playback_game_step(playback_game_t *s, bool available,
     if (s->changed && (!s->requested || !active || !eligible || s->failed || s->phase==GAME_RESTORING)) {
         if (s->restore_failed) return 0;
         // A queued/uncertain target must be restored even when capture cancels it.
-        if (s->target==PLAYBACK_GAME_TARGET_MS) s->waiting_tx=s->waiting_report=false;
+        if (playback_game_low_target(s->target)) s->waiting_tx=s->waiting_report=false;
         s->phase=GAME_RESTORING;
         return available && !s->waiting_tx && !s->waiting_report ? playback_game_queue_restore(s,now) : 0;
     }
     if (s->changed || s->waiting_tx || s->waiting_report || s->failed) return 0;
-    if (!s->requested) {
+    if (!s->requested || s->repairing_receiver) {
         if (s->target==0) {
             if (available && eligible && active) return playback_game_queue_restore(s,now);
             if (s->phase==GAME_RESTORING) return 0;
         }
-        s->phase=GAME_OFF; return 0;
+        s->phase=s->requested ? GAME_PENDING : GAME_OFF; return 0;
     }
     if (!eligible) { s->phase=GAME_UNSUPPORTED; return 0; }
     s->phase=GAME_PENDING;
-    return available && active && (uint32_t)(now-s->active_since)>=500 ? PLAYBACK_GAME_TARGET_MS : 0;
+    return available && active && (uint32_t)(now-s->active_since)>=500 ? game_buffer_ms : 0;
 }
 #endif

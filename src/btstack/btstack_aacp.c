@@ -1018,7 +1018,7 @@ static bool receive_buffer_route_ready(uint16_t milliseconds) {
     return aacp_audio_owned() && (milliseconds==150 || (!aacp_mic_requested() && !aacp_mic_active()));
 }
 uint8_t aacp_receive_buffer(uint16_t milliseconds) {
-    if (milliseconds!=PLAYBACK_GAME_TARGET_MS && milliseconds!=150) return DONGLE_MALFORMED;
+    if (!playback_game_low_target(milliseconds) && milliseconds!=150) return DONGLE_MALFORMED;
     if (!aacp_control_ready()) return DONGLE_DISCONNECTED;
     if (!receive_buffer_route_ready(milliseconds)) return DONGLE_BUSY;
     if (!aacp_model_game_supported()) return DONGLE_UNSUPPORTED;

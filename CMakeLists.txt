@@ -13,7 +13,7 @@ option(AIRPODS_MIC_QUEUE_TIMING "Trace compressed microphone queue overruns" OFF
 option(AIRPODS_PIXEL_PACKET_PACING "Pace USB AAC-ELD transitions using fixed PCM frames" ON)
 option(AIRPODS_USB_ELD_RTP_RESTART "Restart USB AAC-ELD counters after accepted AVDTP Suspend and Start" ON)
 option(AIRPODS_USB_EXPLICIT_FEEDBACK "Use asynchronous UAC2 playback with explicit 48 kHz clock feedback" ON)
-option(AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL "Use the 30 ms Game Mode receiver target with 50 Hz head tracking; OFF selects 60 ms" ON)
+option(AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL "Use steady Game Mode pacing with 50 Hz head tracking; OFF selects legacy 60 ms / 30 Hz" ON)
 option(AIRPODS_ENABLE_BLUETOOTH_CALLS "Experimental HFP/SCO calls; CYW43 firmware can stall (pico-sdk issue 1461)" OFF)
 option(AIRPODS_EXPERIMENTAL_RADIO0076 "Offline-review .0076 radio preview; not hardware-qualified" OFF)
 set(AACELD_CBR_BANDWIDTH 20000 CACHE STRING "AAC-ELD CBR bandwidth in Hz; 0 uses FDK automatic selection")
@@ -62,7 +62,6 @@ set(source_identity "${CMAKE_CURRENT_BINARY_DIR}/source_identity.c")
 add_custom_target(airpods_source_stamp
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
         --source "${CMAKE_CURRENT_LIST_DIR}" --output "${source_identity}"
-        --game-target "$<IF:$<BOOL:${AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL}>,30,60>"
     BYPRODUCTS "${source_identity}"
     VERBATIM)
 add_custom_command(OUTPUT "${codec_fingerprint}"

@@ -28,6 +28,16 @@ static unsigned radio_reads,adaptive_reads;
 static unsigned routing_reads,routing_writes;
 static unsigned policy_queries,policy_changes;
 static bool automatic_reconnect;
+static unsigned game_buffer_calls;
+static uint8_t saved_game_buffer=30;
+uint8_t dongle_playback_game_buffer(bool set,uint8_t ms,uint8_t *current) {
+    ++game_buffer_calls;
+    if(result!=DONGLE_ACCEPTED)return result;
+    if(set)saved_game_buffer=ms;
+    else assert(!ms);
+    *current=saved_game_buffer;
+    return DONGLE_ACCEPTED;
+}
 uint8_t dongle_reconnect_policy(bool set,bool automatic,bool *current) {
     if(set)++policy_changes;else ++policy_queries;
     if(result!=DONGLE_ACCEPTED)return result;
@@ -369,6 +379,31 @@ int main(void) {
     const uint8_t policy_errors[]={2,7,6};
     for(unsigned i=0;i<sizeof(policy_failures);++i) {
         result=policy_failures[i];assert(dongle_features_request(0,policy,2,out,64,&n)==policy_errors[i] && !n);
+    }
+    uint8_t buffer[]={29,60,0};
+    for(unsigned size=1;size<=2;++size) {
+        assert(dongle_features_request(1,buffer,size,out,64,&n)==7 && !n);
+        assert(dongle_features_request(0,buffer,size,out,1,&n)==1 && !n);
+    }
+    assert(dongle_features_request(0,buffer,3,out,64,&n)==1 && !n);
+    for(unsigned ms=0;ms<=255;++ms) {
+        if(ms==15 || ms==30 || ms==60)continue;
+        buffer[1]=(uint8_t)ms;
+        assert(dongle_features_request(0,buffer,2,out,64,&n)==1 && !n);
+    }
+    assert(!game_buffer_calls);
+    result=DONGLE_ACCEPTED;
+    assert(dongle_features_request(0,buffer,1,out,2,&n)==0 && n==2 && out[0]==1 && out[1]==30);
+    for(unsigned ms=15;ms<=60;ms*=2) {
+        buffer[0]=29;buffer[1]=(uint8_t)ms;
+        assert(dongle_features_request(0,buffer,2,buffer,2,&n)==0 && n==2 && buffer[0]==1 && buffer[1]==ms);
+        buffer[0]=29;
+        assert(dongle_features_request(0,buffer,1,out,2,&n)==0 && n==2 && out[0]==1 && out[1]==ms);
+    }
+    buffer[1]=15;
+    for(unsigned i=0;i<sizeof(policy_failures);++i) {
+        result=policy_failures[i];assert(dongle_features_request(0,buffer,2,out,64,&n)==policy_errors[i] && !n);
+        assert(saved_game_buffer==60);
     }
     uint8_t info[8]={24,9};
     assert(dongle_features_request(0,info,2,out,64,&n)==1 && !n);

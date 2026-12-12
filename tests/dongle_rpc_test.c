@@ -184,6 +184,11 @@ int main(void) {
     restart[1]=DONGLE_RESTART_AUDIO_ACTION_QUERY;
     send_packet(7,5,sizeof(restart),0,restart,sizeof(restart));send_packet(6,5,0,0,NULL,0);
     assert(clients[0].phase==COMPLETE && lease_owner==1);
+    uint8_t game_buffer[]={DONGLE_FEATURE_GAME_BUFFER,60};
+    send_packet(7,6,2,0,game_buffer,2);send_packet(6,6,0,0,NULL,0);
+    assert(clients[0].phase==FAILED && clients[0].failure==BUSY && lease_owner==1);
+    send_packet(7,7,1,0,game_buffer,1);send_packet(6,7,0,0,NULL,0);
+    assert(clients[0].phase==COMPLETE && lease_owner==1);
     dongle_rpc_available(false);assert(!dongle_rpc_usb_current(connection));
     puts("dongle RPC: dirty publication, live transport/deadlines, fragments, pages, replay, cancellation and generation fencing passed");
     return 0;

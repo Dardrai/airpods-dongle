@@ -200,6 +200,22 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
             if (result!=DONGLE_ACCEPTED) return error(result);
             out[0]=1;out[1]=automatic?DONGLE_RECONNECT_POLICY_AUTOMATIC:DONGLE_RECONNECT_POLICY_MANUAL;*length=2;return 0;
         }
+        case DONGLE_FEATURE_GAME_BUFFER: {
+            if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+            if ((size != 1 && size != 2) || capacity < DONGLE_GAME_BUFFER_SIZE)
+                return DONGLE_RPC_ERROR_MALFORMED;
+            uint8_t target = size == 2 ? p[1] : 0;
+            if (size == 2 && target != DONGLE_GAME_BUFFER_TARGET_MS_15 &&
+                target != DONGLE_GAME_BUFFER_TARGET_MS_30 && target != DONGLE_GAME_BUFFER_TARGET_MS_60)
+                return DONGLE_RPC_ERROR_MALFORMED;
+            uint8_t current;
+            result = dongle_playback_game_buffer(size == 2, target, &current);
+            if (result != DONGLE_ACCEPTED) return error(result);
+            out[DONGLE_GAME_BUFFER_OFFSET_VERSION] = DONGLE_GAME_BUFFER_VERSION;
+            out[DONGLE_GAME_BUFFER_OFFSET_TARGET] = current;
+            *length = DONGLE_GAME_BUFFER_SIZE;
+            return 0;
+        }
         case DONGLE_FEATURE_READ_FIRMWARE_VERSION:
             if(size!=1)return DONGLE_RPC_ERROR_MALFORMED;
             *length=firmware_info(out,capacity);return *length?0:DONGLE_RPC_ERROR_MALFORMED;

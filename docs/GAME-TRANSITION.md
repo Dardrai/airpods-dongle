@@ -1,12 +1,16 @@
 # USB Game Mode transitions
 
-## 30 ms receiver target
+## Game Mode receiver target
 
-In 0.1.77, Game Mode requests a 30 ms receiver buffer and caps motion requests
-at 50 Hz. This gives the AirPods more room for timing variation than the
-15 ms preview. The target does not measure end-to-end latency. The Pico waits
-for a fresh delay report after the write. Above 30 ms it keeps sending one
-packet every 10 ms and lets the AirPods drain the excess. Below 30 ms it
+The default is **60 ms**. The [CLI](CLI.md#game-mode-receiver-buffer) saves
+15, 30 or 60 ms on the dongle while idle. The preference applies to USB and
+Bluetooth relay playback. It survives power loss, peer changes and reconnects.
+The Game Mode switch still starts off. All three targets use the same 50 Hz
+motion cap and packet pacing in the standard build.
+
+The target does not measure end-to-end latency. The Pico waits for a fresh
+delay report after the write. Above the target it keeps sending one
+packet every 10 ms and lets the AirPods drain the excess. Below the target it
 uses a bounded refill. Off requests 150 ms. The Pico separately targets a
 20 ms USB queue and allows 60 ms for individual transport stalls in Game Mode.
 
@@ -15,15 +19,19 @@ a fresh valid delay report even when the hypothetical difference exceeds
 500 ms. The report still has to follow the current target write within the
 existing two-second window. Zero, `0xffff`, stale revisions and pre-write
 reports remain invalid. The 500 ms correction limit still applies to the
-60 ms comparison mode and normal-buffer restoration.
+legacy pacing build and normal-buffer restoration.
 
-On an owned USB start with Game Mode enabled, the Pico starts AAC-ELD and
-waits for 500 ms of warm streaming before requesting the low target. An
-accepted AVDTP Suspend retires the previous delay report. If the buds had
-already received the low target, the Pico restores 150 ms on the resumed
-stream and waits for a new report before requesting Game Mode. A player pause
-that leaves AVDTP running retains the confirmed target. Bluetooth relay still
-prepares its target while suspended.
+When Game Mode is already requested and the first owned USB stream has no
+confirmed target, the Pico prepares normal buffering after the opening
+silent packets. It finishes the measured refill before counting the 500 ms
+of steady playback needed for the selected target. Enabling Game Mode during established
+playback still uses the direct switch.
+
+An accepted AVDTP Suspend retires the previous delay report. If the buds
+had already received the low target, the Pico restores 150 ms on the resumed
+stream. A short pause that leaves AVDTP running retains a confirmed low
+target. If USB stops during the initial refill, the Pico measures again
+on resume. Bluetooth relay still prepares its target while suspended.
 
 If Suspend interrupts a switch to Off, the Pico cancels the queued write
 or retires the outstanding report. It lets USB playback start and warm up
@@ -40,7 +48,7 @@ sent to the AirPods still requires restoration.
 On a phone-to-PC return or a resumed USB stream that needs restoration, the
 Pico sends the opening silent packets before requesting 150 ms. It refills
 the shortfall and waits for 500 ms of steady playback before requesting
-30 ms. A zero report can trigger a provisional refill but cannot confirm the
+the selected target. A zero report can trigger a provisional refill but cannot confirm the
 restore. The Pico checks again on the same live stream. See
 [USB return and recovery](AUDIO-CONTINUITY.md#usb-return-and-recovery).
 
@@ -54,7 +62,7 @@ One Pixel 10 Pro XL trial on AirPods firmware 9B47 measured 46.6 fresh poses
 per second with a 15 ms target and a 50 Hz accessory request. That trial used
 the phone controller's low-latency scheduling. The Pico uses its existing .0076
 A2DP priority and requires its own measurement of pose rate, audio continuity
-and end-to-end delay. For a local 60 ms and 30 Hz comparison, configure with
+and end-to-end delay. For a local comparison with legacy pacing and a 30 Hz cap, configure with
 `-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=OFF`.
 
 In the earlier native USB pipeline fixture, restoring a modeled receiver from 15 ms
@@ -68,10 +76,11 @@ and [explicit USB feedback](#asynchronous-usb-playback) through the host's USB
 Audio Class 2 driver.
 
 During a live USB AAC-ELD switch, each packet carries 480 stereo frames at
-the original pitch. With the 60 ms target, a temporary 11 ms interval drains
-the AirPods' buffer and accumulates PCM in the Pico. Switching Off can send a packet every 9 ms to rebuild
-normal buffering. Each accepted packet advances the media timestamp by 480.
-Both paths return to the ordinary 10 ms cadence.
+the original pitch. The standard sender leaves draining to the AirPods.
+Only the legacy build uses a temporary 11 ms interval to drain the receiver.
+Switching Off can send a packet every 9 ms to rebuild normal buffering.
+Each accepted packet advances the media timestamp by 480. After a refill
+the sender returns to the ordinary 10 ms cadence.
 
 A manual Off switch normally consumes consecutive input. If fewer than 12 ms
 of PCM remain, the sender can reuse a matching 5–50 ms stretch of recent
@@ -191,7 +200,7 @@ bend. Do not describe synthetic pitch checks as listening acceptance.
 
 Delay corrections above 500 ms are rejected before changing the sample clock,
 matching Android's finite-work admission bound. This does not reject the
-30 ms above-target path, which leaves that clock unchanged. The existing
+steady above-target path, which leaves that clock unchanged. The existing
 ten-second safeguard remains.
 
 ## Asynchronous USB playback

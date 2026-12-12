@@ -36,17 +36,20 @@ class Hid:
                     _, vid, pid = struct.unpack('<IHH', info)
                     if vid != USB_VENDOR or pid not in USB_PRODUCTS:
                         continue
-                    if serial:
-                        unique = bytearray(256)
+                    unique = bytearray(256)
+                    try:
                         self.ioctl(fd, 0x81004808, unique, True)  # HIDIOCGRAWUNIQ(256)
-                        if unique.split(b'\0', 1)[0].decode('utf-8', 'replace') != serial:
-                            continue
+                        identity = unique.split(b'\0', 1)[0].decode('utf-8')
+                    except (OSError, UnicodeDecodeError):
+                        identity = None
+                    if serial and identity != serial:
+                        continue
                     # Older firmware also exposes a separate motion interface.
                     status = bytearray(64)
                     status[0] = 2
                     if self.ioctl(fd, 0xC0404807, status, True) != 64 or status[:7] != b'\x02' + HEADER:
                         continue
-                    found.append(fd)
+                    found.append((fd, identity))
                     keep = True
                 except OSError:
                     continue
@@ -54,10 +57,10 @@ class Hid:
                     if fd is not None and not keep:
                         os.close(fd)
             if len(found) != 1:
-                for fd in found:
+                for fd, _ in found:
                     os.close(fd)
                 raise RuntimeError('Expected exactly one matching Pico HID interface (CAFE:4015/4005)')
-            self.handle = found[0]
+            self.handle, self.serial = found[0]
             return
         from ctypes import wintypes as W
         self.kernel = C.WinDLL('kernel32', use_last_error=True)

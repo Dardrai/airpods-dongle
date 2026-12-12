@@ -17,10 +17,12 @@ from airpods_battery import read_battery_state
 # Setting IDs, value names and encodings are generated from protocol/dongle-protocol.json;
 # model gating stays in firmware.
 from dongle_protocol import EXTENDED_SETTINGS, HOLD_ACTIONS as HOLD, HOLD_MODE_BITS, HOLD_MODE_MINIMUM_SELECTED
-from dongle_protocol import FEATURES, LAYOUTS, PERCENT_FLAGS, SETTINGS, TOGGLE
+from dongle_protocol import FEATURES, LAYOUTS, PERCENT_FLAGS, RPC_ERRORS, SETTINGS, TOGGLE
 
 
-EXTRA_SETTINGS = {'loud-sound-reduction': TOGGLE, 'game-mode': TOGGLE}
+GAME_BUFFER = LAYOUTS['game_buffer']
+GAME_BUFFER_MS = {str(ms): ms for ms in GAME_BUFFER['groups']['target'].values()}
+EXTRA_SETTINGS = {'loud-sound-reduction': TOGGLE, 'game-mode': TOGGLE, 'game-buffer': GAME_BUFFER_MS}
 SETTING_NAMES = tuple(SETTINGS) + tuple(EXTRA_SETTINGS) + tuple(PARAMETERS)
 
 
@@ -43,7 +45,7 @@ def encode(name, value):
     if name in EXTRA_SETTINGS:
         if value not in EXTRA_SETTINGS[name]:
             raise ValueError(value_help(name))
-        return value == 'on'
+        return GAME_BUFFER_MS[value] if name == 'game-buffer' else value == 'on'
     control, kind = SETTINGS[name]
     if isinstance(kind, dict):
         if value not in kind:
@@ -343,20 +345,48 @@ class SettingsClient:
         except (OSError, RuntimeError):
             current = None
         until = time.monotonic() + 12
+        # Connecting or releasing can replace the control-only USB device
+        # with its audio personality or vice versa. Reopen for reads only.
+        serial = getattr(self.device, 'serial', None)
+        reader = self.device
+        standby = False
         try:
             while time.monotonic() < until:
+                if reader is None:
+                    time.sleep(.15)
+                    try:
+                        reader = Hid(serial)
+                    except (OSError, RuntimeError):
+                        continue
+                    if reader.serial != serial:
+                        raise RuntimeError('The original Pico did not return')
                 if current is None:
-                    current = routing(typed_request(self.device, b'\x14'))
+                    try:
+                        current = routing(typed_request(reader, b'\x14'))
+                    except OSError:
+                        if not serial:
+                            raise
+                        if reader is not self.device:
+                            reader.close()
+                        reader = None
+                        continue
                 if (current[12:18] != peer or struct.unpack_from('<I', current, 4)[0] != revision or
                         current[18] != action or struct.unpack_from('<I', current, 28)[0] != nonce):
                     raise RuntimeError('Matching routing receipt is missing or was replaced')
                 if complete(current[2]):
                     return 'AirPods connected; audio ownership confirmed.' if connect else 'AirPods disconnected; automatic reconnect held off until Connect, a button press or reboot.'
+                # The media link and control channel can both return while another host owns audio.
+                standby = connect and current[2] & 0x7f == 0x61
                 current = None
                 time.sleep(.1)
         except (OSError, RuntimeError) as error:
             raise Unconfirmed(f'Connection change not confirmed: {error}. It may have applied; inspect status before retrying.') from error
-        raise Unconfirmed('Connection request accepted, but its final state was not confirmed. Inspect status before retrying.')
+        finally:
+            if reader is not None and reader is not self.device:
+                reader.close()
+        if standby and reader is not None:
+            raise Unconfirmed('AirPods connected in standby. Audio ownership is unconfirmed. Pause other sources and start playback on this host.')
+        raise Unconfirmed('Connection request sent, but its final state was not confirmed. Inspect status before retrying.')
 
     def firmware(self):
         try:
@@ -367,6 +397,48 @@ class SettingsClient:
             raise RuntimeError('Malformed firmware version response')
         version = f'{reply[1]}.{reply[2]}.{struct.unpack_from("<H", reply, 3)[0]}'
         return f'Firmware: {version}' + (' (experimental radio0076)' if reply[5] else '')
+
+    def game_buffer(self, milliseconds=None):
+        if milliseconds is not None and milliseconds not in GAME_BUFFER_MS.values():
+            raise ValueError(value_help('game-buffer'))
+        if not struct.unpack_from('<H', self.status, 42)[0] & 16:
+            raise Unsupported('Game buffer requires newer dongle firmware. No changes sent.')
+
+        def request(*args):
+            payload = bytes((FEATURES['game_buffer'], *args))
+            try:
+                reply = typed_request(self.device, payload, self.generation)
+            except RequestRejected as error:
+                if error.code == RPC_ERRORS['busy']:
+                    raise RequestRejected(error.code, 'Pause playback and microphone use, then wait for the dongle '
+                                          'to settle. If still busy, close the player or stop spatial audio.') from error
+                raise
+            if (len(reply) != GAME_BUFFER['size'] or reply[0] != GAME_BUFFER['version'] or
+                    reply[1] not in GAME_BUFFER_MS.values()):
+                raise RuntimeError('Malformed game-buffer response')
+            return reply[1]
+
+        # Probe this optional feature before writing, even on firmware that supports Game Mode.
+        try:
+            current = request()
+        except Unsupported as error:
+            raise Unsupported('Game buffer unavailable. Check dongle firmware and saved settings. No changes sent.') from error
+        if milliseconds is None:
+            return f'game-buffer: {current} ms'
+        if milliseconds == current:
+            return f'game-buffer: {current} ms (unchanged, no write sent)'
+        accepted = False
+        try:
+            saved = request(milliseconds)
+            accepted = True
+            if saved != milliseconds or request() != milliseconds:
+                raise RuntimeError('Saved target did not match the request')
+        except (OSError, RuntimeError) as error:
+            if not accepted and (isinstance(error, Unsupported) or
+                                 isinstance(error, RequestRejected) and error.code in (1, 2, 3, 4)):
+                raise
+            raise Unconfirmed(f'Game buffer unconfirmed. {error}. Run get game-buffer before retrying.') from error
+        return f'game-buffer: {saved} ms (saved and verified)'
 
     def reconnect_policy(self, mode):
         def decode_policy(reply):
@@ -449,6 +521,8 @@ def main(argv=None):
         if args.topic in SETTING_NAMES:
             print(f'{args.topic}: {value_help(args.topic)}')
             print(f'Get: airpods.py get {args.topic}\nSet: airpods.py set {args.topic} VALUE')
+            if args.topic == 'game-buffer':
+                print('Saved Game Mode receiver target in milliseconds (default 60). Pause playback and microphone use before saving.')
         elif args.topic in commands:
             commands[args.topic].print_help()
         elif args.topic is None:
@@ -490,6 +564,8 @@ def main(argv=None):
                 print(f'loud-sound-reduction: {args.value} (' + ('confirmed by AirPods)' if changed else 'already read; no write sent)'))
         elif args.command in ('get', 'set') and args.setting == 'game-mode':
             print(client.game(value if args.command == 'set' else None))
+        elif args.command in ('get', 'set') and args.setting == 'game-buffer':
+            print(client.game_buffer(value if args.command == 'set' else None))
         elif args.command in ('get', 'set') and args.setting in PARAMETERS:
             hearing = HearingSettings(device, client.generation)
             if args.command == 'get':

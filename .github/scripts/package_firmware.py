@@ -94,8 +94,7 @@ def validate_images(uf2, binary):
 
 def validate_source_identity(binary, commit):
     stamps = re.findall(rb"APDG_SOURCE:([0-9a-f]{40}|unverified):GAME_MS:([0-9]+)\x00", binary)
-    target = b"30" if CONFIGURATION["AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL"] == "ON" else b"60"
-    require(stamps == [(commit.encode("ascii"), target)], "Firmware was not built from this clean commit and Game Mode configuration")
+    require(stamps == [(commit.encode("ascii"), b"60")], "Firmware was not built from this clean commit and Game Mode configuration")
 
 
 def validate_memory(directory):
@@ -217,7 +216,7 @@ def self_test():
                 else:
                     raise AssertionError(f"Unverified release option accepted: {key}={value}")
         commit = "a" * 40
-        binary = b"firmware fixture\x00APDG_SOURCE:" + commit.encode("ascii") + b":GAME_MS:30\x00"
+        binary = b"firmware fixture\x00APDG_SOURCE:" + commit.encode("ascii") + b":GAME_MS:60\x00"
         block = bytearray(512)
         struct.pack_into("<8I", block, 0, 0x0a324655, 0x9e5d5157, 0x2000, 0x10000000, 256, 0, 1, 0xe48bff59)
         block[32:32 + len(binary)] = binary
@@ -267,8 +266,8 @@ def self_test():
             raise AssertionError("Stale firmware relabeled for a new checkout")
         (root / "COMMIT.txt").write_text(commit + "\n")
         seal()
-        for stale_build in (binary.replace(b":GAME_MS:30", b":GAME_MS:15"),
-                            binary.replace(b":GAME_MS:30", b":GAME_MS:60"),
+        for stale_build in (binary.replace(b":GAME_MS:60", b":GAME_MS:15"),
+                            binary.replace(b":GAME_MS:60", b":GAME_MS:30"),
                             binary.replace(commit.encode("ascii"), b"unverified")):
             try:
                 validate_source_identity(stale_build, commit)

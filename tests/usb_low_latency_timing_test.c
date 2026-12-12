@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Run with the release's 30 ms receiver, fixed PCM cadence and explicit USB feedback.
+// Compare 30 and 60 ms receiver targets at the same PCM cadence and USB feedback.
 // The receiver FIFO below is a timing oracle, not a model of AirPods concealment.
 #define main standard_pipeline_main
 #include "playback_pipeline_test.c"
 #undef main
 
 static bool accepted_packet(playback_continuity_t *state, uint32_t stamp_us) {
-    uint32_t budget_us = PLAYBACK_GAME_TARGET_MS * 1000u;
+    uint32_t budget_us = PLAYBACK_GAME_DEFICIT_MS * 1000u;
     return playback_continuity_sent_guarded(state, stamp_us, 10000u, budget_us, budget_us);
 }
 
@@ -39,13 +39,16 @@ static void catchup_grace_survives_the_microsecond_wrap(void) {
 
 static void low_latency_fixture(unsigned target_ms) {
     fixture(0);
+#if AIRPODS_USB_ELD_RTP_RESTART
+    retained_usb.media_cid = 0; // No suspended media channel precedes this steady stream.
+#endif
     playback_idle_phase = PLAYBACK_RUNNING;
     playback_game = (playback_game_t){
         .requested = target_ms != 150u,
         .changed = target_ms != 150u,
         .target = target_ms,
-        .low_sent = target_ms == PLAYBACK_GAME_TARGET_MS,
-        .low_latency_confirmed = target_ms == PLAYBACK_GAME_TARGET_MS,
+        .low_sent = playback_game_low_target(target_ms),
+        .low_latency_confirmed = playback_game_low_target(target_ms),
         .phase = target_ms == 150u ? GAME_OFF : GAME_CONFIRMED,
     };
     receiver_buffer_ms = (uint16_t)target_ms;
@@ -69,7 +72,7 @@ static void grant_every(unsigned spacing_ms, unsigned duration_ms) {
 }
 
 static void short_jitter_is_repaid_by_real_pcm(void) {
-    low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+    low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
     unsigned started = now, sent_before = emitted;
     grant_every(12u, 36u);
     assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows);
@@ -89,16 +92,17 @@ static void short_jitter_is_repaid_by_real_pcm(void) {
     assert(!rtp_skipped_numbers && eld_units == eld_packets && media_tracker.rtp_timestamp == emitted);
 }
 
-static void a_repayable_gap_gets_one_catchup_window(void) {
-    low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+static void a_repayable_gap_gets_one_catchup_window(unsigned target_ms) {
+    low_latency_fixture(target_ms);
     unsigned started = now, sent_before = emitted, packets_before = eld_packets;
-    // This crosses the receiver budget, but the complete source is queued and
-    // five-millisecond encoding can repay the excess within one receiver window.
+    // Both senders exceed the same deficit threshold. Only the 60 ms model
+    // has enough buffered audio to cover this gap before the next packet.
     blocked_until = media_last_sent_us / 1000u + 45u;
     while (eld_packets == packets_before && now - started < 60u) step();
     assert(eld_packets == packets_before + 1u);
     assert(playback_trace.stats[TRACE_SEND_GAP_US] == 45000u);
     assert(output_continuity.over_budget && output_continuity.deficit_us == 35000u);
+    assert((sink_underruns != 0) == (target_ms < 45u));
     assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows);
     assert(!playback_metrics.recoveries && !suspend_recovery_pending && media_tracker.streaming);
     blocked_until = 0;
@@ -111,7 +115,7 @@ static void a_repayable_gap_gets_one_catchup_window(void) {
 }
 
 static void a_shrinking_deficit_can_finish_repayment(void) {
-    low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+    low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
     encode_cost = 8u;
     allow_recovery = true;
     const unsigned start = media_last_sent_us / 1000u, first = eld_packets;
@@ -154,8 +158,37 @@ static void larger_receiver_keeps_the_same_real_source_time(void) {
     }
 }
 
+static void relay_keeps_one_unit_until_normal_buffer_returns(void) {
+    fixture(0);
+    is_usb_streaming=false;
+    phone_active=phone_opened=phone_buffer_started=true;
+    assert(playback_pcm_reset(&playback_pcm,8192,false));
+    playback_pcm.primed_on_wire=true;
+    generated=encoded=encode_cost=0;
+    phone_ingress(4320);
+    playback_game=(playback_game_t){.changed=true,.target=PLAYBACK_GAME_DEFAULT_MS,.low_sent=true};
+    for (unsigned i=0;i<4;++i) {
+        if (i==1) {
+            playback_game.target=150;
+            playback_game.waiting_report=true;
+        }
+        if (i==2) playback_game=(playback_game_t){.target=150};
+        now+=10;
+        avdtp_audio_timeout_handler(&media_tracker.audio_timer);
+        playback_audio_work(now);
+        // The relay can aggregate two units only after normal buffering resumes.
+        assert(send_requested==(i!=2));
+        if (send_requested) {
+            assert(media_tracker.codec_num_frames==(i==3 ? 2 : 1));
+            send_requested=false;
+            a2dp_demo_send_media_packet();
+        }
+    }
+    assert(eld_packets==3 && eld_units==4 && media_tracker.rtp_timestamp==4*480);
+}
+
 static void nominal_grants_do_not_repay_an_established_deficit(void) {
-    low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+    low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
     unsigned started = now, sent_before = emitted, packets_before = eld_packets;
     allow_recovery = true;
     blocked_until = media_last_sent_us / 1000u + 45u;
@@ -177,7 +210,7 @@ static void nominal_grants_do_not_repay_an_established_deficit(void) {
 
 static void pending_receipts_track_debt_without_acting_early(void) {
     for (unsigned waiting = 0; waiting < 2u; ++waiting) {
-        low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+        low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
         playback_game.waiting_tx = waiting == 0u;
         playback_game.waiting_report = waiting != 0u;
         grant_every(12u, 216u);
@@ -195,7 +228,7 @@ static void confirmation_preserves_only_unrepaid_time(void) {
     for (unsigned spacing=0; spacing<=10; spacing+=10)
     for (unsigned i=0; i<sizeof(when)/sizeof(when[0]); ++i) {
         unsigned gap=gaps[g];
-        low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+        low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
         allow_recovery=true;
         unsigned start=media_last_sent_us/1000u;
         blocked_until=start+gap;
@@ -207,8 +240,8 @@ static void confirmation_preserves_only_unrepaid_time(void) {
         while (now-start<650 && media_tracker.streaming) {
             if (playback_game.waiting_report && now-start>=when[i]) {
                 assert(!playback_metrics.recoveries && !playback_transport_stale);
-                playback_adjust_request(&playback_adjust,1500,PLAYBACK_GAME_TARGET_MS);
-                assert(!playback_game_step(&playback_game,true,true,true,now,true));
+                playback_adjust_request(&playback_adjust,1500,PLAYBACK_GAME_DEFAULT_MS);
+                assert(!playback_game_step(&playback_game,true,true,true,now,true,PLAYBACK_GAME_DEFAULT_MS));
                 assert(playback_game.low_latency_confirmed && !playback_adjust_busy(&playback_adjust));
                 assert(!playback_adjust.failed && !playback_adjust.goal_frames);
             }
@@ -229,7 +262,7 @@ static void confirmation_preserves_only_unrepaid_time(void) {
 
 static void zero_only_restore_requires_independent_loss(void) {
     for (unsigned path=0; path<7; ++path) {
-        low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+        low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
         allow_recovery=true;
         playback_game.low_latency_confirmed=false;
         playback_game.target=150;
@@ -245,7 +278,7 @@ static void zero_only_restore_requires_independent_loss(void) {
         if (path==4) ++playback_game.restore_check.encoder_epoch;
         if (path==5) ++playback_game.restore_check.session;
         playback_game.sent_since=now-(path==6 ? 2200u : 2000u);
-        assert(!playback_game_step(&playback_game,true,true,true,now,false));
+        assert(!playback_game_step(&playback_game,true,true,true,now,false,PLAYBACK_GAME_DEFAULT_MS));
         assert(playback_game.restore_failed);
         grant_every(10,100);
         assert(playback_metrics.recoveries==(path==0) && suspend_recovery_pending==(path==0));
@@ -355,13 +388,13 @@ static void full_refill_respects_the_next_audio_deadline(void) {
 }
 
 static void finite_clock_adjustment_owns_its_phase(void) {
-    low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+    low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
     // A real below-target delay receipt asks the finite controller to fill the
     // receiver at nine-millisecond cadence. Its existing bounds own this phase.
-    playback_adjust_request(&playback_adjust, 50u, PLAYBACK_GAME_TARGET_MS);
+    playback_adjust_request(&playback_adjust, 50u, PLAYBACK_GAME_DEFAULT_MS);
     assert(playback_adjust.pending && playback_adjust.interval == 9u);
     grant_every(12u, 180u);
-    assert(playback_adjust.running && playback_adjust.target == PLAYBACK_GAME_TARGET_MS);
+    assert(playback_adjust.running && playback_adjust.target == PLAYBACK_GAME_DEFAULT_MS);
     assert(!playback_metrics.recoveries && !suspend_recovery_pending && media_tracker.streaming);
     assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows);
     assert(!output_continuity.armed && !output_continuity.deficit_us);
@@ -374,7 +407,7 @@ static void finite_clock_adjustment_owns_its_phase(void) {
 }
 
 static void invalidated_work_cannot_carry_the_old_phase_deficit(void) {
-    low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+    low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
     unsigned started = now, packets_before = eld_packets;
     blocked_until = media_last_sent_us / 1000u + 45u;
     while (eld_packets == packets_before && now - started < 60u) step();
@@ -390,8 +423,8 @@ static void invalidated_work_cannot_carry_the_old_phase_deficit(void) {
     assert(!media_tracker.codec_storage_count && !rtp_skipped_numbers);
 }
 
-static void cumulative_usb_deficit_uses_the_live_receiver_budget(void) {
-    low_latency_fixture(PLAYBACK_GAME_TARGET_MS);
+static void cumulative_usb_deficit_uses_the_same_sender_guard(void) {
+    low_latency_fixture(PLAYBACK_GAME_DEFAULT_MS);
     unsigned started = now, sent_before = emitted;
     allow_recovery = true;
     blocked_until = media_last_sent_us / 1000u + 12u;
@@ -404,7 +437,7 @@ static void cumulative_usb_deficit_uses_the_live_receiver_budget(void) {
         if (eld_packets != packets)
             blocked_until = media_last_sent_us / 1000u + 12u;
     }
-    // Twelve-millisecond grants never violate the 30 ms receiver budget, but
+    // Twelve-millisecond grants never violate either receiver budget, but
     // each 10 ms AU loses another 2 ms. A nominal-rate sender cannot refill that
     // lost reserve later unless it actually sends retained PCM faster than real
     // time. Waiting for the 60 ms USB source queue to overflow misses this case.
@@ -417,12 +450,15 @@ static void cumulative_usb_deficit_uses_the_live_receiver_budget(void) {
 }
 
 int main(void) {
-    _Static_assert(PLAYBACK_GAME_TARGET_MS == 30u, "Exercise the shipped receiver target");
+    _Static_assert(PLAYBACK_GAME_STEADY_PACING && PLAYBACK_GAME_DEFICIT_MS == 30u &&
+                   PLAYBACK_GAME_TRANSPORT_BUDGET_MS == 60u, "Keep sender recovery fixed across targets");
     catchup_grace_survives_the_microsecond_wrap();
     short_jitter_is_repaid_by_real_pcm();
-    a_repayable_gap_gets_one_catchup_window();
+    a_repayable_gap_gets_one_catchup_window(30);
+    a_repayable_gap_gets_one_catchup_window(60);
     a_shrinking_deficit_can_finish_repayment();
     larger_receiver_keeps_the_same_real_source_time();
+    relay_keeps_one_unit_until_normal_buffer_returns();
     pending_receipts_track_debt_without_acting_early();
     confirmation_preserves_only_unrepaid_time();
     zero_only_restore_requires_independent_loss();
@@ -432,7 +468,8 @@ int main(void) {
     finite_clock_adjustment_owns_its_phase();
     invalidated_work_cannot_carry_the_old_phase_deficit();
     nominal_grants_do_not_repay_an_established_deficit();
-    cumulative_usb_deficit_uses_the_live_receiver_budget();
-    puts("30 ms USB timing: repaid jitter, receiver-budget controls and bounded cumulative-deficit recovery passed");
+    cumulative_usb_deficit_uses_the_same_sender_guard();
+    printf("%u ms USB timing: repaid jitter, receiver-budget controls and bounded cumulative-deficit recovery passed\n",
+           PLAYBACK_GAME_DEFAULT_MS);
     return 0;
 }

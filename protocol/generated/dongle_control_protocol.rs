@@ -225,6 +225,7 @@ pub mod feature {
     pub const AIRPODS_UPDATE_TRANSPORT: u8 = 26;
     pub const RESTART_AUDIO: u8 = 27;
     pub const READ_BATTERY_STATE: u8 = 28;
+    pub const GAME_BUFFER: u8 = 29;
 }
 
 pub mod settings_lease_action {
@@ -789,6 +790,21 @@ pub mod volume_authority {
         pub const RENEW: u8 = 1;
         pub const RELEASE: u8 = 2;
         pub const SET_LEVEL: u8 = 3;
+    }
+
+}
+
+pub mod game_buffer {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 2;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const TARGET_OFFSET: usize = 1;
+    pub const TARGET_SIZE: usize = 1;
+    pub mod target {
+        pub const MS_15: u8 = 15;
+        pub const MS_30: u8 = 30;
+        pub const MS_60: u8 = 60;
     }
 
 }

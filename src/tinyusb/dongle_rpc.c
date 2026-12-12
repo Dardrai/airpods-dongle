@@ -152,7 +152,8 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
              c->payload[0]==DONGLE_FEATURE_SET_GAME_MODE || c->payload[0]==DONGLE_FEATURE_REQUEST_ROUTING_HANDOVER ||
              (c->payload[0]==DONGLE_FEATURE_RESTART_AUDIO && c->total==DONGLE_RESTART_AUDIO_REQUEST_SIZE &&
               c->payload[DONGLE_RESTART_AUDIO_OFFSET_ACTION]==DONGLE_RESTART_AUDIO_ACTION_START) ||
-             (c->payload[0]==DONGLE_FEATURE_RECONNECT_POLICY && c->total>1))){fail(client,BUSY);return;}
+             ((c->payload[0]==DONGLE_FEATURE_RECONNECT_POLICY || c->payload[0]==DONGLE_FEATURE_GAME_BUFFER) &&
+              c->total>1))){fail(client,BUSY);return;}
         if(c->operation!=DONGLE_RPC_OPERATION_READ_CACHED_REPORT && c->operation!=DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
             (usb_mic_requested() || aacp_mic_active())){fail(client,BUSY);return;}
         c->phase=RUNNING; c->touched=now;c->dirty=true;

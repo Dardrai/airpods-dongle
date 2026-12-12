@@ -198,11 +198,17 @@ Incoming connections from the AirPods do not override the hold.
 
 New firmware confirms `connect` using the matching routing receipt and actual
 audio ownership, and waits for `disconnect` to finish closing the connection.
-Accepted requests can take several seconds to finish. The CLI stops waiting if
-the receipt is replaced, the device disappears or completion times out; it never
-resends the request. On older firmware without routing support, `connect` uses
+Accepted requests can take several seconds to finish. If USB switches between
+audio and control-only mode, the CLI can reopen the same Pico by serial number
+to read the original receipt. It never resends the command. A missing serial,
+replaced receipt or timeout leaves the result unconfirmed.
+On older firmware without routing support, `connect` uses
 the existing reconnect command and reports only acceptance; `disconnect` is
 unsupported, with no pairing or other fallback.
+
+If `connect` reports standby, the Bluetooth link is up but the AirPods
+have not confirmed PC audio ownership. Pause the other source and start
+PC audio. If it stays silent, press the dongle button once to take over.
 
 ## Reconnect policy
 
@@ -238,6 +244,28 @@ An unreadable configuration fails closed to Manual; inspect the firmware/storage
 state or restart before deciding whether to try again. Ordinary `status` does
 not query policy or use the shared transaction channel.
 
+## Game Mode receiver buffer
+
+```sh
+python tools/airpods.py get game-buffer
+python tools/airpods.py set game-buffer 60
+```
+
+Choose `15`, `30` or `60` milliseconds. The default is **60 ms**. A larger target gives the AirPods
+more room to absorb uneven packet delivery. This is the saved receiver
+target, separate from the Game Mode switch and measured playback latency.
+
+Pause playback and microphone use before saving. Wait for any connection or
+mode change to finish. If the dongle is still busy, close the player or stop
+the spatial renderer. Windows can keep sending silence after you press Pause.
+You can also run `python tools/airpods.py disconnect`, save the target and
+run `python tools/airpods.py connect`. Pairing stays intact.
+
+The CLI checks for USB feature 29 first. Older firmware receives no write.
+The dongle keeps the setting across restarts. The CLI skips unchanged values
+and reads the saved value back after a write. If confirmation fails, run
+`get game-buffer` before retrying.
+
 ## Setting values
 
 | Setting | Values |
@@ -251,6 +279,7 @@ not query policy or use the shared transaction channel.
 | `smart-routing`, `allow-auto-connect` | `on`, `off`; AirPods settings, separate from the dongle's reconnect policy |
 | `loud-sound-reduction` | `on`, `off`; dynamically discovered ATT setting on known Pro 2/3 |
 | `game-mode` | `on`, `off`; waits for controller/device confirmation, or explicitly reports waiting for playback |
+| `game-buffer` | `15`, `30`, `60` in milliseconds. [Save while idle](#game-mode-receiver-buffer). |
 | `eq`, `eq-low`, `eq-mid`, `eq-high` | `on`/`off` for `eq`; integer `0`..`100` for each band; firmware 0.1.64+ and a valid current device EQ report |
 | `hearing-aid`, `media-assist` | `on`, `off`; enrolled, writable saved fitting required for On |
 | `headphone-accommodations` | `on`, `off`; sets Phone and Media together, preserving tuning curves |

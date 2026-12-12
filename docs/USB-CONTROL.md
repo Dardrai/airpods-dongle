@@ -34,10 +34,9 @@ personality does not expose motion.
 
 - Feature report `[0x05, 100]` requests a 10 ms interval. Use `[0x05, 50]`
   for 20 ms or `[0x05, 30]` for approximately 33.3 ms. Renew once per second
-  and send `[0x05, 0]` to stop. Game Mode caps this stream at 50 Hz with the
-  default 30 ms receiver target, until normal buffering is restored. A local
-  build with `-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=OFF` uses a 60 ms target
-  and a 30 Hz cap.
+  and send `[0x05, 0]` to stop. Game Mode caps this stream at 50 Hz for all
+  three receiver targets until normal buffering is restored. A local
+  build with `-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=OFF` uses a 30 Hz cap.
   An explicit 30 Hz USB request still requests 30 Hz from the buds.
   GET returns the requested rate. Measure the delivered rate from the AirPods'
   sample timestamps. A new USB rate request discards pending motion from the

@@ -129,6 +129,7 @@ class AudioDiagnosticsTests(unittest.TestCase):
              patch.object(diagnostics.os, 'close') as close:
             device = diagnostics.Hid('PHONE')
             self.assertEqual(device.handle, 11)
+            self.assertEqual(device.serial, 'PHONE')
             self.assertEqual([call.args[0] for call in close.call_args_list], [10, 12, 13])
             device.close()
             self.assertEqual(close.call_args.args, (11,))
@@ -140,6 +141,10 @@ class AudioDiagnosticsTests(unittest.TestCase):
             device = diagnostics.Hid('PC')
             self.assertEqual(device.handle, 10)
             device.close()
+            with patch.object(diagnostics.glob, 'glob', return_value=['a']):
+                device = diagnostics.Hid()
+                self.assertEqual(device.serial, 'PC')
+                device.close()
 
     def test_inspection_is_disabled_after_capture_error(self):
         with patch.object(sys,'argv',['audio_diagnostics.py','--inspect','--seconds','1','--output','capture.jsonl']), \

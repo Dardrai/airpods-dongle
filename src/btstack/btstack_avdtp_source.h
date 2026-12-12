@@ -64,6 +64,7 @@ bool get_a2dp_connected_flag();
 uint8_t dongle_output_codec(void);
 uint8_t dongle_playback_configure(uint8_t codec, uint8_t rate_mode, uint32_t bitrate);
 uint8_t dongle_playback_game_mode(bool enabled);
+uint8_t dongle_playback_game_buffer(bool set, uint8_t milliseconds, uint8_t *current);
 uint8_t dongle_playback_restart_audio(bool start, uint32_t request_id, uint8_t out[8]);
 uint8_t dongle_playback_game_toggle(void);
 bool dongle_playback_defer_scan(void);

@@ -18,5 +18,8 @@ bool write_slot2_mac(const uint8_t mac[MAC_LEN]);
 // A missing reconnect preference means Manual; unknown storage is never overwritten.
 bool read_reconnect_policy(bool *automatic);
 bool write_reconnect_policy(bool automatic);
+// Valid Game Mode targets are 15, 30 and 60 ms. Missing preferences default to 60 ms.
+bool read_game_buffer_ms(uint8_t *milliseconds);
+bool write_game_buffer_ms(uint8_t milliseconds);
 
 #endif

@@ -52,7 +52,7 @@ static inline void playback_adjust_request(playback_adjust_t *s, uint16_t delay,
 #if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
     // In low-latency mode the buds anchor the receiver clock. Keep feeding at 10 ms when draining.
     // No source-clock work is requested, so a high valid report spends no drift budget.
-    if (target == PLAYBACK_GAME_TARGET_MS && ms > target) return;
+    if (playback_game_low_target(target) && ms > target) return;
 #endif
     uint32_t drift = ms > target ? ms - target : target - ms;
     if (drift > 500u) { s->failed = true; return; }

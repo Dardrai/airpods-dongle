@@ -189,6 +189,7 @@ enum {
 #define DONGLE_FEATURE_AIRPODS_UPDATE_TRANSPORT 26
 #define DONGLE_FEATURE_RESTART_AUDIO 27
 #define DONGLE_FEATURE_READ_BATTERY_STATE 28
+#define DONGLE_FEATURE_GAME_BUFFER 29
 #define DONGLE_SETTINGS_LEASE_ACQUIRE 0
 #define DONGLE_SETTINGS_LEASE_RENEW 1
 #define DONGLE_SETTINGS_LEASE_RELEASE 2
@@ -462,6 +463,14 @@ enum {
 #define DONGLE_VOLUME_AUTHORITY_ACTION_RELEASE 2
 #define DONGLE_VOLUME_AUTHORITY_ACTION_SET_LEVEL 3
 #define DONGLE_VOLUME_AUTHORITY_LEASE_MILLISECONDS 5000
+// Feature 29 reads the saved Game Mode receiver target in milliseconds. Append one target byte to save it while idle. The reply reports the preference, independent of the Game Mode switch and current delay report.
+#define DONGLE_GAME_BUFFER_VERSION 1
+#define DONGLE_GAME_BUFFER_SIZE 2u
+#define DONGLE_GAME_BUFFER_OFFSET_VERSION 0
+#define DONGLE_GAME_BUFFER_OFFSET_TARGET 1
+#define DONGLE_GAME_BUFFER_TARGET_MS_15 15
+#define DONGLE_GAME_BUFFER_TARGET_MS_30 30
+#define DONGLE_GAME_BUFFER_TARGET_MS_60 60
 // Feature 24 response; project version and radio build variant. Read-only.
 #define DONGLE_FIRMWARE_VERSION_VERSION 1
 #define DONGLE_FIRMWARE_VERSION_SIZE 6u

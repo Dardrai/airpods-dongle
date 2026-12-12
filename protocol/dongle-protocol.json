@@ -207,7 +207,8 @@
     {"name": "diagnostic_a2dp_priority", "value": 25, "request_size": 1, "clients": ["usb"]},
     {"name": "airpods_update_transport", "value": 26, "clients": ["usb"]},
     {"name": "restart_audio", "value": 27, "request_size": 6, "clients": ["usb"]},
-    {"name": "read_battery_state", "value": 28, "request_size": 1}
+    {"name": "read_battery_state", "value": 28, "request_size": 1},
+    {"name": "game_buffer", "value": 29, "request_size": [1, 2], "clients": ["usb"]}
   ],
   "settings_snapshot_selectors": [{"name": "legacy", "request": [2]}, {"name": "extended", "request": [2, 1], "selector": 1}],
   "reconnect_policies": [{"name": "manual", "value": 0}, {"name": "automatic", "value": 1}],
@@ -640,6 +641,20 @@
           {"name": "acquire", "value": 0}, {"name": "renew", "value": 1}, {"name": "release", "value": 2}, {"name": "set_level", "value": 3}]}
       ],
       "constants": [{"name": "lease_milliseconds", "value": 5000}]
+    },
+    {
+      "name": "game_buffer",
+      "comment": "Feature 29 reads the saved Game Mode receiver target in milliseconds. Append one target byte to save it while idle. The reply reports the preference, independent of the Game Mode switch and current delay report.",
+      "version": 1,
+      "size": 2,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "target", "offset": 1, "size": 1}
+      ],
+      "groups": [
+        {"name": "target", "values": [
+          {"name": "ms_15", "value": 15}, {"name": "ms_30", "value": 30}, {"name": "ms_60", "value": 60}]}
+      ]
     },
     {
       "name": "firmware_version",

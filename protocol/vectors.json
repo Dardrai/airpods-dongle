@@ -694,7 +694,11 @@
     {"name": "set reconnect policy automatic", "feature": "reconnect_policy", "payload": "1701"},
     {"name": "read firmware version", "feature": "read_firmware_version", "payload": "18"},
     {"name": "read routing status", "feature": "read_routing_status", "payload": "14"},
-    {"name": "read raw battery state", "feature": "read_battery_state", "payload": "1c"}
+    {"name": "read raw battery state", "feature": "read_battery_state", "payload": "1c"},
+    {"name": "read Game Mode buffer", "feature": "game_buffer", "payload": "1d"},
+    {"name": "save 15 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d0f"},
+    {"name": "save 30 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d1e"},
+    {"name": "save 60 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d3c"}
   ],
   "aacp_readback": [
     {
@@ -866,6 +870,7 @@
     {"name": "rejected: renew with a level", "layout": "volume_authority", "valid": false, "hex": "11010700000005", "fields": {"feature": 17, "action": "renew", "token": 7, "level": 5}},
     {"name": "rejected: set level 128", "layout": "volume_authority", "valid": false, "hex": "11030700000080", "fields": {"feature": 17, "action": "set_level", "token": 7, "level": 128}},
     {"name": "rejected: unknown action 4", "layout": "volume_authority", "valid": false, "hex": "11040700000000", "fields": {"feature": 17, "action": 4, "token": 7, "level": 0}},
+    {"name": "saved Game Mode buffer", "layout": "game_buffer", "hex": "011e", "fields": {"version": 1, "target": "ms_30"}},
     {"name": "firmware: standard 0.1.67", "layout": "firmware_version", "hex": "010001430000", "fields": {"version": 1, "major": 0, "minor": 1, "patch": 67, "variant": 0}},
     {"name": "firmware: radio0076 with 16-bit patch", "layout": "firmware_version", "hex": "010102030101", "fields": {"version": 1, "major": 1, "minor": 2, "patch": 259, "variant": 1}}
   ]

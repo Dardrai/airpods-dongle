@@ -182,8 +182,9 @@ Controller handling of that timeout still needs a USB Bluetooth capture.
 
 ## Low-latency continuity
 
-The 30 ms receiver target, 20 ms USB PCM reserve and broader 60 ms transport
-stall tolerance are separate budgets. During steady, owned USB AAC-ELD playback
+The receiver target (60 ms by default), 20 ms USB PCM reserve, 30 ms
+sender deficit threshold and 60 ms transport stall tolerance are independent.
+During steady, owned USB AAC-ELD playback
 with the low target confirmed, the sender now measures elapsed time against the
 audio duration in packets accepted by the Bluetooth stack. Faster submissions
 of retained PCM repay this deficit. After 30 ms above budget, a falling

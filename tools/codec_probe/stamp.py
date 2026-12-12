@@ -15,14 +15,14 @@ def stamp(library, output, label="FDK"):
     write_stamp(output, symbol, f"APDG_{label}_SHA256:{digest}")
 
 
-def write_stamp(output, symbol, value):
-    text = f'const char {symbol}[] = "{value}";\n'
+def write_stamp(output, symbol, value, preamble=""):
+    text = preamble + f'const char {symbol}[] = "{value}";\n'
     if not output.is_file() or output.read_text() != text:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(text)
 
 
-def stamp_source(source, output, game_target):
+def stamp_source(source, output):
     git = ["git", "-C", str(source)]
     try:
         checkout = Path(subprocess.check_output([*git, "rev-parse", "--show-toplevel"], text=True,
@@ -34,7 +34,11 @@ def stamp_source(source, output, game_target):
         checkout, commit, dirty = None, "", "unverified"
     if checkout != source.resolve() or dirty or not re.fullmatch(r"[0-9a-f]{40}", commit):
         commit = "unverified"
-    write_stamp(output, "airpods_source_identity", f"APDG_SOURCE:{commit}:GAME_MS:{game_target}")
+    # Stamp the firmware default. Runtime Game Mode selection does not change it.
+    default_ms = 60
+    write_stamp(output, "airpods_source_identity", f"APDG_SOURCE:{commit}:GAME_MS:{default_ms}",
+                '#include "src/btstack/playback_game_target.h"\n'
+                f'_Static_assert(PLAYBACK_GAME_DEFAULT_MS == {default_ms}u, "Game Mode stamp mismatch");\n')
 
 
 if __name__ == "__main__":
@@ -44,11 +48,8 @@ if __name__ == "__main__":
     mode.add_argument("--source", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--label", default="FDK")
-    parser.add_argument("--game-target", choices=("30", "60"))
     args = parser.parse_args()
     if args.source:
-        if not args.game_target:
-            parser.error("--source requires --game-target")
-        stamp_source(args.source, args.output, args.game_target)
+        stamp_source(args.source, args.output)
     else:
         stamp(args.library, args.output, args.label)

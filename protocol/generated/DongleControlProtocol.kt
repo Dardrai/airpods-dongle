@@ -260,6 +260,8 @@ internal object DongleControlProtocol {
         /** Accepted only from the USB client. */
         const val RESTART_AUDIO = 27
         const val READ_BATTERY_STATE = 28
+        /** Accepted only from the USB client. */
+        const val GAME_BUFFER = 29
     }
 
     object SettingsLeaseAction {
@@ -821,6 +823,24 @@ internal object DongleControlProtocol {
             const val RENEW = 1
             const val RELEASE = 2
             const val SET_LEVEL = 3
+        }
+    }
+
+    /**
+     * Feature 29 reads the saved Game Mode receiver target in milliseconds. Append one target byte
+     * to save it while idle. The reply reports the preference, independent of the Game Mode switch
+     * and current delay report.
+     */
+    object GameBuffer {
+        const val SIZE = 2
+        const val VERSION = 1
+        const val VERSION_OFFSET = 0
+        const val TARGET_OFFSET = 1
+
+        object Target {
+            const val MS_15 = 15
+            const val MS_30 = 30
+            const val MS_60 = 60
         }
     }
 

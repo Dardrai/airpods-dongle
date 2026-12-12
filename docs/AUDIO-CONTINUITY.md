@@ -2,11 +2,25 @@
 
 ## USB return and recovery
 
-Version 0.1.77 requests **30 ms** for steady Game Mode. On a phone handoff
+Game Mode defaults to **60 ms**. The [CLI](CLI.md#game-mode-receiver-buffer)
+can save 15, 30 or 60 ms on each dongle. On a phone handoff
 or a Bluetooth restart after a USB pause, the Pico first restores normal
 buffering at **150 ms**. The USB queue still targets 960 frames (20 ms)
 during steady playback. A receiver report describes the delay at the time
 of the reply. It cannot establish when a listener heard the audio.
+
+On the first USB connection with Game Mode already requested, 0.1.77 could
+go straight to 30 ms. With music already playing, an 11 ms estimate led to
+just 9 ms of refill and sustained distortion. A manual switch to normal
+buffering got a 14 ms estimate and added 136 ms. Playback stayed clean when
+Game Mode was enabled again.
+
+The updated startup path waits for the last silent packet to be accepted.
+If the receiver target is still unknown, the Pico requests 150 ms on the
+owned USB stream, fills the measured shortfall, then waits 500 ms before
+requesting the selected target. The 11 ms regression case now schedules 6,672 frames
+(139 ms). A USB pause during that refill requires a new measurement. A
+live Game Mode toggle on a running stream still uses the direct transition.
 
 The Pico now counts accepted audio from the first warm packet through a
 buffer request and its reply. A reply that leaves the clock at 10 ms keeps
@@ -52,15 +66,17 @@ same low target sounded clean. A report alone cannot verify playback.
 An earlier PC trial requested 30 ms before the first silent packet.
 On a distorted return the AirPods reported zero, then 13 ms on the 15 ms
 request. Switching to 150 ms on that stream produced a 21 ms report and
-a 129 ms refill that cleared the distortion. In 0.1.77, the Pico requests
+a 129 ms refill that cleared the distortion. On these returns, 0.1.77 requests
 30 ms only after the normal refill and settling period. If the last silent packet
 waits for a send grant, the sender carries at most one packet of timing
 debt into the first music packet. The running USB reserve stays at 20 ms.
 
 On the 15 ms preview with the full refill, one PC pause and four phone
 handoffs recovered automatically. The pause sounded clean. The listener
-heard a brief glitch at the start of PC music after handoffs. The 30 ms
-release target still needs its own listening and latency checks.
+heard a brief glitch at the start of PC music after handoffs. With a 45 ms
+gap between accepted packets in the USB timing test, the modeled 30 ms
+receiver ran dry and the 60 ms receiver stayed fed. Both senders caught up
+without restarting. The model cannot establish what a listener will hear.
 
 USB packets can still arrive while the old sender waits for Suspend.
 On admission of a new sender, reset pending USB loss along with sample
@@ -107,7 +123,7 @@ change and its bounded refill are distinct from a confirmed transport restart.
 No inferred RTP skips are introduced. Accepted packets and Apple access units
 retain their normal numbering, refused sends retain their identity, and media
 timestamps survive encoder resets on the same media channel. Host regressions
-cover the 30 ms target, fixed-PCM pacing, explicit USB feedback,
+cover all three Game Mode targets, fixed-PCM pacing, explicit USB feedback,
 short-jitter catch-up and 60/150 ms receiver controls. The pinned SDK tests also
 exercise serialized RTP headers through the new pause and timing cases.
 
@@ -442,7 +458,7 @@ made that decision. The collector retains the raw `a` and `b` fields and adds:
 | Raw field | Decoded field | Meaning |
 | --- | --- | --- |
 | `a` | `accepted_audio_deficit_us` | Accumulated elapsed time minus accepted audio duration, after crediting catch-up submissions, in microseconds. |
-| `b` | `over_budget_us` | Time in microseconds that this deficit has continuously exceeded the receiver budget (30 ms in 0.1.77, 15 ms in the earlier preview). |
+| `b` | `over_budget_us` | Time in microseconds that this deficit has continuously exceeded the 30 ms sender threshold, independent of the selected receiver buffer. |
 
 The event uses the existing 16-byte event record. Feature 11 remains version 1
 and exactly 512 bytes, with the same statistics, paging and sticky USB recovery

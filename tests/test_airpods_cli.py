@@ -267,6 +267,7 @@ class ConnectionDongle(Dongle):
         self.policy_writes = []
         self.policy_reply = None
         self.fail_policy_reply = False
+        self.game_buffer = 30
         self.firmware_reply = bytes((1, 0, 1, 67, 0, 1))
 
     def set(self, data):
@@ -280,7 +281,7 @@ class ConnectionDongle(Dongle):
                 struct.pack_into('<I', self.status, 8, 43)
                 self.status[12:18] = bytes(6)
             return
-        if data[7] != 6 or self.payload[0] not in (20, 21, 23, 24):
+        if data[7] != 6 or self.payload[0] not in (20, 21, 23, 24, 29):
             return super().set(data)
         self.wire_writes.append(bytes(data))
         self.report = bytearray(data)
@@ -315,6 +316,10 @@ class ConnectionDongle(Dongle):
         elif feature == 24:
             assert self.payload == b'\x18'
             self.response = self.firmware_reply
+        elif feature == 29:
+            if len(self.payload) == 2:
+                self.game_buffer = self.payload[1]
+            self.response = bytes((1, self.game_buffer))
         else:
             assert len(self.payload) in (1, 2)
             if len(self.payload) == 2:
@@ -363,7 +368,7 @@ class CliTests(unittest.TestCase):
         with patch.object(airpods, 'Hid') as hid, contextlib.redirect_stdout(io.StringIO()) as output:
             for args in (['help'], ['help', 'set'], ['help', 'mode'], ['help', 'hold-modes'],
                          ['help', 'pair'], ['help', 'connect'], ['help', 'disconnect'], ['help', 'reconnect-policy'],
-                         ['help', 'case-firmware']):
+                         ['help', 'case-firmware'], ['help', 'game-buffer']):
                 self.assertEqual(airpods.main(args), 0)
             for args in (['--help'], ['set', '--help'], ['pair', '--help'], ['reconnect-policy', '--help']):
                 with self.assertRaises(SystemExit) as result:
@@ -372,10 +377,12 @@ class CliTests(unittest.TestCase):
             hid.assert_not_called()
         self.assertIn('transparency', output.getvalue())
         self.assertIn('Examples:', output.getvalue())
+        self.assertIn('game-buffer: 15, 30, 60', output.getvalue())
 
     def test_invalid_arguments_never_open_hardware(self):
         with patch.object(airpods, 'Hid') as hid, contextlib.redirect_stderr(io.StringIO()):
             for args in (['set', 'mode', 'loud'], ['set', 'case-volume', '101'], ['help', 'unknown'],
+                         ['set', 'game-buffer', '0'], ['set', 'game-buffer', '16'], ['set', 'game-buffer', '30ms'],
                          ['pair', 'speaker'], ['pair', 'phone', '--replace'], ['reconnect-policy', 'sometimes']):
                 with self.assertRaises(SystemExit) as result:
                     airpods.main(args)
@@ -723,13 +730,23 @@ class CliTests(unittest.TestCase):
         self.assertFalse(device.routing_writes)
         self.assertFalse(device.basic_writes)
 
+    def test_standby_after_connect_is_not_audio_ownership(self):
+        device = ConnectionDongle()
+        device.supersede = lambda reply: reply.__setitem__(2, 0x61)
+        clock = Clock()
+        with patch.object(airpods.time, 'monotonic', side_effect=lambda: clock.now), \
+             patch.object(airpods.time, 'sleep', side_effect=clock.sleep):
+            with self.assertRaisesRegex(airpods.Unconfirmed, 'connected in standby'):
+                airpods.SettingsClient(device).connection(True)
+        self.assertEqual(len(device.routing_writes), 1)
+
     def test_accepted_routing_does_not_claim_final_state_on_timeout(self):
         device = ConnectionDongle()
         device.complete_after = None
         clock = Clock()
         with patch.object(airpods.time, 'monotonic', side_effect=lambda: clock.now), \
              patch.object(airpods.time, 'sleep', side_effect=clock.sleep):
-            with self.assertRaisesRegex(airpods.Unconfirmed, 'accepted, but its final state was not confirmed'):
+            with self.assertRaisesRegex(airpods.Unconfirmed, 'sent, but its final state was not confirmed'):
                 airpods.SettingsClient(device).connection(True)
         self.assertEqual(len(device.routing_writes), 1)
 
@@ -756,6 +773,53 @@ class CliTests(unittest.TestCase):
         device.reject = 7
         with self.assertRaisesRegex(airpods.Unsupported, 'older than the version report'):
             airpods.SettingsClient(device).firmware()
+
+    def test_game_buffer_cli_queries_before_writing_and_verifies_each_save(self):
+        device = ConnectionDongle()
+        device.status[7] = 0  # Dongle preference works without an active AirPods link.
+        with patch.object(airpods, 'Hid', return_value=device), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(airpods.main(['get', 'game-buffer']), 0)
+            self.assertEqual(airpods.main(['set', 'game-buffer', '30']), 0)
+            self.assertIn('30 ms (unchanged, no write sent)', output.getvalue())
+            self.assertEqual(device.requests, [b'\x1d', b'\x1d'])
+            for ms in (60, 15, 30):
+                device.requests.clear()
+                self.assertEqual(airpods.main(['set', 'game-buffer', str(ms)]), 0)
+                self.assertEqual(device.requests, [b'\x1d', bytes((29, ms)), b'\x1d'])
+                self.assertIn(f'{ms} ms (saved and verified)', output.getvalue())
+
+    def test_game_buffer_does_not_write_to_legacy_or_malformed_devices(self):
+        device = ConnectionDongle()
+        device.status[42] = 0
+        with self.assertRaises(airpods.Unsupported):
+            airpods.SettingsClient(device).game_buffer(60)
+        self.assertFalse(device.wire_writes)
+        device.status[42] = 16
+        device.reject = 7
+        with self.assertRaises(airpods.Unsupported):
+            airpods.SettingsClient(device).game_buffer(60)
+        self.assertEqual(device.requests, [b'\x1d'])
+        for reply in (b'', b'\x01', b'\x02\x1e', b'\x01\x14', b'\x01\x1e\x00'):
+            with patch.object(airpods, 'typed_request', return_value=reply) as request:
+                with self.assertRaisesRegex(RuntimeError, 'Malformed game-buffer'):
+                    airpods.SettingsClient(device).game_buffer(60)
+                request.assert_called_once_with(device, b'\x1d', 42)
+
+    def test_game_buffer_rejections_and_uncertain_writes_never_retry(self):
+        for replies, code, message in (
+            ([airpods.RequestRejected(2)], 1, 'Pause playback'),
+            ([OSError('lost receipt')], 3, 'get game-buffer'),
+            ([b'\x01\x1e'], 3, 'get game-buffer'),
+            ([b'\x01\x3c', b'\x01\x1e'], 3, 'get game-buffer'),
+            ([b'\x01\x3c', airpods.RequestRejected(2)], 3, 'get game-buffer'),
+        ):
+            device = ConnectionDongle()
+            with patch.object(airpods, 'Hid', return_value=device), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    patch.object(airpods, 'typed_request', side_effect=[b'\x01\x1e', *replies]) as request:
+                self.assertEqual(airpods.main(['set', 'game-buffer', '60']), code)
+            self.assertIn(message, err.getvalue())
+            self.assertEqual([call.args[1] for call in request.call_args_list],
+                             [b'\x1d', b'\x1d\x3c'] + [b'\x1d'] * (len(replies) - 1))
 
     def test_reconnect_policy_query_and_verified_save(self):
         device = ConnectionDongle()
@@ -839,6 +903,41 @@ class CliTests(unittest.TestCase):
             hid.assert_called_once_with('PC')
         self.assertTrue(device.closed)
         self.assertEqual(len(device.routing_writes), 1)
+
+    def test_usb_personality_change_only_reads_the_same_picos_routing_receipt(self):
+        class ChangingDongle(ConnectionDongle):
+            serial = 'PC'
+
+            def get(self, report):
+                if self.routing_writes:
+                    raise OSError('USB personality changed')
+                return super().get(report)
+
+        for connect in (True, False):
+            for fault in ('none', 'serial', 'receipt'):
+                original, replacement = ChangingDongle(), ConnectionDongle()
+                replacement.serial = 'OTHER' if fault == 'serial' else 'PC'
+
+                def reopen(serial):
+                    self.assertEqual(serial, 'PC')
+                    replacement.route[:] = original.route
+                    replacement.route[2] = 0x63 if connect else 8
+                    if fault == 'receipt':
+                        replacement.route[28] ^= 1
+                    return replacement
+
+                with patch.object(airpods, 'Hid', side_effect=reopen), patch.object(airpods.time, 'sleep'):
+                    client = airpods.SettingsClient(original)
+                    if fault == 'none':
+                        self.assertIn('connected', client.connection(connect))
+                    else:
+                        with self.assertRaises(airpods.Unconfirmed):
+                            client.connection(connect)
+                self.assertTrue(replacement.closed)
+                self.assertEqual(len(original.routing_writes), 1)
+                self.assertFalse(replacement.routing_writes)
+                if fault == 'serial':
+                    self.assertFalse(replacement.wire_writes)
 
     def test_lost_device_after_routing_write_never_reopens_a_different_board(self):
         class LostDongle(ConnectionDongle):
