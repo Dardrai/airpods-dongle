@@ -734,14 +734,14 @@ pub mod routing_status {
     pub const NONCE_OFFSET: usize = 28;
     pub const NONCE_SIZE: usize = 4;
     pub mod flag {
-        pub const PEER_KNOWN: u8 = 1;
+        pub const OWNERSHIP_KNOWN: u8 = 1;
         pub const AUDIO_OWNED: u8 = 2;
-        pub const HANDOVER_PENDING: u8 = 4;
+        pub const TAKEOVER_PENDING: u8 = 4;
         pub const RELEASED: u8 = 8;
-        pub const HELD: u8 = 16;
+        pub const RELEASE_PENDING: u8 = 16;
         pub const A2DP_CONNECTED: u8 = 32;
         pub const CONTROL_READY: u8 = 64;
-        pub const MICROPHONE_ACTIVE: u8 = 128;
+        pub const MICROPHONE_OR_CALL_BUSY: u8 = 128;
         pub const UNDEFINED_BITS: u8 = 0;
     }
 
@@ -749,7 +749,7 @@ pub mod routing_status {
         pub const IDLE: u8 = 0;
         pub const OWN: u8 = 1;
         pub const MEDIA: u8 = 2;
-        pub const HIJACK: u8 = 3;
+        pub const READY_FOR_START: u8 = 3;
     }
 
     pub mod last_action {

@@ -722,9 +722,9 @@ internal object DongleControlProtocol {
     }
 
     /**
-     * Feature 21 request; answered with a routing_status snapshot. expected_revision must equal the
-     * snapshot revision and nonce must differ from the snapshot nonce; both must be non-zero.
-     * action 0 releases the selected headset to the phone, action 1 takes it over for USB.
+     * Feature 21 returns a routing_status snapshot. Send the current nonzero revision and a fresh
+     * nonzero nonce. Action 0 requests release by the dongle. Action 1 requests takeover by the
+     * dongle. Acceptance records intent only.
      */
     object RoutingHandover {
         const val REQUEST_SIZE = 10
@@ -743,10 +743,9 @@ internal object DongleControlProtocol {
     }
 
     /**
-     * Response to features 20 and 21. A 32-byte routing snapshot: byte 0 is the version, byte 1 the
-     * payload length. peer_address is the selected headset MAC, zero when none is bound. revision
-     * and nonce pair with a routing_handover request. Byte 19 is reserved and currently always
-     * zero.
+     * Features 20 and 21 return this 32-byte snapshot. peer_address identifies the selected headset
+     * even when ownership is unknown. Stage 3 allows a Start attempt subject to routing checks. It
+     * does not prove a takeover message was sent. Byte 19 is reserved and currently zero.
      */
     object RoutingStatus {
         const val SIZE = 32
@@ -771,14 +770,14 @@ internal object DongleControlProtocol {
         const val NONCE_SIZE = 4
 
         object Flag {
-            const val PEER_KNOWN = 1
+            const val OWNERSHIP_KNOWN = 1
             const val AUDIO_OWNED = 2
-            const val HANDOVER_PENDING = 4
+            const val TAKEOVER_PENDING = 4
             const val RELEASED = 8
-            const val HELD = 16
+            const val RELEASE_PENDING = 16
             const val A2DP_CONNECTED = 32
             const val CONTROL_READY = 64
-            const val MICROPHONE_ACTIVE = 128
+            const val MICROPHONE_OR_CALL_BUSY = 128
             /** Bits the protocol leaves undefined; they must be clear. */
             const val UNDEFINED_BITS = 0x00
         }
@@ -787,7 +786,7 @@ internal object DongleControlProtocol {
             const val IDLE = 0
             const val OWN = 1
             const val MEDIA = 2
-            const val HIJACK = 3
+            const val READY_FOR_START = 3
         }
 
         object LastAction {

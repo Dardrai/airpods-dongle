@@ -92,6 +92,13 @@ to test against. Hex strings are raw bytes; enumerated values are spec names.
 | `phone_frames` | an RFCOMM byte stream, whether it is `valid`, and how many `requests` it carries | parse |
 | `layouts` | a typed feature request or response `hex` for one `layout`, its `fields` (integer, value name, or list of flag names; omitted fields are zero) and, for some requests, `valid` | decode, or encode `fields` and compare bytes; validate requests |
 
+The routing examples use revision 10 and a fresh nonce 123 to release, then
+revision 11 and nonce 124 to request takeover. The layout vectors leave
+`peer_address` zero. The [lifecycle test](../tests/playback_lifecycle_test.c)
+checks the six address bytes against the firmware's selected device and rejects
+reuse of nonce 123. See [explicit handover](../docs/CONTROL-EXTENSIONS.md#explicit-routing-handover)
+for the steps on phones without Apple multipoint.
+
 Consumers in this repository: `tests/protocol_vectors_test.c` (production C
 code; `tools/test.py` converts the JSON with `gen_protocol.py --vectors-c`) and
 `tests/test_protocol_vectors.py` (generated Python module and CLI). The exported

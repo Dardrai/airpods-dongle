@@ -254,7 +254,7 @@ LAYOUTS = {
         'version': 1,
         'fields': {'version': (0, 1), 'length': (1, 1), 'flags': (2, 1), 'stage': (3, 1), 'revision': (4, 4), 'control_session': (8, 4), 'peer_address': (12, 6), 'last_action': (18, 1), 'reserved': (19, 1), 'uptime_milliseconds': (20, 4), 'age_milliseconds': (24, 4), 'nonce': (28, 4)},
         'signed': (),
-        'groups': {'flag': {'peer_known': 1, 'audio_owned': 2, 'handover_pending': 4, 'released': 8, 'held': 16, 'a2dp_connected': 32, 'control_ready': 64, 'microphone_active': 128}, 'stage': {'idle': 0, 'own': 1, 'media': 2, 'hijack': 3}, 'last_action': {'none': 0, 'release': 1, 'takeover': 2}},
+        'groups': {'flag': {'ownership_known': 1, 'audio_owned': 2, 'takeover_pending': 4, 'released': 8, 'release_pending': 16, 'a2dp_connected': 32, 'control_ready': 64, 'microphone_or_call_busy': 128}, 'stage': {'idle': 0, 'own': 1, 'media': 2, 'ready_for_start': 3}, 'last_action': {'none': 0, 'release': 1, 'takeover': 2}},
         'flag_groups': ('flag',),
         'constants': {},
     },

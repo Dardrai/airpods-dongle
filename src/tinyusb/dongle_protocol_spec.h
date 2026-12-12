@@ -395,7 +395,7 @@ enum {
 #define DONGLE_FIRMWARE_VERSION_OFFSET_PATCH 3
 #define DONGLE_FIRMWARE_VERSION_SIZE_PATCH 2
 #define DONGLE_FIRMWARE_VERSION_OFFSET_VARIANT 5
-// Feature 21 request; answered with a routing_status snapshot. expected_revision must equal the snapshot revision and nonce must differ from the snapshot nonce; both must be non-zero. action 0 releases the selected headset to the phone, action 1 takes it over for USB.
+// Feature 21 returns a routing_status snapshot. Send the current nonzero revision and a fresh nonzero nonce. Action 0 requests release by the dongle. Action 1 requests takeover by the dongle. Acceptance records intent only.
 #define DONGLE_ROUTING_HANDOVER_REQUEST_SIZE 10u
 #define DONGLE_ROUTING_HANDOVER_OFFSET_FEATURE 0
 #define DONGLE_ROUTING_HANDOVER_OFFSET_ACTION 1
@@ -406,7 +406,7 @@ enum {
 #define DONGLE_ROUTING_HANDOVER_ACTION_RELEASE 0
 #define DONGLE_ROUTING_HANDOVER_ACTION_TAKEOVER 1
 #define DONGLE_ROUTING_HANDOVER_MAXIMUM_ACTION 1
-// Response to features 20 and 21. A 32-byte routing snapshot: byte 0 is the version, byte 1 the payload length. peer_address is the selected headset MAC, zero when none is bound. revision and nonce pair with a routing_handover request. Byte 19 is reserved and currently always zero.
+// Features 20 and 21 return this 32-byte snapshot. peer_address identifies the selected headset even when ownership is unknown. Stage 3 allows a Start attempt subject to routing checks. It does not prove a takeover message was sent. Byte 19 is reserved and currently zero.
 #define DONGLE_ROUTING_STATUS_VERSION 1
 #define DONGLE_ROUTING_STATUS_SIZE 32u
 #define DONGLE_ROUTING_STATUS_OFFSET_VERSION 0
@@ -427,18 +427,18 @@ enum {
 #define DONGLE_ROUTING_STATUS_SIZE_AGE_MILLISECONDS 4
 #define DONGLE_ROUTING_STATUS_OFFSET_NONCE 28
 #define DONGLE_ROUTING_STATUS_SIZE_NONCE 4
-#define DONGLE_ROUTING_STATUS_FLAG_PEER_KNOWN 1
+#define DONGLE_ROUTING_STATUS_FLAG_OWNERSHIP_KNOWN 1
 #define DONGLE_ROUTING_STATUS_FLAG_AUDIO_OWNED 2
-#define DONGLE_ROUTING_STATUS_FLAG_HANDOVER_PENDING 4
+#define DONGLE_ROUTING_STATUS_FLAG_TAKEOVER_PENDING 4
 #define DONGLE_ROUTING_STATUS_FLAG_RELEASED 8
-#define DONGLE_ROUTING_STATUS_FLAG_HELD 16
+#define DONGLE_ROUTING_STATUS_FLAG_RELEASE_PENDING 16
 #define DONGLE_ROUTING_STATUS_FLAG_A2DP_CONNECTED 32
 #define DONGLE_ROUTING_STATUS_FLAG_CONTROL_READY 64
-#define DONGLE_ROUTING_STATUS_FLAG_MICROPHONE_ACTIVE 128
+#define DONGLE_ROUTING_STATUS_FLAG_MICROPHONE_OR_CALL_BUSY 128
 #define DONGLE_ROUTING_STATUS_STAGE_IDLE 0
 #define DONGLE_ROUTING_STATUS_STAGE_OWN 1
 #define DONGLE_ROUTING_STATUS_STAGE_MEDIA 2
-#define DONGLE_ROUTING_STATUS_STAGE_HIJACK 3
+#define DONGLE_ROUTING_STATUS_STAGE_READY_FOR_START 3
 #define DONGLE_ROUTING_STATUS_LAST_ACTION_NONE 0
 #define DONGLE_ROUTING_STATUS_LAST_ACTION_RELEASE 1
 #define DONGLE_ROUTING_STATUS_LAST_ACTION_TAKEOVER 2
