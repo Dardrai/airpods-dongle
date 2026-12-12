@@ -955,8 +955,9 @@ static void idle_inputs_and_preferences_do_not_reclaim_the_buds(void) {
 }
 
 static void handover_release_preserves_pairing_and_requires_a_current_intent(void) {
-    uint8_t out[32];
-    address[0]=1;memset(address+1,0,5);
+    uint8_t out[DONGLE_ROUTING_STATUS_SIZE];
+    const uint8_t selected[6]={0x02,0x11,0x22,0x33,0x44,0x55};
+    memcpy(address,selected,sizeof(selected));
     playback_released=profile_pending=profile_reconnect=a2dp_connect_pending=false;
     mic_requested=mic_active=mic_prepare_open=mic_recovery_pending=false;
     phone_output_recovery=suspend_recovery_pending=call_active=call_opened=false;
@@ -964,10 +965,18 @@ static void handover_release_preserves_pairing_and_requires_a_current_intent(voi
     a2dp_is_connected_flag=true;a2dp_accept_incoming=true;
     media_tracker=(a2dp_media_sending_context_t){.avdtp_cid=20,.avrcp_cid=21,.streaming=true};
     connection_requested=false;
-    routing_state=(aacp_routing_state_t){.revision=10};
+    routing_state=(aacp_routing_state_t){.revision=10,.nonce=122,.action=2};
     unsigned original_scans=scans,original_keys=keys_dropped,original_retirements=selected_retirements;
     unsigned original_disconnects=disconnects;
     assert(dongle_routing_snapshot(out,31)==0);
+    // A selected headset and an open link alone do not establish ownership.
+    audio_owned=false;
+    assert(dongle_routing_snapshot(out,sizeof(out))==32);
+    assert(DONGLE_ROUTING_STATUS_SIZE_PEER_ADDRESS==sizeof(selected));
+    assert(!memcmp(out+DONGLE_ROUTING_STATUS_OFFSET_PEER_ADDRESS,selected,sizeof(selected)));
+    assert(!(out[DONGLE_ROUTING_STATUS_OFFSET_FLAGS]&
+        (DONGLE_ROUTING_STATUS_FLAG_OWNERSHIP_KNOWN|DONGLE_ROUTING_STATUS_FLAG_AUDIO_OWNED)));
+    audio_owned=true;
     assert(dongle_routing_snapshot(out,32)==32 && out[0]==1 && out[1]==32 && (out[2]&32));
     assert(dongle_routing_request(0,9,123)==DONGLE_STALE && disconnects==original_disconnects);
     assert(dongle_routing_request(0,10,0)==DONGLE_MALFORMED);
@@ -979,7 +988,8 @@ static void handover_release_preserves_pairing_and_requires_a_current_intent(voi
     assert(dongle_routing_request(0,10,123)==DONGLE_ACCEPTED);
     audio_owned=false; // The production AACP teardown revokes authority immediately.
     assert(disconnects==original_disconnects+1 && !a2dp_accept_incoming && playback_released);
-    assert(scans==original_scans && keys_dropped==original_keys && selected_retirements==original_retirements && address[0]==1);
+    assert(scans==original_scans && keys_dropped==original_keys && selected_retirements==original_retirements);
+    assert(!memcmp(address,selected,sizeof(selected)));
     assert(dongle_routing_snapshot(out,32)==32 && (out[2]&16) && !(out[2]&8));
     assert(dongle_u32(out+4)==11 && dongle_u32(out+28)==123 && out[18]==1);
     assert(dongle_routing_request(0,10,123)==DONGLE_STALE && disconnects==original_disconnects+1);
@@ -990,6 +1000,8 @@ static void handover_release_preserves_pairing_and_requires_a_current_intent(voi
     assert(dongle_routing_snapshot(out,32)==32 && (out[2]&16));
     media_tracker.avdtp_cid=0;
     assert(dongle_routing_snapshot(out,32)==32 && (out[2]&8) && !(out[2]&16));
+    assert(!memcmp(out+DONGLE_ROUTING_STATUS_OFFSET_PEER_ADDRESS,selected,sizeof(selected)));
+    assert(dongle_routing_request(1,11,123)==DONGLE_STALE); // Latest revision but reused release nonce.
     unsigned original_connects=connects;
     now+=60000;dongle_playback_poll();avdtp_source_establish_stream();
     assert(connects==original_connects && !a2dp_accept_incoming);
@@ -1004,6 +1016,7 @@ static void handover_release_preserves_pairing_and_requires_a_current_intent(voi
 static void handover_restores_game_mode_only_on_its_original_owner(void) {
     for(unsigned override=0;override<3;++override){
         address[0]=1;memset(address+1,0,5);
+        memcpy(game_peer,address,sizeof(address));
         playback_released=playback_release_pending=profile_pending=profile_reconnect=a2dp_connect_pending=false;
         mic_requested=mic_active=mic_prepare_open=mic_recovery_pending=false;
         phone_output_recovery=suspend_recovery_pending=call_active=call_opened=false;

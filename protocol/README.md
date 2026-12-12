@@ -6,7 +6,8 @@ error codes, typed feature IDs, cached report slots, the settings snapshot
 layout, the AirPods setting catalog with value domains, the per-model
 setting profiles, the request and response layouts of the typed features
 (audio profile, performance, nearby finder, physical volume, volume
-authority) and the USB identity and HID collection. It describes what the firmware does; where the prose in
+authority, firmware version, routing handover and routing status) and the
+USB identity and HID collection. It describes what the firmware does; where the prose in
 `docs/USB-CONTROL.md` or `docs/CONTROL-EXTENSIONS.md` disagrees, the spec and
 the firmware win.
 
@@ -90,6 +91,13 @@ to test against. Hex strings are raw bytes; enumerated values are spec names.
 | `setting_values` | per setting, `valid` and `invalid` values | value-domain check |
 | `phone_frames` | an RFCOMM byte stream, whether it is `valid`, and how many `requests` it carries | parse |
 | `layouts` | a typed feature request or response `hex` for one `layout`, its `fields` (integer, value name, or list of flag names; omitted fields are zero) and, for some requests, `valid` | decode, or encode `fields` and compare bytes; validate requests |
+
+The routing examples use revision 10 and a fresh nonce 123 to release, then
+revision 11 and nonce 124 to request takeover. The layout vectors leave
+`peer_address` zero. The [lifecycle test](../tests/playback_lifecycle_test.c)
+checks the six address bytes against the firmware's selected device and rejects
+reuse of nonce 123. See [explicit handover](../docs/CONTROL-EXTENSIONS.md#explicit-routing-handover)
+for the steps on phones without Apple multipoint.
 
 Consumers in this repository: `tests/protocol_vectors_test.c` (production C
 code; `tools/test.py` converts the JSON with `gen_protocol.py --vectors-c`) and

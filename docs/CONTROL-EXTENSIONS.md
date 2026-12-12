@@ -157,6 +157,28 @@ Feature 23 provides a separate, explicit opt-in to autonomous saved-peer retries
 | 24–27 | Pending takeover age in milliseconds, otherwise zero |
 | 28–31 | Last accepted automatic request nonce, otherwise zero |
 
+The `routing_handover` request uses `action` 0 for release and 1 for takeover.
+The `routing_status` reply uses a different `last_action` encoding (0 none,
+1 release, 2 takeover). The `flag` and `stage` groups describe bytes 2 and 3.
+A saved `peer_address` can be present while `ownership_known` is clear.
+`microphone_or_call_busy` includes a pending microphone request and an open call.
+
+Stage 0 is the initial or idle stage. Stages 1 and 2 follow the OWN and MEDIA
+messages. Stage 3 (`ready_for_start`) permits a Start attempt if the other
+routing checks pass. The dongle can reach it without sending HIJACK when
+there is no other known host or the AirPods report exclusive ownership.
+Check `audio_owned` separately.
+
+For a phone without Apple multipoint, switch one connection at a time.
+
+1. Request release on the dongle. While `release_pending` (0x10) is set,
+   keep checking feature 20 for `released` (0x08).
+2. Once released, select the AirPods in the phone's Bluetooth settings.
+   The dongle cannot initiate the phone's connection.
+3. To return to the PC, disconnect the AirPods on the phone first. Then press
+   the dongle button once, use Connect, or request takeover with the latest
+   revision and a fresh nonce. Check `audio_owned` before reporting success.
+
 An accepted release is not its completion. Released requires actual signaling
 closure, no pending media connection and no local audio authority. While closure
 is pending, automatic acquisition returns busy; a newer manual choice can still
