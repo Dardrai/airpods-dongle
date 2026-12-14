@@ -207,6 +207,24 @@ class UpdateTransport:
         if self.finished or self.token is None:
             raise RuntimeError('No active AirPods update transport')
 
+    def route_hints(self):
+        """Optional same-session route IDs. Every peer still needs fresh identification."""
+        self._active()
+        try:
+            data = self._rpc(8)
+        except Unsupported:
+            return ()
+        except RequestRejected as error:
+            if error.code == 1:  # Older firmware rejects unknown actions as malformed.
+                return ()
+            raise
+        if len(data) != 5 or data[0] != VERSION:
+            raise RuntimeError('Malformed AirPods route hints')
+        routes = tuple(route for route in struct.unpack_from('<HH', data, 1) if route)
+        if 0xffff in routes or len(set(routes)) != len(routes):
+            raise RuntimeError('Invalid AirPods route hints')
+        return routes
+
     def status(self):
         self._active()
         try:
@@ -282,6 +300,7 @@ class UpdateTransport:
             raise
 
     def close(self):
+        interrupted = self.finished
         self.finished = True
         try:
             if self.token is not None:
@@ -289,7 +308,9 @@ class UpdateTransport:
         except ConnectionChanged:
             pass  # The old lease was invalidated before CLOSE could be written.
         except RequestRejected as error:
-            if error.code not in (3, 4):
+            # A retired token repeats its terminal fault even for CLOSE. Keep
+            # any pending Apply readback after an interrupted transfer.
+            if error.code not in (3, 4) and not (interrupted and error.code in (2, 5, 6)):
                 raise
         except RuntimeError:
             # The common RPC can detect generation loss between USB fragments.

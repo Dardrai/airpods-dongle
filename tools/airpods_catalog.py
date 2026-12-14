@@ -1,4 +1,5 @@
-"""Read-only Apple public firmware catalog check for AirPods Pro 3."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Model-bound Apple catalog and firmware package checks from LibrePods."""
 from dataclasses import dataclass
 import base64
 from contextlib import contextmanager
@@ -13,10 +14,52 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 
+@dataclass(frozen=True)
+class Family:
+    name: str
+    catalog: str
+    buds: tuple[str, str]
+    pair_model: str
+    case: str
+    case_tags: tuple[bytes, ...]
+    signing: bytes | None = None
+
+    @property
+    def asset_type(self):
+        return f'com.apple.MobileAsset.UARP.{self.catalog}'
+
+    @property
+    def folder(self):
+        return self.asset_type.replace('.', '_')
+
+
+# The public catalog ID, retail pair number and two UARP peer IDs can differ.
+PRO3 = Family('AirPods Pro 3', 'A3064', ('A3063', 'A3064'), 'A3065', 'A3122',
+              (b'BAPP', b'NERF', b'ROSE', b'STFW'), b'ROSE')
+FAMILIES = (
+    PRO3,
+    Family('AirPods Pro 2 Lightning', 'A2618', ('A2698', 'A2699'), 'A2931', 'A2700',
+           (b'NERF', b'R1FW', b'STFW'), b'R1FW'),
+    Family('AirPods Pro 2 USB-C', 'A3048', ('A3047', 'A3048'), 'A3049', 'A2968',
+           (b'NERF', b'R1FW', b'STFC'), b'R1FW'),
+    Family('AirPods 4', 'A3053', ('A3050', 'A3053'), 'A3054', 'A3058', (b'STFW',)),
+    Family('AirPods 4 ANC', 'A3056', ('A3055', 'A3056'), 'A3057', 'A3059', (b'NERF', b'STFW')),
+    Family('AirPods 5', 'A3532', ('A3531', 'A3532'), 'A3533', 'A3530', (b'STFW',)),
+    Family('AirPods 5 Wireless Charging Case', 'A3440', ('A3439', 'A3440'), 'A3441', 'A3529',
+           (b'NERF', b'STFW')),
+)
+
+
+def family_for_model(model):
+    for family in FAMILIES:
+        if model in family.buds or model == family.pair_model:
+            return family
+    raise RuntimeError('No verified firmware catalog mapping for this AirPods model')
+
+
 HOST = 'mesu.apple.com'
-ASSET_TYPE = 'com.apple.MobileAsset.UARP.A3064'
-FOLDER = ASSET_TYPE.replace('.', '_')
-PATH = f'/assets/macos/{FOLDER}/{FOLDER}.xml'
+ASSET_TYPE = PRO3.asset_type
+FOLDER = PRO3.folder
 MAX_BYTES = 256 * 1024
 MAX_PACKAGE = 64 * 1024 * 1024
 FIRMWARE_IMAGE = 'AssetData/Firmware.acsw/firmware.uarp'
@@ -57,9 +100,9 @@ def _download(host, path, limit, seconds, output):
         conn.close()
 
 
-def fetch_catalog():
+def fetch_catalog(family=PRO3):
     data = io.BytesIO()
-    _download(HOST, PATH, MAX_BYTES, 20, data)
+    _download(HOST, f'/assets/macos/{family.folder}/{family.folder}.xml', MAX_BYTES, 20, data)
     return data.getvalue()
 
 
@@ -113,11 +156,12 @@ class Asset:
     size: int
     sha1: bytes
     sha256: bytes | None
+    family: Family = PRO3
 
 
-def _asset(node):
+def _asset(node, family):
     fields = _fields(node)
-    if (fields.keys() - ASSET_KEYS or _value(fields, 'DeviceName', 'string') != 'A3064' or
+    if (fields.keys() - ASSET_KEYS or _value(fields, 'DeviceName', 'string') != family.catalog or
             _value(fields, 'FormatVersion', 'integer') != '1' or
             _value(fields, '_CompressionAlgorithm', 'string') != 'zip' or
             _value(fields, '_MeasurementAlgorithm', 'string') != 'SHA-1'):
@@ -125,7 +169,7 @@ def _asset(node):
     base = _value(fields, '__BaseURL', 'string')
     path = _value(fields, '__RelativePath', 'string')
     if (not re.fullmatch(r'https://updates\.cdn-apple\.com/(?:[A-Za-z0-9_-]+/)+', base) or
-            not re.fullmatch(rf'{FOLDER}/(?:[0-9a-f]{{40}}|[0-9a-f]{{64}})\.zip', path)):
+            not re.fullmatch(rf'{family.folder}/(?:[0-9a-f]{{40}}|[0-9a-f]{{64}})\.zip', path)):
         raise ValueError('invalid Apple firmware location')
     size = int(_value(fields, '_DownloadSize', 'integer'))
     def digest(key, length):
@@ -136,7 +180,7 @@ def _asset(node):
     if size <= 0:
         raise ValueError('invalid archive size')
     return Asset(_value(fields, 'Build', 'string'), base + path, size, digest('_Measurement', 20),
-                 digest('_Measurement-SHA256', 32) if '_Measurement-SHA256' in fields else None)
+                 digest('_Measurement-SHA256', 32) if '_Measurement-SHA256' in fields else None, family)
 
 
 def _plist(data, limit):
@@ -151,17 +195,17 @@ def _plist(data, limit):
     return _fields(root[0])
 
 
-def latest_asset(data):
+def latest_asset(data, family=PRO3):
     """Accept only a single unambiguous newest entry for the selected catalog."""
     try:
         catalog = _plist(data, MAX_BYTES)
-        if (_value(catalog, 'AssetType', 'string') != ASSET_TYPE or
+        if (_value(catalog, 'AssetType', 'string') != family.asset_type or
                 _value(catalog, 'FormatVersion', 'integer') != '1' or
                 'Assets' not in catalog or catalog['Assets'].tag != 'array'):
             raise ValueError('catalog does not match the model')
         candidates = {}
         for node in catalog['Assets']:
-            asset = _asset(node)
+            asset = _asset(node, family)
             candidates.setdefault(release_order(asset.build), set()).add(asset)
         if not candidates or len(candidates[max(candidates)]) != 1:
             raise ValueError('missing or ambiguous newest build')
@@ -173,13 +217,18 @@ def latest_asset(data):
 def _check_bundle(archive, asset):
     prefix = 'AssetData/Firmware.acsw/'
     entries = archive.namelist()
-    if entries.count(prefix + 'Info.plist') != 1 or entries.count(FIRMWARE_IMAGE) != 1:
-        raise ValueError('missing or duplicate firmware bundle entries')
-    with archive.open(prefix + 'Info.plist') as file:
-        info = _plist(file.read(8193), 8192)
-    if (_value(info, 'CFBundleIdentifier', 'string') != 'com.apple.accessory.updater.payload.A3064' or
-            _value(info, 'FirmwareImageFile', 'string') != 'firmware.uarp'):
-        raise ValueError('bundle is not the expected firmware for AirPods Pro 3')
+    if entries.count(FIRMWARE_IMAGE) != 1:
+        raise ValueError('missing or duplicate firmware image')
+    for name, identifier in (('Info.plist', asset.family.asset_type),
+                             (prefix + 'Info.plist', 'com.apple.accessory.updater.payload.' + asset.family.catalog)):
+        if entries.count(name) != 1:
+            raise ValueError('missing or duplicate firmware bundle identifiers')
+        with archive.open(name) as file:
+            info = _plist(file.read(8193), 8192)
+        if _value(info, 'CFBundleIdentifier', 'string') != identifier:
+            raise ValueError('firmware bundle identifier differs from the selected catalog')
+    if _value(info, 'FirmwareImageFile', 'string') != 'firmware.uarp':
+        raise ValueError('unexpected firmware image name')
     with archive.open(FIRMWARE_IMAGE) as file:
         header = file.read(44)
         if len(header) != 44:
@@ -207,9 +256,9 @@ def _check_bundle(archive, asset):
 def verified_firmware(asset):
     """Yield the bounded SuperBinary image from the exact Apple archive."""
     cdn = 'updates.cdn-apple.com'
-    match = re.fullmatch(rf'https://updates\.cdn-apple\.com(/(?:[A-Za-z0-9_-]+/)+{FOLDER}/(?:[0-9a-f]{{40}}|[0-9a-f]{{64}})\.zip)', asset.url)
-    if not match or not 1 <= asset.size <= MAX_PACKAGE - 44 or not asset.sha256 or len(asset.sha256) != 32:
-        raise RuntimeError('Catalog entry lacks a verifiable AirPods Pro 3 archive')
+    match = re.fullmatch(rf'https://updates\.cdn-apple\.com(/(?:[A-Za-z0-9_-]+/)+{asset.family.folder}/(?:[0-9a-f]{{40}}|[0-9a-f]{{64}})\.zip)', asset.url)
+    if asset.family not in FAMILIES or not match or not 1 <= asset.size <= MAX_PACKAGE - 44 or not asset.sha256 or len(asset.sha256) != 32:
+        raise RuntimeError('Catalog entry lacks a verifiable AirPods archive')
     with tempfile.TemporaryFile() as file:
         if _download(cdn, match[1], asset.size, 180, file) != asset.size:
             raise RuntimeError('Apple firmware archive length does not match the catalog')
@@ -233,6 +282,7 @@ def verified_firmware(asset):
             except (ValueError, zipfile.BadZipFile, ET.ParseError, EOFError) as error:
                 raise RuntimeError('Apple firmware bundle does not match the catalog') from error
             firmware.seek(0)
+            firmware.family = asset.family  # Bind this verified image to its catalog across reconnects.
             yield firmware
 
 

@@ -96,7 +96,7 @@ typedef struct {
 typedef struct {
     bool requested, changed, failed, restore_failed, active;
     bool waiting_tx, waiting_report, low_latency_confirmed, restore_admitting, initial_normal;
-    bool low_sent, repairing_receiver, zero_restart_used;
+    bool low_sent, repairing_receiver, zero_restart_used, live_repair_used;
     uint8_t phase, handoff, restore_zero_reports;
     uint16_t target;
     uint32_t active_since, sent_since, tx_revision, report_revision, usb_start_revision;
@@ -133,6 +133,7 @@ static inline void playback_game_request(playback_game_t *s, bool enabled) {
         return;
     }
     if (s->requested==enabled) return;
+    s->live_repair_used=false;
     if (!s->waiting_tx && !s->waiting_report) playback_game_clear_check(s);
     s->handoff=GAME_HANDOFF_NONE;
     s->requested=enabled;
@@ -178,7 +179,7 @@ static inline void playback_game_retire_target(playback_game_t *s) {
         .phase=restore ? GAME_RESTORING : s->requested ? GAME_PENDING : GAME_OFF};
 }
 static inline void playback_game_session_lost(playback_game_t *s) {
-    s->zero_restart_used=false;
+    s->zero_restart_used=s->live_repair_used=false;
     playback_game_clear_check(s);
     if (s->low_sent || s->waiting_tx || s->waiting_report) {
         playback_game_retire_target(s);

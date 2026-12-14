@@ -2,10 +2,25 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../src/tinyusb/dongle_features.c"
+#if AIRPODS_HEAD_TRACKING
+head_motion_status_t head_motion_status(void) {
+    return (head_motion_status_t){1023, 990, 41, 5, 16, 2, 2, 30, 50, true};
+}
+usb_motion_counts_t usb_motion_counts(void) {return (usb_motion_counts_t){985, 960, 950};}
+#endif
 
 static unsigned setting_writes, profile_writes, game_writes, starts, stops, polls;
 static unsigned legacy_snapshots,extended_snapshots;
 static dongle_readback_t battery_readback;
+void aacp_mic_timing_snapshot(uint8_t *out) {
+    memset(out,0,DONGLE_MIC_TIMING_SIZE);
+    out[0]=1;
+    out[DONGLE_MIC_TIMING_SIZE-1]=0x4e;
+}
+void aacp_primary_snapshot(uint8_t *primary, uint32_t *revision) {
+    *primary = 2;
+    *revision = 41;
+}
 static bool battery_ready;
 static uint32_t battery_session;
 static uint64_t battery_now;
@@ -405,6 +420,38 @@ int main(void) {
         result=policy_failures[i];assert(dongle_features_request(0,buffer,2,out,64,&n)==policy_errors[i] && !n);
         assert(saved_game_buffer==60);
     }
+    uint8_t timing[DONGLE_MIC_TIMING_SIZE]={32};
+    battery_ready=false;
+    assert(dongle_features_request(1,timing,1,timing,sizeof(timing),&n)==7 && !n);
+    assert(dongle_features_request(0,timing,1,timing,sizeof(timing),&n)==4 && !n);
+    battery_ready=true;
+    assert(dongle_features_request(0,timing,2,timing,sizeof(timing),&n)==1 && !n);
+    assert(dongle_features_request(0,timing,1,timing,sizeof(timing)-1,&n)==1 && !n);
+    assert(!dongle_features_request(0,timing,1,timing,sizeof(timing),&n));
+    assert(n==sizeof(timing) && timing[0]==1 && timing[n-1]==0x4e);
+    uint8_t role[12] = {DONGLE_FEATURE_PRIMARY_STATUS};
+    battery_ready=false;
+    assert(dongle_features_request(0,role,1,out,64,&n)==4 && !n);
+    battery_ready=true; battery_session=42;
+    assert(dongle_features_request(1,role,1,out,64,&n)==7 && !n);
+    assert(dongle_features_request(0,role,2,out,64,&n)==1 && !n);
+    assert(dongle_features_request(0,role,1,out,11,&n)==1 && !n);
+    assert(!dongle_features_request(0,role,1,role,sizeof(role),&n) && n==sizeof(role));
+    assert(!memcmp(role,(uint8_t[]){1,2,0,0,41,0,0,0,42,0,0,0},sizeof(role)));
+    uint8_t motion[]={30};
+    assert(dongle_features_request(1,motion,1,out,64,&n)==7 && !n);
+#if AIRPODS_HEAD_TRACKING
+    battery_ready=false;
+    assert(dongle_features_request(0,motion,1,out,64,&n)==4 && !n);
+    battery_ready=true; battery_session=42;
+    assert(dongle_features_request(0,motion,1,out,31,&n)==1 && !n);
+    assert(!dongle_features_request(0,motion,1,out,64,&n) && n==32);
+    assert(!memcmp(out,(uint8_t[]){1,2,16,2,30,1,50,0},8));
+    assert(dongle_u32(out+8)==41 && dongle_u32(out+12)==1023 && dongle_u32(out+16)==990);
+    assert(dongle_u32(out+20)==985 && dongle_u32(out+24)==5 && dongle_u32(out+28)==42);
+#else
+    assert(dongle_features_request(0,motion,1,out,64,&n)==7 && !n);
+#endif
     uint8_t info[8]={24,9};
     assert(dongle_features_request(0,info,2,out,64,&n)==1 && !n);
     assert(dongle_features_request(0,info,1,out,5,&n)==1 && !n);

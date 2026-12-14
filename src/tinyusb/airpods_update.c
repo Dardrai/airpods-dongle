@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "airpods_update.h"
 #include "dongle_protocol.h"
+#include "mtic_reader.h"
 #include "dongle_rpc.h"
 #include "debug_cdc.h"
 #include "../btstack/btstack_aacp.h"
@@ -10,18 +11,22 @@
 #include <stdlib.h>
 
 enum { UARP_TX_BYTES = DONGLE_ATT_MAX * 2, UARP_RX_BYTES = 1024, UARP_RX_DEPTH = 8 };
-enum { UARP_OPEN = 1, UARP_STATUS, UARP_SEND, UARP_READ, UARP_ACK, UARP_CLOSE, UARP_ARM_CDC };
+enum { UARP_OPEN = 1, UARP_STATUS, UARP_SEND, UARP_READ, UARP_ACK, UARP_CLOSE, UARP_ARM_CDC, UARP_ROUTES };
 enum { UARP_LEASE_MS = 5000, UARP_SEND_TIMEOUT_MS = 3000, UARP_MAX_SESSION_MS = 3600000 };
 static uint32_t token_counter;
+// A peer may advertise its route only once on an AACP link. Keep only the
+// two downstream IDs for fresh read-only probes, never identity or version.
+static uint16_t route_hints[2];
 static struct {
     uint8_t *tx, *rx;
     uint32_t token, generation, channel_session, finalized, staged, rx_ack, started, touched, staged_at, cdc_epoch;
     uint16_t total, filled, max_tx, rx_sizes[UARP_RX_DEPTH], read_at, used;
     uint8_t peer[6], head, count, fault;
-    bool cdc_armed;
+    bool cdc_armed, mtic;
 } update;
 // Keep the full RX capacity only while an idle-audio update session owns it.
-_Static_assert(sizeof(update) + sizeof(token_counter) <= 128, "Inactive updater state must stay small");
+_Static_assert(sizeof(update) + sizeof(token_counter) + sizeof(route_hints) <= 128, "Inactive updater state must stay small");
+_Static_assert(sizeof(mtic_reader_t) <= UARP_RX_BYTES, "MTIC workspace must fit the shared idle RX allocation");
 
 static uint16_t get_le16(const uint8_t *p) { return p[0] | ((uint16_t)p[1] << 8); }
 static uint16_t get_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
@@ -46,44 +51,57 @@ static void stop(uint8_t reason) {
     free(rx);
     dongle_att_release_update_storage();
 }
-void airpods_update_cancel(void) { stop(DONGLE_RPC_ERROR_STALE); }
+void airpods_update_cancel(void) {
+    // Primary and link changes also invalidate hints between USB transactions.
+    memset(route_hints, 0, sizeof(route_hints));
+    stop(DONGLE_RPC_ERROR_STALE);
+}
 void airpods_update_poll(void) {
     if (!update.tx) return;
     uint32_t now = btstack_run_loop_get_time_ms();
     if (!dongle_rpc_usb_current(update.generation) || aacp_control_session() != update.channel_session ||
-        !aacp_update_mtu(update.peer)) stop(DONGLE_RPC_ERROR_STALE);
+        !aacp_update_mtu(update.peer)) airpods_update_cancel();
     else if (update.cdc_armed && (!debug_cdc_terminal_connected() || debug_cdc_terminal_generation()!=update.cdc_epoch))
         stop(DONGLE_RPC_ERROR_STALE);
     else if (update_audio_busy()) stop(DONGLE_RPC_ERROR_BUSY);
-    else if (now-update.touched >= UARP_LEASE_MS || now-update.started >= UARP_MAX_SESSION_MS ||
+    else if (now-update.touched >= UARP_LEASE_MS ||
+             now-update.started >= (update.mtic ? DONGLE_MTIC_STATUS_SESSION_MS : UARP_MAX_SESSION_MS) ||
              (update.staged && update.filled == update.total && now-update.staged_at >= UARP_SEND_TIMEOUT_MS))
         stop(DONGLE_RPC_ERROR_TIMEOUT);
 }
 static uint8_t open_session(const uint8_t *p, uint16_t n, uint8_t *out, uint16_t cap, uint16_t *len) {
-    if (n != 13 || cap < 10 || p[2] != 1) return DONGLE_RPC_ERROR_MALFORMED;
+    bool mtic = p[0] == DONGLE_FEATURE_MTIC_READ;
+    if (n != 13 || cap < (mtic ? 5 : 10) || p[2] != 1) return DONGLE_RPC_ERROR_MALFORMED;
     if (update.tx || update_audio_busy()) return DONGLE_RPC_ERROR_BUSY;
     uint32_t gen = dongle_u32(p+9);
     if (!gen || !dongle_rpc_usb_current(gen)) return DONGLE_RPC_ERROR_STALE;
     uint16_t mtu = aacp_update_mtu(p+3);
     if (!mtu) return DONGLE_RPC_ERROR_DISCONNECTED;
-    if (mtu < 14) return DONGLE_RPC_ERROR_UNSUPPORTED;
+    if (mtu < (mtic ? 44 : 14)) return DONGLE_RPC_ERROR_UNSUPPORTED;
     uint8_t *tx = dongle_att_acquire_update_storage();
     if (!tx) return DONGLE_RPC_ERROR_BUSY;
-    uint8_t *rx = calloc(UARP_RX_BYTES, sizeof(*rx));
+    uint8_t *rx = calloc(mtic ? sizeof(mtic_reader_t) : UARP_RX_BYTES, sizeof(*rx));
     if (!rx) {
         dongle_att_release_update_storage();
         return DONGLE_RPC_ERROR_BUSY;
     }
+    uint32_t session = aacp_control_session();
+    if (update.generation != gen || update.channel_session != session || memcmp(update.peer,p+3,6))
+        memset(route_hints, 0, sizeof(route_hints));
     memset(&update,0,sizeof(update));
+    update.mtic = mtic;
     update.rx = rx;
     update.max_tx = mtu < UARP_TX_BYTES ? mtu : UARP_TX_BYTES;
     update.token = token_counter = next_number(token_counter);
     update.generation = gen;
-    update.channel_session = aacp_control_session();
+    update.channel_session = session;
     update.started = update.touched = btstack_run_loop_get_time_ms();
     memcpy(update.peer,p+3,6);
-    out[0]=1; dongle_put32(out+1,update.token); put_le16(out+5,update.max_tx);
-    put_le16(out+7,UARP_RX_BYTES); out[9]=UARP_RX_DEPTH; *len=10;
+    out[0]=1; dongle_put32(out+1,update.token); *len=5;
+    if (!mtic) {
+        put_le16(out+5,update.max_tx);
+        put_le16(out+7,UARP_RX_BYTES); out[9]=UARP_RX_DEPTH; *len=10;
+    }
     update.tx = tx; // Publish ownership only after both buffers and metadata exist.
     return 0;
 }
@@ -128,11 +146,28 @@ bool airpods_update_can_send(void) {
     return true;
 }
 void airpods_update_receive(const uint8_t *p, uint16_t n) {
-    if (!update.tx) return;
+    // Withdrawals can arrive after the host has closed its discovery token.
+    if (n == 16 && get_be16(p+8) == 0x19 && valid_frame(p,n)) {
+        uint16_t route = get_be16(p+14);
+        for (unsigned i=0; i<2; ++i)
+            if (route_hints[i] == route) route_hints[i] = 0;
+    }
     airpods_update_poll();
     if (!update.tx) return;
     if (n>UARP_RX_BYTES-update.used || update.count==UARP_RX_DEPTH || !valid_frame(p,n)) {
         stop(DONGLE_RPC_ERROR_TRANSPORT); return;
+    }
+    if (update.mtic) {
+        uint8_t fault = mtic_receive((mtic_reader_t *)update.rx, get_be16(p+8), p+14, n-14, update.staged != 0);
+        if (fault) stop(fault);
+        return;
+    }
+    if (n == 16 && get_be16(p+8) == 0x17) {
+        uint16_t route = get_be16(p+14);
+        if (route && route != UINT16_MAX && route != route_hints[0] && route != route_hints[1]) {
+            if (!route_hints[0]) route_hints[0] = route;
+            else if (!route_hints[1]) route_hints[1] = route;
+        }
     }
     uint16_t at=(update.read_at+update.used)%UARP_RX_BYTES;
     uint16_t first=n<UARP_RX_BYTES-at ? n : UARP_RX_BYTES-at;
@@ -146,10 +181,13 @@ uint8_t airpods_update_request(uint8_t client,bool cdc,const uint8_t *p,uint16_t
     *len=0;
     if (client!=DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
     if (n<2) return DONGLE_RPC_ERROR_MALFORMED;
+    bool mtic = p[0] == DONGLE_FEATURE_MTIC_READ;
+    if ((mtic && cdc) || (!mtic && p[0] != DONGLE_FEATURE_AIRPODS_UPDATE_TRANSPORT))
+        return DONGLE_RPC_ERROR_UNSUPPORTED;
     airpods_update_poll();
     bool data_action=p[1]>=UARP_STATUS && p[1]<=UARP_ACK;
     if (cdc && !data_action) return DONGLE_RPC_ERROR_UNSUPPORTED;
-    if (p[1]==0) {
+    if (!mtic && p[1]==0) {
         uint8_t address[6];
         if (n!=2 || cap<5) return DONGLE_RPC_ERROR_MALFORMED;
         if (!aacp_control_address(address) || !aacp_update_mtu(address)) return DONGLE_RPC_ERROR_DISCONNECTED;
@@ -157,13 +195,36 @@ uint8_t airpods_update_request(uint8_t client,bool cdc,const uint8_t *p,uint16_t
     }
     if (p[1]==UARP_OPEN) return open_session(p,n,out,cap,len);
     if (n<6) return DONGLE_RPC_ERROR_MALFORMED;
-    if (!update.token || dongle_u32(p+2)!=update.token) return DONGLE_RPC_ERROR_STALE;
+    if (mtic != update.mtic || !update.token || dongle_u32(p+2)!=update.token) return DONGLE_RPC_ERROR_STALE;
     if (!update.tx) return update.fault;
+    if (mtic) {
+        if (p[1] == DONGLE_MTIC_STATUS_OPERATION_CLOSE && n == 6) {
+            stop(DONGLE_RPC_ERROR_STALE);
+            return 0;
+        }
+        uint16_t bytes;
+        uint32_t seq = next_number(update.finalized);
+        uint8_t result = mtic_request((mtic_reader_t *)update.rx, p, n, out, cap, len,
+                                      update.tx, &bytes, update.staged != 0, (uint16_t)seq);
+        if (result) return result;
+        update.touched = btstack_run_loop_get_time_ms();
+        if (bytes) {
+            update.staged = seq;
+            update.total = update.filled = bytes;
+            update.staged_at = update.touched;
+            aacp_update_schedule();
+        }
+        return 0;
+    }
     if (data_action && cdc!=update.cdc_armed) return DONGLE_RPC_ERROR_BUSY;
     update.touched=btstack_run_loop_get_time_ms();
     uint16_t head_size=update.count?update.rx_sizes[update.head]:0;
     uint32_t head_number=update.count?next_number(update.rx_ack):0;
     switch (p[1]) {
+        case UARP_ROUTES:
+            if (n!=6 || cap<5) break;
+            out[0]=1; put_le16(out+1,route_hints[0]); put_le16(out+3,route_hints[1]);
+            *len=5; return 0;
         case UARP_STATUS:
             if (n!=6 || cap<18) break;
             out[0]=1; dongle_put32(out+1,update.finalized); dongle_put32(out+5,update.staged);
@@ -192,7 +253,7 @@ uint8_t airpods_update_request(uint8_t client,bool cdc,const uint8_t *p,uint16_t
         }
         case UARP_CLOSE:
             if (n!=6) break;
-            airpods_update_cancel(); return 0;
+            stop(DONGLE_RPC_ERROR_STALE); return 0;
         case UARP_ARM_CDC:
             if (n!=6) break;
             if (!debug_cdc_arm_update(update.token,&update.cdc_epoch)) return DONGLE_RPC_ERROR_BUSY;

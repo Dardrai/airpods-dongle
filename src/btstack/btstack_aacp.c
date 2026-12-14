@@ -29,6 +29,7 @@
 #include "btstack_aacp.h"
 #include "playback_game_target.h"
 #include "aacp_mic_dec.h"
+#include "aacp_mic_timing.h"
 #include "btstack_avdtp_source.h"
 #include "dongle_settings.h"
 #include "btstack_ble_scan.h"
@@ -92,7 +93,12 @@ static uint32_t mic_read(aacp_mic_owner_t owner, int16_t *pcm, uint32_t frames) 
     atomic_flag_clear_explicit(&mic_reader, memory_order_release);
     return copied;
 }
-uint32_t aacp_mic_usb_read(int16_t *pcm, uint32_t frames) { return mic_read(AACP_MIC_USB, pcm, frames); }
+uint32_t aacp_mic_usb_read(int16_t *pcm, uint32_t frames) {
+    uint32_t got = mic_read(AACP_MIC_USB, pcm, frames);
+    if (got < frames)
+        atomic_fetch_add_explicit(&mic_usb_underfill, frames - got, memory_order_relaxed);
+    return got;
+}
 uint32_t aacp_mic_call_read(int16_t *pcm, uint32_t frames) { return mic_read(AACP_MIC_CALL, pcm, frames); }
 
 #define AACP_PSM              0x1001
@@ -186,14 +192,20 @@ static uint32_t research_since;
 static uint32_t research_eq_revision;
 static bool research_pending;
 static int research_result;
+static struct {
+    uint32_t session, start, metadata, revision, completed_at;
+    uint8_t sent;
+    bool active;
+} charge;
 static uint8_t model_report[384], hearing_report[11], assist_report[11], pme_report[140], ear_report[32], eq_report[13];
-static uint8_t case_information_report[31];
+static uint8_t case_information_report[31], hearing_support_report[11];
 typedef struct { uint8_t *packet; uint16_t capacity, length; uint32_t updated, revision; } cached_report_t;
 static cached_report_t reports[] = {
     {model_report, sizeof(model_report), 0, 0, 0}, {hearing_report, sizeof(hearing_report), 0, 0, 0},
     {assist_report, sizeof(assist_report), 0, 0, 0}, {pme_report, sizeof(pme_report), 0, 0, 0},
     {ear_report, sizeof(ear_report), 0, 0, 0}, {eq_report, sizeof(eq_report), 0, 0, 0},
-    {case_information_report, sizeof(case_information_report), 0, 0, 0}
+    {case_information_report, sizeof(case_information_report), 0, 0, 0},
+    {hearing_support_report, sizeof(hearing_support_report), 0, 0, 0}
 };
 static dongle_readback_t control_readback;
 static dongle_settings_t settings;
@@ -206,8 +218,9 @@ static uint32_t receive_buffer_serial;
 static uint16_t receive_buffer_last;
 static uint8_t pair_irk[16], pair_advertising_key[16], pair_key_address[6];
 static bool pair_irk_known, pair_case_supported;
-static uint32_t control_session;
+static uint32_t control_session, primary_revision = 1;
 static uint8_t update_primary;
+static bool primary_swap_pending;
 static uint8_t update_media_host[6];
 // Validated AudioSource CALL state belongs to the current AACP peer/session.
 static bool foreign_call;
@@ -270,10 +283,20 @@ static const uint8_t control_anc[] = {AACP_HEADER_BYTES,AACP_OPCODE_CONTROL_COMM
     DONGLE_SETTING_LISTENING_MODE,DONGLE_LISTENING_MODE_ANC,0,0,0};
 static const uint8_t control_transparency[] = {AACP_HEADER_BYTES,AACP_OPCODE_CONTROL_COMMAND,0,
     DONGLE_SETTING_LISTENING_MODE,DONGLE_LISTENING_MODE_TRANSPARENCY,0,0,0};
-static void control_reset(void) {
-    update_primary = 0;
-    memset(update_media_host,0,sizeof(update_media_host));
+static void primary_boundary(uint8_t primary) {
+    if (++primary_revision == 0) ++primary_revision;
+    update_primary = primary;
+    primary_swap_pending = primary == 0;
+    mic_timing_primary(primary);
+    if (charge.active) charge.start = 0;
     airpods_update_cancel();
+}
+
+static void control_reset(void) {
+    memset(&mic_timing, 0, sizeof(mic_timing));
+    primary_boundary(0);
+    primary_swap_pending = false;
+    memset(update_media_host,0,sizeof(update_media_host));
 #if AIRPODS_HEAD_TRACKING
     head_motion_reset();
 #endif
@@ -344,6 +367,7 @@ static void aacp_schedule_retry(void);
 static void aacp_try_mic_start(void);
 
 static void aacp_mic_teardown(void) {
+    mic_timing_freeze(&mic_timing, btstack_run_loop_get_time_ms());
     atomic_store_explicit(&mic_usb_progress_ms, 0, memory_order_release);
     aacp_mic_running = false;
     aacp_mic_preparing = false;
@@ -955,6 +979,10 @@ void aacp_routing_report(diagnostic_write_t write) {
 }
 
 uint32_t aacp_control_session(void) { return control_session; }
+void aacp_primary_snapshot(uint8_t *primary, uint32_t *revision) {
+    *primary = update_primary;
+    *revision = primary_revision;
+}
 bool aacp_other_host_audio_active(void) {
     return foreign_call || routing.remote == REMOTE_ACTIVE || aacp_route_address_valid(update_media_host);
 }
@@ -1121,6 +1149,7 @@ bool aacp_control_anc(uint8_t mode) {
 }
 
 void aacp_research_cancel(void) {
+    charge.active=false;
     unsigned kept = 0;
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
         aacp_pkt_t packet = aacp_tx_get((aacp_tx_head + i) % AACP_TX_QUEUE_LEN);
@@ -1174,6 +1203,65 @@ bool aacp_research_send(const uint8_t *packet, uint16_t length) {
     research_pending = false;
     return false;
 }
+// Only this transaction can construct the prediction clear and timed window.
+// The generic research packet allowlist stays unchanged.
+#define CHARGE_WINDOW_SECONDS (4u * 3600u)
+static const setting_report_t *charge_report(void) {
+    return &settings.reports[setting_index(DONGLE_SETTING_OPTIMIZED_CHARGING)];
+}
+static bool charge_current(void) {
+    const setting_report_t *limit=charge_report();
+    return charge.session==control_session && charge.start && !primary_swap_pending && settings.supports_charge_window &&
+        charge.metadata==reports[0].revision && charge.revision==limit->revision &&
+        limit->known && limit->value==DONGLE_SETTING_OPTIMIZED_CHARGING_ON &&
+        bt_hci_selected_bond(aacp_addr) && aacp_secure_control_peer(aacp_addr);
+}
+uint8_t aacp_charge_start(uint32_t session, const uint8_t clock_body[35]) {
+    uint8_t clock[41]={4,0,4,0,0x1b,0};
+    memcpy(clock+6,clock_body,35);
+    uint32_t start=dongle_u32(clock_body);
+    if (!start || start>UINT32_MAX-CHARGE_WINDOW_SECONDS || !research_valid(clock,sizeof(clock)))
+        return DONGLE_RPC_ERROR_MALFORMED;
+    if (!session || session!=control_session || !aacp_control_ready()) return DONGLE_RPC_ERROR_STALE;
+    if (!settings.supports_charge_window) return DONGLE_RPC_ERROR_UNSUPPORTED;
+    if (charge.active || research_pending || research_result || setting_pending || setting_result ||
+        aacp_mic_requested() || aacp_mic_active() ||
+        (charge.sent==3 && charge.session==session &&
+         (uint32_t)(btstack_run_loop_get_time_ms()-charge.completed_at)<5000u)) return DONGLE_RPC_ERROR_BUSY;
+    charge.session=session;
+    charge.start=start;
+    charge.metadata=reports[0].revision;
+    charge.revision=charge_report()->revision;
+    charge.sent=0;
+    if (!charge_current()) return DONGLE_RPC_ERROR_STALE;
+    charge.active=true;
+    if (aacp_research_send(clock,sizeof(clock))) return 0;
+    charge.active=false;
+    return DONGLE_RPC_ERROR_BUSY;
+}
+int aacp_charge_take(uint8_t *sent) {
+    int result=aacp_research_take();
+    if (!result) return 0;
+    *sent=charge.sent;
+    if (result==1 && charge.active && charge.sent<3 && charge_current() &&
+        aacp_tx_count<AACP_TX_QUEUE_LEN-2) {
+        static const uint8_t clear[21]={4,0,4,0,0x17,0,0,0,2,0,9,0,1};
+        static const uint8_t window[25]={4,0,4,0,0x59,0,17,0,1};
+        bool final=charge.sent==2;
+        uint16_t length=final ? sizeof(window) : sizeof(clear);
+        memcpy(research_tx,final ? window : clear,length);
+        if (final) {
+            // Both LE u64 timestamps have zero high words by construction.
+            dongle_put32(research_tx+9,charge.start);
+            dongle_put32(research_tx+17,charge.start+CHARGE_WINDOW_SECONDS);
+        }
+        research_pending=true;
+        if (aacp_tx_enqueue(research_tx,length)) return 0;
+        research_pending=false;
+    }
+    charge.active=false;
+    return 1; // Even an interrupted sequence returns its known prefix, never retries.
+}
 int aacp_research_take(void) {
     int result = research_result;
     research_result = 0;
@@ -1211,7 +1299,9 @@ static void research_cache(const uint8_t *p, uint16_t n) {
         // The 31-byte version has one name byte before the terminator and ten-byte extension.
         if (p[18] != 1 || !p[19] || p[19] >= 0x80 || p[20]) return;
         slot = DONGLE_CACHED_REPORT_CASE_INFORMATION - 2;
-    }
+    } else if (opcode==AACP_OPCODE_CONTROL_COMMAND && n>=7 &&
+               p[AACP_CONTROL_COMMAND_OFFSET_IDENTIFIER]==AACP_CONTROL_HEARING_SUPPORT)
+        slot = DONGLE_CACHED_REPORT_HEARING_SUPPORT - 2;
     if (slot < 0) return;
     cached_report_t *report = &reports[slot];
     if (++report->revision == 0) ++report->revision;
@@ -1414,6 +1504,7 @@ static void aacp_handle_can_send_now(void) {
     }
     if ((p.data==setting_tx || p.data==research_tx) &&
         (!dongle_rpc_transport_current() || aacp_mic_requested() || aacp_mic_active() ||
+         (p.data==research_tx && charge.active && !charge_current()) ||
          (p.data==research_tx && research_tx[AACP_OFFSET_OPCODE]==AACP_OPCODE_EQUALIZER &&
           (research_eq_revision!=reports[5].revision || !research_valid(p.data,p.len))) ||
          (uint32_t)(now-(p.data==setting_tx ? setting_since : research_since))>=3000u)) {
@@ -1486,7 +1577,11 @@ static void aacp_handle_can_send_now(void) {
         else if (routing.tx_kind == AACP_ROUTE_HIJACK) routing.stage = 3;
     }
     aacp_tx_since_ms = btstack_run_loop_get_time_ms();
-    if (p.data == research_tx) { research_pending = false; research_result = 1; }
+    if (p.data == research_tx) {
+        if (charge.active && ++charge.sent==3) charge.completed_at=now;
+        research_pending=false;
+        research_result=1;
+    }
     if (p.data==aacp_request_keys || (aacp_init_retried && p.data==aacp_request_capabilities))
         aacp_init_sent = true;
     if (p.data == aacp_mic_start_bytes) {
@@ -1498,6 +1593,7 @@ static void aacp_handle_can_send_now(void) {
         aacp_mic_completed_seen = aacp_mic_dec_completed();
         aacp_mic_valid_seen = aacp_mic_dec_valid_frames();
         mic_stats.last_decode_ms = btstack_run_loop_get_time_ms();
+        mic_timing_start(mic_stats.last_decode_ms, requested_mic_owner(), update_primary);
         btstack_run_loop_remove_timer(&aacp_mic_stats_timer);
         btstack_run_loop_set_timer_handler(&aacp_mic_stats_timer, aacp_mic_stats_report);
         btstack_run_loop_set_timer(&aacp_mic_stats_timer, 1000);
@@ -1519,6 +1615,12 @@ static bool head_motion_send(uint8_t *packet, uint16_t size) {
            size <= l2cap_get_remote_mtu_for_local_cid(aacp_cid) &&
            l2cap_can_send_packet_now(aacp_cid) &&
            l2cap_send(aacp_cid, packet, size) == ERROR_CODE_SUCCESS;
+}
+
+static bool head_motion_refresh_role(void) {
+    uint8_t request[sizeof(aacp_request_notifications)];
+    memcpy(request, aacp_request_notifications, sizeof(request));
+    return head_motion_send(request, sizeof(request));
 }
 #endif
 
@@ -1608,6 +1710,8 @@ void aacp_poll(void) {
         settings.firmware_major >= 8 && !aacp_mic_requested() && !aacp_mic_active();
     uint8_t max_rate = motion_allowed ? (dongle_playback_game_timing() ? HEAD_MOTION_GAME_MAX_HZ : 100) : 0;
     head_motion_poll(now, max_rate, head_motion_send);
+    if (motion_allowed && !aacp_tx_count && !source_read.queued)
+        head_motion_retry_role(now, head_motion_refresh_role);
 #endif
 }
 
@@ -1671,6 +1775,50 @@ static bool aacp_legacy_control_valid(const uint8_t *p,uint16_t n) {
     return true;
 }
 
+void aacp_mic_timing_snapshot(uint8_t *out) {
+    mic_timing_t t = mic_timing;
+    out[0] = DONGLE_MIC_TIMING_VERSION;
+    out[1] = t.running;
+    out[2] = t.owner;
+    out[3] = 0;
+    mic_timing_freeze(&t, btstack_run_loop_get_time_ms());
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_CONTROL_SESSION, t.control_session);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_MIC_SESSION, t.mic_session);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_ELAPSED_MS, t.elapsed_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_PACKETS, t.packets);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_UNITS, t.units);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_MALFORMED, t.malformed);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_IRREGULAR_BATCHES, t.irregular_batches);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_ROLE_CHANGES, t.role_changes);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_PACKET_PAIRS, t.packet_pairs);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_ARRIVAL_LAST_MS, t.arrival_last_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_ARRIVAL_MAX_MS, t.arrival_max_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_HEADER_LAST_MS, t.header_last_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_HEADER_MAX_MS, t.header_max_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_HEADER_REPEATS, t.header_repeats);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_HEADER_BACKWARDS, t.header_backwards);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_MAX_SPACING_DIFFERENCE_MS, t.max_spacing_difference_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_WITHIN_UNEVEN, t.within_uneven);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_ACROSS_UNEVEN, t.across_uneven);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_REPEATED_UNITS, t.repeated_units);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_BACKWARD_UNITS, t.backward_units);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_WITHIN_MAX_TICKS, t.within_max_ticks);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_ACROSS_MAX_TICKS, t.across_max_ticks);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_SUBMIT_REJECTED, t.submit_rejected);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_DECODED, t.decoded);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_PUBLISHED, t.published);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_USB_ZERO_FRAMES, t.usb_zero_frames);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_UNEVEN_PACKET, t.first_uneven_packet);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_UNEVEN_SLOT, t.first_uneven_slot);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_UNEVEN_TICKS, t.first_uneven_ticks);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_UNEVEN_ARRIVAL_MS, t.first_uneven_arrival_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_UNEVEN_HEADER_MS, t.first_uneven_header_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_REJECT_PACKET, t.first_reject_packet);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_REJECT_ELAPSED_MS, t.first_reject_elapsed_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_REJECT_ARRIVAL_MS, t.first_reject_arrival_ms);
+    dongle_put32(out + DONGLE_MIC_TIMING_OFFSET_FIRST_REJECT_HEADER_MS, t.first_reject_header_ms);
+}
+
 // Validate the entire SDU before decoding any AU, as in NTPods aap::for_each_au.
 static bool aacp_valid_audio_sdu(const uint8_t *sdu, uint16_t size) {
     if (!aacp_has_header(sdu, size) || size <= TYPE58_HEADER_LEN ||
@@ -1689,6 +1837,7 @@ static bool aacp_valid_audio_sdu(const uint8_t *sdu, uint16_t size) {
 static void aacp_handle_audio_sdu(const uint8_t *sdu, uint16_t size) {
     if (!aacp_valid_audio_sdu(sdu, size)) {
         mic_stats.demux_short++;
+        if (aacp_mic_requested()) mic_timing_malformed();
         if (aacp_mic_want && aacp_mic_running) aacp_mic_dec_reset();
         return;
     }
@@ -1715,16 +1864,20 @@ static void aacp_handle_audio_sdu(const uint8_t *sdu, uint16_t size) {
 #if defined(DONGLE_MIC_QUEUE_TIMING)
     aacp_mic_dec_begin_sdu(time_us_32());
 #endif
+    mic_timing_packet(now, dongle_u32(sdu + 18));
+    unsigned slot = 0;
     for (unsigned off = TYPE58_HEADER_LEN; off < size;) {
         if (!aacp_mic_requested()) {
             aacp_mic_stop();
             return;
         }
         uint8_t len = sdu[off + 4];
-        aacp_mic_dec_submit(sdu + off + 5, len);
+        bool queued = aacp_mic_dec_submit(sdu + off + 5, len);
+        mic_timing_unit(dongle_u32(sdu + off), slot++, queued);
         mic_stats.au_interval++;
         off += 5 + len;
     }
+    if (slot != 4) ++mic_timing.irregular_batches;
 }
 
 static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
@@ -1740,10 +1893,17 @@ static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet,
             aacp_try_mic_start();
             return;
         }
+        // A coordinated swap can replace the primary before the next 0x08.
+        // Retire the old route without synthesizing a controller acknowledgement.
+        if (aacp_has_header(packet,size) && !packet[5] && (packet[4]==0x47 || packet[4]==0x48)) {
+            primary_boundary(0);
+#if AIRPODS_HEAD_TRACKING
+            head_motion_reset();
+#endif
+        }
         if (size==10 && aacp_has_header(packet,size) && packet[4]==8 && packet[5]==0) {
             uint8_t primary=packet[6]<=2 ? packet[6] : 0;
-            if (primary!=update_primary) airpods_update_cancel();
-            update_primary=primary;
+            if (primary != update_primary) primary_boundary(primary);
         }
         if (size>=6 && aacp_has_header(packet,size) && packet[4]==0x4f && packet[5]==0) {
             airpods_update_receive(packet,size);
@@ -1754,6 +1914,8 @@ static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet,
             head_motion_receive(packet, size, btstack_run_loop_get_time_ms())) return;
         if (size == 10 && aacp_has_header(packet, size) && packet[4] == 8 && !packet[5])
             head_motion_role(packet + 6);
+        if (aacp_has_header(packet, size) && packet[4] == 0x55 && !packet[5])
+            head_motion_advertised(packet + 6, size - 6);
 #endif
         if (!aacp_has_header(packet,size)) return;
         // All microphone messages, including malformed ones, stay out of control readiness.

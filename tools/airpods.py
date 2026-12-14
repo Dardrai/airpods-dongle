@@ -2,14 +2,15 @@
 """Control AirPods through the dongle's existing USB HID interface (Python 3.10+)."""
 import argparse
 from contextlib import nullcontext
+from datetime import datetime, timezone
 import json
 import secrets
 import struct
 import sys
 import time
 
-from audio_diagnostics import Hid, RequestRejected, Unsupported, typed_request
-from airpods_att import AttSettings, CaseFirmwareUnavailable, Unconfirmed as AttUnconfirmed
+from audio_diagnostics import Hid, RequestRejected, SessionChanged, Unsupported, typed_request
+from airpods_att import PRO3_MODELS, AttSettings, CaseFirmwareUnavailable, Unconfirmed as AttUnconfirmed
 import airpods_catalog
 from airpods_hearing import HearingSettings, PARAMETERS
 import airpods_hearing
@@ -131,6 +132,34 @@ class SettingsClient:
                 if error.code != 1:
                     raise
         return snapshot(typed_request(self.device, b'\x02', self.generation))
+
+    def charge_to_full(self):
+        session = read_battery_state(self.device, self.generation).control_session
+        model, version1, version3 = AttSettings(self.device, self.generation).firmware_fields()
+        if model not in PRO3_MODELS or airpods_catalog.public_build(version1, version3) != '9B47':
+            raise Unsupported('Charge to Full requires AirPods Pro 3 running 9B47')
+        setting = self.read(extended=True).get(SETTINGS['optimized-charging'][0])
+        if setting is None or setting[2] != TOGGLE['on']:
+            raise RuntimeError('Optimized charging must already be reported as on')
+        start, ns = divmod(time.time_ns(), 1_000_000_000)
+        end = start + 4 * 3600
+        if start <= 0 or end > 0xffffffff:
+            raise RuntimeError('The computer clock is outside the AirPods charging window range')
+        stamp = datetime.fromtimestamp(start, timezone.utc).isoformat(timespec='seconds').encode('ascii')
+        request = struct.pack('<BIIIH', FEATURES['charge_to_full'], session, start, ns // 1000, len(stamp)) + stamp
+        try:
+            result = typed_request(self.device, request, self.generation)
+        except Unsupported:
+            raise
+        except (OSError, RuntimeError) as error:
+            if isinstance(error, RequestRejected) and error.code in (1, 2, 3):
+                raise
+            raise Unconfirmed(f'Charge request interrupted. Some steps may have been sent. {error}') from error
+        if len(result) != 1 or result[0] > 3:
+            raise Unconfirmed('Missing or invalid charge request receipt')
+        if result[0] != 3:
+            raise Unconfirmed(f'Charge request interrupted after {result[0]} of 3 packets. No automatic retry.')
+        return datetime.fromtimestamp(end, timezone.utc).isoformat(timespec='seconds')
 
     def game(self, enabled=None):
         def read(data):
@@ -363,6 +392,13 @@ class SettingsClient:
                 if current is None:
                     try:
                         current = routing(typed_request(reader, b'\x14'))
+                    except (SessionChanged, RequestRejected) as error:
+                        # The accepted action can change generation during a status
+                        # page, too. Retry only the read and still match the full receipt.
+                        if isinstance(error, RequestRejected) and error.code not in (2, 3):
+                            raise
+                        time.sleep(.1)
+                        continue
                     except OSError:
                         if not serial:
                             raise
@@ -471,6 +507,29 @@ class SettingsClient:
         return f'Reconnect policy: {confirmed} (saved and verified)'
 
 
+def status_snapshot(device, generation, feature):
+    data = typed_request(device, bytes((FEATURES[feature],)), generation)
+    layout = LAYOUTS[feature]
+    if len(data) != layout['size'] or data[0] != layout['version']:
+        raise RuntimeError(f'Invalid {feature} response')
+    result = {key: int.from_bytes(data[at:at+size], 'little')
+              for key, (at, size) in layout['fields'].items()}
+    if result.pop('reserved'):
+        raise RuntimeError(f'Invalid {feature} response')
+    if feature == 'primary_status':
+        if result['primary'] not in (1, 2) or not result['generation'] or not result['control_session']:
+            raise RuntimeError('Waiting for primary earbud identification')
+    elif feature == 'motion_status':
+        if result['advertised_valid'] > 1:
+            raise RuntimeError('Invalid motion status')
+        if not result['advertised_valid']:
+            result['advertised'] = None
+    elif (result['running'] > 1 or result['owner'] > 2 or
+          (result['running'] and (not result['owner'] or not result['mic_session']))):
+        raise RuntimeError('Invalid mic-timing response')
+    return result
+
+
 def parser():
     result = argparse.ArgumentParser(description=__doc__, epilog='Close NTPods or other HID control clients before using control commands.')
     result.add_argument('--serial', help='select one Pico by its USB serial; required when multiple dongles are attached')
@@ -481,6 +540,30 @@ def parser():
     battery = commands.add_parser('battery', help='read detailed AirPods charging states and report ages',
                                   description='Read current-session AACP battery reports, including Optimized Charge Limit and Optimized Battery Charging. Requires firmware with detailed battery-state support; no settings are changed.')
     battery.add_argument('--json', action='store_true', help='include raw percentages, status bytes and receipt revisions as JSON')
+    commands.add_parser('motion-status', help='show motion counts and primary bud without starting tracking')
+    commands.add_parser('mic-timing', help='show current or last high-quality microphone timing without opening the mic',
+                        description='Read one JSON snapshot for this AirPods connection. No audio samples are read. '
+                                    'The 180-tick reference comes from Pro 3 firmware 9B47. '
+                                    'Changes in timestamp spacing alone do not prove audio loss.')
+    commands.add_parser('charge-to-full', help='request four hours of full charging on AirPods Pro 3 (9B47)',
+                        description='Requires optimized charging already on. Uses the computer clock. '
+                                    'Sends the clock, clears the current prediction and requests four hours of full charging. '
+                                    'The permanent setting stays on. Check battery readings for the actual result.')
+    backup = commands.add_parser('hearing-backup', allow_abbrev=False,
+                                 help='save or compare the current Pro 3 hearing profile (9B47)',
+                                 description='Read only. Keep the unencrypted file private. Existing files are never replaced.')
+    backup.add_argument('file', help='path to the pair-specific binary profile')
+    backup.add_argument('--compare', action='store_true', help='compare with an existing file without writing it')
+    commands.add_parser('saved-diagnostics', help='read stored per-ear results on Pro 2, AirPods 4 ANC or Pro 3 (9B47)',
+                        description='Read saved component flags or ANC values. This does not run a self-check or change a hearing profile.')
+    commands.add_parser('receiver-report', help='read an offered Pro 3 diagnostic report without saving or consuming it',
+                        description='Pause audio and microphone use. Shows recognized 9B47 receiver and battery fields from one primary offer. '
+                                    'Reports can describe earlier sessions. No raw file or completion request.')
+    mtic = commands.add_parser('collect-mtic', allow_abbrev=False, help='save one pending primary-earbud diagnostic report',
+                               description='Pause audio and microphone use first. By default, save the validated report and close without sending completion. The file may contain private diagnostic data. No firmware is offered or installed.')
+    mtic.add_argument('file', help='new local .bin file for the validated raw report')
+    mtic.add_argument('--finish', action='store_true',
+                      help='send completion after saving the file. This may consume the pending report, even for an unknown event or firmware version.')
     commands.add_parser('settings', help='list cached scalar setting values and their report ages')
     pair = commands.add_parser('pair', help='start AirPods pairing or open phone pairing for 120 seconds',
                                description='Pair new AirPods (default), or open the phone pairing window. Pause playback and microphone use first. Use connect for an existing AirPods bond.')
@@ -496,13 +579,19 @@ def parser():
                         description='Read the version of the firmware the dongle is running. Read-only; older firmware rejects it without changes.')
     commands.add_parser('case-firmware', help='read the AirPods Pro 3 charging case firmware version',
                         description='Ask the connected AirPods Pro 3 for a fresh charging case version. Close microphone input before reading.')
-    check = commands.add_parser('check-update', help="compare AirPods Pro 3 earbuds with Apple's firmware catalog")
+    check = commands.add_parser('check-update', help="check Apple's firmware catalog for AirPods Pro 2, Pro 3, 4 or 5")
     check.add_argument('--verify-download', action='store_true',
                        help='download the official archive temporarily and verify its size, SHA-256, model and build')
-    update = commands.add_parser('update-firmware', help='install or verify AirPods Pro 3 earbud firmware over USB')
+    update = commands.add_parser('update-firmware', allow_abbrev=False,
+                                 help='install or verify AirPods earbud or case firmware over USB',
+                                 description='Pause audio and microphone use. Keep the case powered and start with the lid open. '
+                                             'Supports Pro 3 and, experimentally, both variants of Pro 2, AirPods 4 and AirPods 5.')
+    update.add_argument('--case-only', action='store_true',
+                        help='target only the charging case. Installing on Pro 2 or Pro 3 sends case signing identifiers, '
+                             'a nonce hash and image measurements to Apple. A Pro 3 case update may consume a pending diagnostic report.')
     target = update.add_mutually_exclusive_group(required=True)
     target.add_argument('--install', action='store_true', help="install the latest verified package from Apple's catalog")
-    target.add_argument('--verify-build', metavar='BUILD', help='read both active earbud versions without offering an update')
+    target.add_argument('--verify-build', metavar='BUILD', help='check installed versions without offering an update')
     policy = commands.add_parser('reconnect-policy', help='read or save manual/automatic reconnect behavior (new firmware)',
                                  description='Read the reconnect policy, or change it while playback, microphone use and connection transitions are idle. Manual is the default: use Connect or one button press. Auto explicitly allows reclaiming AirPods from another host on subsequent eligible attempts. A Disconnect hold overrides Auto until Connect, a button press or reboot. Older firmware rejects policy commands without changes.')
     policy.add_argument('mode', nargs='?', choices=('manual', 'auto'), help='omit to read; auto may interrupt another host')
@@ -555,6 +644,32 @@ def main(argv=None):
         elif args.command == 'battery':
             batteries = read_battery_state(device, client.generation)
             print(json.dumps(batteries.as_dict(), indent=2) if args.json else batteries.describe())
+        elif args.command in ('motion-status', 'mic-timing'):
+            feature = args.command.replace('-', '_')
+            print(json.dumps(status_snapshot(device, client.generation, feature), indent=2))
+        elif args.command == 'charge-to-full':
+            end = client.charge_to_full()
+            print(f'Sent all three packets requesting full charging until {end}. Charging is unconfirmed.')
+        elif args.command == 'hearing-backup':
+            matches = airpods_hearing.hearing_backup(
+                AttSettings(device, client.generation), lambda: status_snapshot(device, client.generation, 'primary_status'),
+                lambda: client.read(extended=True).get(SETTINGS['gain-swipe'][0]), args.file, compare=args.compare)
+            if not matches:
+                print('One or more hearing settings differ. Nothing was changed.', file=sys.stderr)
+                return 3
+            print('Saved profile matches the connected pair.' if args.compare else
+                  'Saved and verified the hearing profile. Keep this unencrypted file private.')
+        elif args.command == 'saved-diagnostics':
+            att = AttSettings(device, client.generation)
+            print(json.dumps(airpods_hearing.saved_diagnostics(
+                att, lambda: status_snapshot(device, client.generation, 'primary_status')), indent=2))
+        elif args.command == 'receiver-report':
+            from airpods_mtic import collect
+            print(json.dumps(collect(device, client.generation, bytes(client.status[12:18])), indent=2))
+        elif args.command == 'collect-mtic':
+            from airpods_mtic import collect
+            print(json.dumps(collect(device, client.generation, bytes(client.status[12:18]), args.file,
+                                     finish=args.finish), indent=2))
         elif args.command in ('get', 'set') and args.setting == 'loud-sound-reduction':
             att = AttSettings(device, client.generation)
             if args.command == 'get':
@@ -591,18 +706,20 @@ def main(argv=None):
             print('Charging case firmware: ' + AttSettings(device, client.generation).case_firmware())
         elif args.command == 'check-update':
             att = AttSettings(device, client.generation)
-            model, version1, version3 = att.pro3_firmware_fields()
+            model, version1, version3 = att.firmware_fields()
+            family = airpods_catalog.family_for_model(model)
             build = airpods_catalog.public_build(version1, version3)
             try:
                 installed = airpods_catalog.release_order(build)
             except ValueError as error:
                 raise RuntimeError('The earbuds did not report a comparable public release build') from error
-            print(f'AirPods Pro 3 ({model}), reported earbud firmware: {build}')
-            try:
-                print('Charging case firmware: ' + att.case_firmware() + ' (reported separately)')
-            except (CaseFirmwareUnavailable, Unsupported) as error:
-                print(f'Charging case firmware unavailable: {error}')
-            asset = airpods_catalog.latest_asset(airpods_catalog.fetch_catalog())
+            print(f'{family.name} ({model}), reported earbud firmware: {build}')
+            if model in PRO3_MODELS:
+                try:
+                    print('Charging case firmware: ' + att.case_firmware() + ' (reported separately)')
+                except (CaseFirmwareUnavailable, Unsupported) as error:
+                    print(f'Charging case firmware unavailable: {error}')
+            asset = airpods_catalog.latest_asset(airpods_catalog.fetch_catalog(family), family)
             print(f'Apple earbud catalog: {asset.build}')
             available = airpods_catalog.release_order(asset.build)
             if available > installed:
@@ -613,21 +730,24 @@ def main(argv=None):
                 print('The reported earbud build is newer than the latest catalog release.')
             if args.verify_download:
                 airpods_catalog.verify_download(asset)
-                print('Verified the temporary Apple archive: size, SHA-256, AirPods Pro 3 bundle and build.')
+                print(f'Verified the temporary Apple archive: size, SHA-256, {family.name} bundle and build.')
         elif args.command == 'update-firmware':
             import airpods_update
+            target = 'the charging case' if args.case_only else 'both earbuds'
             if args.install:
-                verified = airpods_update.install(device)
+                verified = airpods_update.install(device, case_only=args.case_only)
             else:
-                verified = airpods_update.verify(device, args.verify_build)
+                verified = airpods_update.verify(device, args.verify_build, case_only=args.case_only)
             if not verified:
                 if args.install:
-                    print('Installation is unconfirmed. Reconnect and use --verify-build to check both active versions.',
-                          file=sys.stderr)
+                    option = '--case-only ' if args.case_only else ''
+                    print(f'Installation is unconfirmed. Reconnect and use update-firmware {option}--verify-build BUILD '
+                          f'to check {target}.', file=sys.stderr)
                 else:
-                    print(f'Build {args.verify_build} could not be verified as active on both earbuds.', file=sys.stderr)
+                    print(f'Build {args.verify_build} could not be verified as active on {target}.', file=sys.stderr)
                 return 3
-            print('Both earbuds report the requested active firmware build.')
+            print('The charging case reports the requested active firmware build.' if args.case_only else
+                  'Both earbuds report the requested active firmware build.')
         else:
             values = client.read(args.command == 'settings' or SETTINGS[args.setting][0] in EXTENDED_SETTINGS)
             for name in ([args.setting] if args.command == 'get' else SETTINGS):

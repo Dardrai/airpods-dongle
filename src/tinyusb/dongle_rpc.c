@@ -137,8 +137,10 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
         if(c->phase!=ASSEMBLING)return;
         if(c->received!=c->total){fail(client,MALFORMED);return;}
         bool update_request=c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
-                            c->payload[0]==DONGLE_FEATURE_AIRPODS_UPDATE_TRANSPORT;
-        bool update_probe=update_request && c->total==2 && c->payload[1]==0;
+                            (c->payload[0]==DONGLE_FEATURE_AIRPODS_UPDATE_TRANSPORT ||
+                             c->payload[0]==DONGLE_FEATURE_MTIC_READ);
+        bool update_probe=update_request && c->payload[0]==DONGLE_FEATURE_AIRPODS_UPDATE_TRANSPORT &&
+                          c->total==2 && c->payload[1]==0;
         if(transport_owner>=0 && !update_probe){fail(client,BUSY);return;}
         bool version_read=c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
                           c->payload[0]==DONGLE_FEATURE_READ_FIRMWARE_VERSION;
@@ -148,7 +150,8 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
             if(lease_owner!=(int)client || !lease_current(now)){fail(client,lease_owner<0?STALE:BUSY);return;}
             lease_touched=now;
         }else if(c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST && lease_owner>=0 &&
-            (c->payload[0]==DONGLE_FEATURE_WRITE_SETTING || c->payload[0]==DONGLE_FEATURE_CONFIGURE_AUDIO_PROFILE ||
+            (c->payload[0]==DONGLE_FEATURE_WRITE_SETTING || c->payload[0]==DONGLE_FEATURE_CHARGE_TO_FULL ||
+             c->payload[0]==DONGLE_FEATURE_CONFIGURE_AUDIO_PROFILE ||
              c->payload[0]==DONGLE_FEATURE_SET_GAME_MODE || c->payload[0]==DONGLE_FEATURE_REQUEST_ROUTING_HANDOVER ||
              (c->payload[0]==DONGLE_FEATURE_RESTART_AUDIO && c->total==DONGLE_RESTART_AUDIO_REQUEST_SIZE &&
               c->payload[DONGLE_RESTART_AUDIO_OFFSET_ACTION]==DONGLE_RESTART_AUDIO_ACTION_START) ||
@@ -164,11 +167,21 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
             transport_owner=(int)client;
             if(!aacp_research_send(c->payload,c->total))fail(client,TRANSPORT);
         }else if(c->operation==DONGLE_RPC_OPERATION_READ_CACHED_REPORT && c->total==1 &&
-            c->payload[0]>=DONGLE_CACHED_REPORT_MODEL_METADATA && c->payload[0]<=DONGLE_CACHED_REPORT_CASE_INFORMATION){
+            c->payload[0]>=DONGLE_CACHED_REPORT_MODEL_METADATA &&
+            (c->payload[0]<=DONGLE_CACHED_REPORT_CASE_INFORMATION ||
+             (client==DONGLE_CLIENT_USB && c->payload[0]==DONGLE_CACHED_REPORT_HEARING_SUPPORT))){
             c->total=aacp_research_cached(c->payload[0],c->payload,sizeof(c->payload));
             c->phase=COMPLETE; c->page=0;
         }else if(c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST){
             uint16_t count=0;
+            if(c->payload[0]==DONGLE_FEATURE_CHARGE_TO_FULL) {
+                if(client!=DONGLE_CLIENT_USB){fail(client,UNSUPPORTED);return;}
+                if(c->total!=40){fail(client,MALFORMED);return;}
+                transport_owner=(int)client;
+                uint8_t error=aacp_charge_start(dongle_u32(c->payload+1),c->payload+5);
+                if(error)fail(client,error);
+                return;
+            }
             bool setting=c->payload[0]==DONGLE_FEATURE_WRITE_SETTING;
             if(setting)transport_owner=(int)client;
             uint8_t result;
@@ -231,8 +244,15 @@ void dongle_rpc_poll(void) {
     dongle_att_poll();
     if(transport_owner>=0){
         unsigned owner=(unsigned)transport_owner;rpc_client_t *c=&clients[owner];uint16_t count=0;
-        int result=c->operation==DONGLE_RPC_OPERATION_SEND_ATT_REQUEST?(int)dongle_att_take(c->payload,sizeof(c->payload),&count):
-            c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST?aacp_setting_take():aacp_research_take();
+        int result;
+        if(c->operation==DONGLE_RPC_OPERATION_SEND_ATT_REQUEST)
+            result=dongle_att_take(c->payload,sizeof(c->payload),&count);
+        else if(c->operation==DONGLE_RPC_OPERATION_SEND_AACP_PACKET)result=aacp_research_take();
+        else if(c->payload[0]==DONGLE_FEATURE_CHARGE_TO_FULL){
+            uint8_t sent=0;
+            result=aacp_charge_take(&sent);
+            if(result==1){c->payload[0]=sent;count=1;}
+        }else result=aacp_setting_take();
         if(result==1){c->total=count;c->phase=COMPLETE;c->page=0;c->dirty=true;transport_owner=-1;}
         else if(result==2)fail(owner,TRANSPORT);
     }

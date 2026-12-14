@@ -481,12 +481,15 @@ def main():
         "debug_cdc_head_tracking": ["-DAIRPODS_HEAD_TRACKING=1", "-Itests/cdc_stubs", "tests/debug_cdc_test.c"],
     }
     tests["head_motion_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["head_motion"]]
+    tests["dongle_features_motion"] = ["-DAIRPODS_HEAD_TRACKING=1", *tests["dongle_features"]]
     tests["usb_game_verification_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["usb_game_verification"]]
     tests["usb_game_verification_fresh_rtp"] = [*RELEASE_RESTART_FLAGS, *tests["usb_game_verification"]]
     tests["playback_idle_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["playback_idle"]]
     tests["playback_idle_fresh_rtp"] = [*RELEASE_RESTART_FLAGS, *tests["playback_idle"]]
     tests["playback_lifecycle_game_low_latency"] = [*RELEASE_PLAYBACK_FLAGS, *tests["playback_lifecycle"]]
     tests["aacp_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["aacp"]]
+    tests["aacp_motion"] = [*tests["aacp_game_low_latency"], "-DAIRPODS_HEAD_TRACKING=1",
+                             "-Itests/media_stubs", "src/btstack/head_motion.c"]
     tests["playback_pause_game_low_latency"] = [*RELEASE_PLAYBACK_FLAGS, *tests["playback_pause"]]
     tests["usb_low_latency_timing"] = [*RELEASE_PLAYBACK_FLAGS, "-Wno-unused-function",
                                        "tests/usb_low_latency_timing_test.c", "-lm"]

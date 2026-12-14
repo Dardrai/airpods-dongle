@@ -1,4 +1,13 @@
-# Phone bridge
+# Phone connections and audio ownership
+
+| Where the phone connects | What the Pico does |
+| --- | --- |
+| **AirPods directly** | The phone and dongle have separate links to the buds. [Audio ownership](#audio-ownership-and-takeover) controls when the Pico can send PC music. |
+| **AirPods Dongle** in the phone's Bluetooth settings | The Pico receives [Bluetooth music](#codec-and-buffering) and encodes it for its saved pair. [USB audio disappears](#usb-audio-presence-and-bluetooth-selection) while this connection selects the relay. |
+
+See [pairing](#pairing-and-controls) to set up the relay. Pausing a player
+does not disconnect the phone's link to the dongle. Disconnect **AirPods
+Dongle** on the phone to return to USB.
 
 Bluetooth phone calls are disabled by default on the supported Pico 2 W build.
 USB calls and Bluetooth music remain available. The HFP/SCO description below
@@ -29,15 +38,14 @@ when the audio device is removed or restored.
 
 An authenticated Bluetooth music connection selects the wireless input,
 even before codec negotiation or Play and while paused. The dongle briefly detaches USB and returns
-as `CAFE:4005` with CDC and HID only, so Android cannot select its USB speaker
-instead. Reconnect diagnostic handles after this change. The serial number and
+as `CAFE:4005` with CDC and HID only, so the host cannot select USB playback instead. Reconnect diagnostic handles after this change. The serial number and
 control protocol remain the same. Pairing, AVRCP alone, and an idle HFP connection
 do not select this mode.
 
 Once selected, media setup failure, profile teardown, pause and retry retain
 wireless mode for that phone connection. Only releasing the entire phone ACL
 connection (or replacing that phone) clears the selection and restores
-`CAFE:4015`, the normal S16/float32 speaker and unchanged microphone, if the
+`CAFE:4015`, the S16, float32 and PCM32 speaker and unchanged microphone, if the
 AirPods are still connected. A session
 token prevents a later connection reusing the same address/handle from inheriting
 old mode state. Bluetooth voice capture/cleanup also hold wireless selection. An already
@@ -56,82 +64,6 @@ USB with no sound card, persistence after disabling Media audio while the phone
 ACL survived, and restoration after full Bluetooth disconnect. Media reconnection
 removed USB audio again. The idle-HFP-only reconnect test was inconclusive because
 media became enabled too; it is covered by the host regression, not that hardware test.
-
-## Bluetooth recovery candidate 0.1.56
-
-The later [0.1.57 offline investigation](archive/VALIDATION-0.1.57.md) reproduces a
-separate CYW43 driver fault: ring-full writes were discarded while reported as
-successful. Its asynchronous transport repair passed the full build and
-sanitizer checks, but has not been installed or accepted by listening.
-
-[0.1.56 validation](archive/VALIDATION-0.1.56.md) records the current R3 build and phone
-deployment, bounded media-profile recovery after output loss, and retention of
-phone catch-up deadlines while PCM is still available. It also documents pairing
-RAM/ACL retirement and the new-selection/old-signaling race. These changes retain
-the existing buffer targets, codecs, volume behavior and radio policy.
-
-R1 still produced audible relay glitches. R3 passed its full offline checks and
-returned the saved AirPods with AAC-ELD after reboot, but its physical case-return
-result and relay listening acceptance remain pending. Earlier failed runs below
-remain historical evidence.
-
-## Bluetooth continuity candidate 0.1.42
-
-The confirmed Bluetooth-only 0.1.41 run sounded good initially and then became
-silent. USB alternate 0 and control-only identity persisted throughout. Between
-47.36 and 68.35 seconds, 21.002 seconds elapsed but outgoing RTP advanced only
-19.980 seconds. No individual send gap exceeded 49.34 ms, so the existing
-single-gap recovery guard did not trigger. Both connections had the Pico as
-central/master, with no controller flushes. That rules out split roles as a
-necessary condition for this failure; it does not rule out radio stalls generally.
-
-The incoming packet size changed from 720 to 960 decoded stereo frames, while
-the input still delivered approximately 48,000 frames per second. A production
-scheduler reproduction exposed feedback in the 0.1.40/41 overflow credit: one
-early 960-frame packet into an almost-full ring could cancel every read that
-would drain it. The corrected accounting consumes that credit only against work
-already exceeding the catch-up budget, then expires the remainder. It never
-cancels healthy future deadlines or carries priming losses into active playback.
-
-The sender also measures cumulative shortage of successfully submitted audio
-against elapsed time. Catch-up packets repay it. Once shortage exceeds the
-current receiver reserve, the existing bounded Suspend/Start recovery establishes
-a new receiver boundary. Tracking resets across input/stream changes, priming,
-ownership loss and intentional Game Mode timing adjustments. No buffer-size,
-clock-speed, scanning or radio-role policy change is included. Submission remains
-distinct from actual radio delivery, and final listening validation is pending.
-
-## Earlier evidence
-
-Firmware 0.1.26 pairs with the Pixel 10 Pro XL and plays LHDC through the Pico,
-but its phone buffering can lose samples. Version 0.1.27's larger PCM reserve
-did not fix the audible crackle: hardware counters exposed compressed-input
-queue overflow and repeated decoder/PCM resets. Version 0.1.28 stopped those
-losses in the initial capture and improved playback, but PCM overflow, crackle
-and eventual silence remained. Version 0.1.29 corrected output accounting and
-automatically recovered without dropping the phone connection, but the listener
-still reported interruptions. Version 0.1.30's eight-slot controller window
-improved playback, but the listener still heard crackle. Version 0.1.31 tests
-two AAC-ELD units per phone-output packet. Send waits fell to 8 ms, but small
-hitches remained. Version 0.1.32 adds input timing diagnostics and a replay-tested
-90 ms jitter reserve; its hardware validation is pending.
-Version 0.1.33 adds a phone-call bridge; its bidirectional voice path is also
-awaiting a physical call test. Candidate 0.1.36 renews the bounded HFP retry
-budget when the saved phone changes or an authenticated phone connection
-returns, including changes observed while USB owns audio. A normal HFP release
-on the same connection retains its backoff. This fixes the permanent lockout
-after three attempts while the phone was away; it does not validate voice timing.
-The separate app control service remains untested on Pico hardware.
-
-```text
-Phone -- LHDC v5 / aptX / SBC --> Pico 2 W -- AAC-ELD / AAC / SBC --> AirPods
-```
-
-The phone pairs with **AirPods Dongle** as an ordinary Bluetooth audio output.
-The Pico owns the AirPods bond, Apple Device ID, AACP and output codec. Android
-needs no vendor-ID modification. Prior to 0.1.40, an active USB playback or
-recording stream took priority over phone audio, including when Android silently
-reselected USB after a replug. The selection policy above replaces that behavior.
 
 ## Pairing and controls
 
@@ -464,7 +396,7 @@ not establish the physical sample cadence or justify a USB rate conversion.
 The Bluetooth call uplink therefore converts from the measured 64 kHz
 presentation clock to CVSD's 8 kHz. Its drift correction handles small clock
 differences, not a 48/64 kHz mismatch. Playback remains a separate 48 kHz clock.
-See [microphone cadence evidence](AUDIO-CONTINUITY.md#microphone-coexistence-investigation-0122-s16).
+See [microphone cadence evidence](archive/2026-10-usb-audio.md#microphone-coexistence-investigation-0122-s16).
 USB and Bluetooth consumers never share capture ownership.
 
 The existing headphone/microphone terminals and HID interface satisfy
@@ -716,3 +648,79 @@ Sources: [pinned BTstack AVDTP](https://github.com/bluekitchen/btstack/blob/501e
 LHDC sources: [pinned AOSP framing and configuration](https://android.googlesource.com/platform/packages/modules/Bluetooth/+/c77db469de80f86660bc053bec4dee0c5d4b947c/system/stack/a2dp/a2dp_vendor_lhdcv5.cc),
 [decoder provenance and local fixes](../3rd-party/lhdcv5/README.dongle.md),
 [synthetic fixture provenance](../tests/lhdc/fixture.json).
+
+## Bluetooth recovery candidate 0.1.56
+
+The later [0.1.57 offline investigation](archive/VALIDATION-0.1.57.md) reproduces a
+separate CYW43 driver fault: ring-full writes were discarded while reported as
+successful. Its asynchronous transport repair passed the full build and
+sanitizer checks, but has not been installed or accepted by listening.
+
+[0.1.56 validation](archive/VALIDATION-0.1.56.md) records the then-current R3 build and phone
+deployment, bounded media-profile recovery after output loss, and retention of
+phone catch-up deadlines while PCM is still available. It also documents pairing
+RAM/ACL retirement and the new-selection/old-signaling race. These changes retain
+the existing buffer targets, codecs, volume behavior and radio policy.
+
+R1 still produced audible relay glitches. R3 passed its full offline checks and
+returned the saved AirPods with AAC-ELD after reboot, but its physical case-return
+result and relay listening acceptance remain pending. Earlier failed runs below
+remain historical evidence.
+
+## Bluetooth continuity candidate 0.1.42
+
+The confirmed Bluetooth-only 0.1.41 run sounded good initially and then became
+silent. USB alternate 0 and control-only identity persisted throughout. Between
+47.36 and 68.35 seconds, 21.002 seconds elapsed but outgoing RTP advanced only
+19.980 seconds. No individual send gap exceeded 49.34 ms, so the existing
+single-gap recovery guard did not trigger. Both connections had the Pico as
+central/master, with no controller flushes. That rules out split roles as a
+necessary condition for this failure; it does not rule out radio stalls generally.
+
+The incoming packet size changed from 720 to 960 decoded stereo frames, while
+the input still delivered approximately 48,000 frames per second. A production
+scheduler reproduction exposed feedback in the 0.1.40/41 overflow credit: one
+early 960-frame packet into an almost-full ring could cancel every read that
+would drain it. The corrected accounting consumes that credit only against work
+already exceeding the catch-up budget, then expires the remainder. It never
+cancels healthy future deadlines or carries priming losses into active playback.
+
+The sender also measures cumulative shortage of successfully submitted audio
+against elapsed time. Catch-up packets repay it. Once shortage exceeds the
+current receiver reserve, the existing bounded Suspend/Start recovery establishes
+a new receiver boundary. Tracking resets across input/stream changes, priming,
+ownership loss and intentional Game Mode timing adjustments. No buffer-size,
+clock-speed, scanning or radio-role policy change is included. Submission remains
+distinct from actual radio delivery, and final listening validation is pending.
+
+## Earlier evidence
+
+Firmware 0.1.26 pairs with the Pixel 10 Pro XL and plays LHDC through the Pico,
+but its phone buffering can lose samples. Version 0.1.27's larger PCM reserve
+did not fix the audible crackle: hardware counters exposed compressed-input
+queue overflow and repeated decoder/PCM resets. Version 0.1.28 stopped those
+losses in the initial capture and improved playback, but PCM overflow, crackle
+and eventual silence remained. Version 0.1.29 corrected output accounting and
+automatically recovered without dropping the phone connection, but the listener
+still reported interruptions. Version 0.1.30's eight-slot controller window
+improved playback, but the listener still heard crackle. Version 0.1.31 tests
+two AAC-ELD units per phone-output packet. Send waits fell to 8 ms, but small
+hitches remained. Version 0.1.32 adds input timing diagnostics and a replay-tested
+90 ms jitter reserve; its hardware validation is pending.
+Version 0.1.33 adds a phone-call bridge; its bidirectional voice path is also
+awaiting a physical call test. Candidate 0.1.36 renews the bounded HFP retry
+budget when the saved phone changes or an authenticated phone connection
+returns, including changes observed while USB owns audio. A normal HFP release
+on the same connection retains its backoff. This fixes the permanent lockout
+after three attempts while the phone was away; it does not validate voice timing.
+The separate app control service remains untested on Pico hardware.
+
+```text
+Phone -- LHDC v5 / aptX / SBC --> Pico 2 W -- AAC-ELD / AAC / SBC --> AirPods
+```
+
+The phone pairs with **AirPods Dongle** as an ordinary Bluetooth audio output.
+The Pico owns the AirPods bond, Apple Device ID, AACP and output codec. Android
+needs no vendor-ID modification. Prior to 0.1.40, an active USB playback or
+recording stream took priority over phone audio, including when Android silently
+reselected USB after a replug. The selection policy above replaces that behavior.

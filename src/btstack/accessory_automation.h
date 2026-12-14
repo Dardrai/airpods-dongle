@@ -17,10 +17,12 @@ enum {
 };
 enum { ACCESSORY_EARS_NONE, ACCESSORY_EARS_PARTIAL, ACCESSORY_EARS_FULL };
 
+enum { ACCESSORY_DUCK_OFF, ACCESSORY_DUCK_FIRST, ACCESSORY_DUCK_SECOND };
+
 typedef struct {
     uint32_t pause_since, pause_receipt, speech_since;
-    uint8_t phase, presence, wear_action;
-    bool ear_enabled, ca_enabled, have_presence, resume_pending, cancel, duck;
+    uint8_t phase, presence, wear_action, duck;
+    bool ear_enabled, ca_enabled, have_presence, resume_pending, cancel;
 } accessory_automation_t;
 
 static inline void accessory_automation_cancel_media(accessory_automation_t *s) {
@@ -45,12 +47,12 @@ static inline void accessory_automation_choice(accessory_automation_t *s, uint8_
         if(!s->ear_enabled)accessory_automation_cancel_media(s);
     } else if(id==0x28) {
         s->ca_enabled=value==1;
-        if(!s->ca_enabled)s->duck=false;
+        if(!s->ca_enabled)s->duck=ACCESSORY_DUCK_OFF;
     }
 }
 
-static inline bool accessory_automation_duck(accessory_automation_t *s, uint32_t now) {
-    if(s->duck && (uint32_t)(now-s->speech_since)>=30000u)s->duck=false;
+static inline uint8_t accessory_automation_duck(accessory_automation_t *s, uint32_t now) {
+    if(s->duck && (uint32_t)(now-s->speech_since)>=30000u)s->duck=ACCESSORY_DUCK_OFF;
     return s->duck;
 }
 
@@ -75,11 +77,13 @@ static inline void accessory_automation_packet(accessory_automation_t *s, const 
                 s->wear_action=ACCESSORY_AUTOMATION_PLAY;
         }
         s->have_presence=true;s->presence=presence;
-    } else if(p[4]==0x4b && n>=10 && s->ca_enabled) {
+    } else if(p[4]==0x4b && n==10 && p[6]==2 && !p[7] && p[8]==1 && s->ca_enabled) {
         uint8_t stage=p[9];
         if(stage==1 || ((stage==2 || stage==3) && s->duck)) {
-            s->duck=true;s->speech_since=now;
-        } else if(stage==4 || (stage>=6 && stage<=9))s->duck=false;
+            // A repeated start extends the timeout without lifting the quieter second stage.
+            if(stage!=1 || !s->duck)s->duck=stage==2 ? ACCESSORY_DUCK_SECOND : ACCESSORY_DUCK_FIRST;
+            s->speech_since=now;
+        } else if(stage==4 || (stage>=6 && stage<=9))s->duck=ACCESSORY_DUCK_OFF;
     }
 }
 

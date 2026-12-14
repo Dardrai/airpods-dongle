@@ -75,7 +75,30 @@ static void queued(uint8_t client) {
     aacp_pkt_t packet=aacp_tx_get(aacp_tx_head);
     assert(aacp_tx_count==1 && packet.data==setting_tx && packet.len==sizeof(setting_tx));
 }
+static void test_running_microphone_snapshot(void) {
+    fixture();capture();
+    memset(clients,0,sizeof(clients));transport_owner=lease_owner=-1;
+    dongle_rpc_client_available(DONGLE_CLIENT_USB,true);dongle_rpc_poll();
+    send_clock_batch(122,1000);
+    now+=42;send_clock_batch(152,1720);
+    now+=29;send_clock_batch(182,2620);
+    unsigned before=sends;
+    uint8_t read[]={DONGLE_FEATURE_MIC_TIMING};
+    command(DONGLE_CLIENT_USB,7,read,1);command(DONGLE_CLIENT_USB,6,NULL,0);
+    assert(clients[0].phase==COMPLETE && clients[0].total==DONGLE_MIC_TIMING_SIZE);
+    assert(sends==before && transport_owner<0 && aacp_mic_running);
+    const uint8_t *snapshot=clients[0].payload;
+    assert(snapshot[1]==1 && dongle_u32(snapshot+DONGLE_MIC_TIMING_OFFSET_UNITS)==12);
+    assert(dongle_u32(snapshot+DONGLE_MIC_TIMING_OFFSET_ACROSS_UNEVEN)==1);
+    assert(dongle_u32(snapshot+DONGLE_MIC_TIMING_OFFSET_FIRST_UNEVEN_TICKS)==360);
+    // The rest of the pages must not change as new audio arrives.
+    now+=30;send_clock_batch(212,3340);
+    assert(mic_timing.units==16 && dongle_u32(snapshot+DONGLE_MIC_TIMING_OFFSET_UNITS)==12);
+    close_capture();drain();
+}
+
 int main(void) {
+    test_running_microphone_snapshot();
     for(uint8_t client=0;client<DONGLE_CLIENT_COUNT;++client){
         for(unsigned poll=0;poll<2;++poll){
             queued(client);unsigned before=sends;

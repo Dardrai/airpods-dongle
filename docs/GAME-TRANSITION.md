@@ -37,8 +37,11 @@ If Suspend interrupts a switch to Off, the Pico cancels the queued write
 or retires the outstanding report. It lets USB playback start and warm up
 before sending 150 ms again. Only a report following that send can finish
 the repair. Relay and microphone recovery also discard reports from the
-stopping stream. An explicit release still finishes its normal-buffer
-request before closing the owned link.
+stopping stream. An explicit disconnect closes the link even if the
+normal-buffer request fails or times out. The next eligible connection
+to the same pair retries the unconfirmed restore. Turning Game Mode
+back on during a USB refill lets the refill and settling interval finish
+before the lower target is requested.
 
 Off cancels a queued Game Mode request before the next Bluetooth send
 grant. When a pending write times out, the sender frees the single AACP
@@ -51,6 +54,15 @@ the shortfall and waits for 500 ms of steady playback before requesting
 the selected target. A zero report can trigger a provisional refill but cannot confirm the
 restore. The Pico checks again on the same live stream. See
 [USB return and recovery](AUDIO-CONTINUITY.md#usb-return-and-recovery).
+
+Restart Audio gives a failed 150 ms restore one more opportunity after
+a confirmed media stop. On Bluetooth relay the Pico prepares the selected
+Game Mode target while suspended, before Start. This preparation has an
+eight-second deadline. Switching Game Mode off cancels the low target.
+On USB, a sustained deficit after the catch-up interval while settling, or
+a fresh zero when verifying a retained target after Start, can request one
+more normal-buffer measurement before Game Mode. This uses the current
+encoder and control session. A single delayed packet is insufficient.
 
 During ordinary stereo playback with the microphone closed and normal buffering
 confirmed, the Pico can temporarily keep one extra 480-frame audio unit while

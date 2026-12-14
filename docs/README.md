@@ -1,25 +1,43 @@
-# Documentation
+# AirPods Dongle guides
 
-Living reference documents, kept current with the firmware:
+Start with [USB setup](../README.md#set-up-usb-audio) and
+[feature availability](../README.md#feature-availability). Use the CLI from
+the same release as the Pico firmware.
 
-- [USB-CONTROL.md](USB-CONTROL.md): the version-1 USB HID control reports, media keys and bootloader entry.
-- [CONTROL-EXTENSIONS.md](CONTROL-EXTENSIONS.md): the typed control features layered on version 1 (settings, output profiles, Game Mode, performance, nearby finding).
-- [CLI.md](CLI.md): how to run and use the Python command-line client.
-- [SETTINGS-PARITY.md](SETTINGS-PARITY.md): which AirPods settings the firmware and CLI support compared with LibrePods.
-- [HOST-VOLUME.md](HOST-VOLUME.md): how USB host volume and AirPods gain share authority.
-- [VOLUME-EVIDENCE.md](VOLUME-EVIDENCE.md): the dated measurements and regression evidence behind the volume policy.
-- [AUDIO-CONTINUITY.md](AUDIO-CONTINUITY.md): USB audio continuity, PCM formats and float transport.
-- [USB Game Mode transitions](GAME-TRANSITION.md) covers playback timing and receiver-buffer recovery.
-- [PHONE-TRANSPORT.md](PHONE-TRANSPORT.md): the phone Bluetooth bridge, audio ownership and the experimental call path.
-- [CYW43-TRANSPORT.md](CYW43-TRANSPORT.md): the shared CYW43 bus repair carried as SDK patches.
-- [IMPLEMENTATION.md](IMPLEMENTATION.md): reviewed differences from the upstream forks this firmware derives from.
-- [ANDROID-PROTOCOL-PARITY.md](ANDROID-PROTOCOL-PARITY.md): the current LibrePods comparison, implemented firmware ports and remaining NTPods integration work.
-- [AUDIT.md](AUDIT.md): the phone bridge and NTPods USB audit.
-- [HISTORY.md](HISTORY.md): the earlier README with per-version status and hardware checks.
-- [releases/](releases/): release notes, one file per firmware version.
+## Using the dongle
 
-The machine-readable control protocol lives in [../protocol/](../protocol/README.md).
+| Task | Guide |
+| --- | --- |
+| Connect a pair or switch hosts | [Button and LED](../README.md#button-and-led), [manual and automatic reconnect](CLI.md#reconnect-policy), [phone relay](../README.md#bluetooth-music-relay) |
+| Check a reading or change a setting | [CLI commands](CLI.md#commands), [values](CLI.md#setting-values) and [model checks](SETTINGS-PARITY.md) |
+| Update the Pico | [Install the UF2](../README.md#set-up-usb-audio) or [enter the bootloader over USB](USB-CONTROL.md#usb-bootloader-entry) |
+| Update the AirPods | [Models](CLI.md#update-support), [preparation](CLI.md#prepare-for-either-update), [earbuds](CLI.md#update-both-earbuds), [case](CLI.md#update-only-the-charging-case) and [NTPods updater](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/PICO-DONGLE.md#airpods-firmware) |
+| Tune playback | [Game Mode target](CLI.md#game-mode-receiver-buffer), [host volume](HOST-VOLUME.md) and [Windows spatial audio](../README.md#windows-spatial-audio) |
+| Inspect a failure | [Motion, receiver and stored reports](CLI.md#motion-and-receiver-diagnostics), [microphone timing](CLI.md#high-quality-microphone-timing) and [late packets](AUDIO-CONTINUITY.md#single-late-usb-packet) |
+| Save hearing settings | [Read-only backup and comparison](CLI.md#hearing-profile-backup) |
 
-[archive/](archive/) holds dated, one-off records: per-version validation runs,
-earlier audits and dated investigation checkpoints. They are kept unchanged as
-evidence and are not updated when the firmware changes.
+## Firmware and client development
+
+- [Build and test](BUILD.md) the Pico firmware with the SDK and patches used by CI.
+- [Control protocol](../protocol/README.md) maps tasks to reports and
+  describes how to update the generated definitions, NTPods exports and
+  shared test vectors.
+- [USB reports](USB-CONTROL.md) cover discovery, sessions, paging, motion,
+  AirPods updates and diagnostics. The [typed feature table](CONTROL-EXTENSIONS.md#settings-rpc-additions)
+  covers feature IDs 1–34.
+- [Bluetooth relay and audio ownership](PHONE-TRANSPORT.md) explains the
+  difference between a phone paired to the Pico and a phone sharing the buds.
+- [AAC-ELD](../aac-eld-apple.md), [USB continuity](AUDIO-CONTINUITY.md),
+  [Game Mode and feedback](GAME-TRANSITION.md) and [CYW43 transport](CYW43-TRANSPORT.md)
+  trace audio from the host to the radio.
+- [LibrePods comparison](ANDROID-PROTOCOL-PARITY.md) covers shared protocol
+  behavior and work that needs a host app. [Implementation notes](IMPLEMENTATION.md)
+  track differences from the original forks.
+
+## Release history and evidence
+
+[Release notes](releases/) describe individual builds. Earlier
+[volume measurements](VOLUME-EVIDENCE.md), [transport audit](AUDIT.md),
+[development history](HISTORY.md) and [validation records](archive/) describe
+the versions tested at the time. For current defaults and commands, use the
+guides above.

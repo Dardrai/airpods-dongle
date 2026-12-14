@@ -53,6 +53,34 @@ static INT_PCM reference_sample(uint64_t sample, unsigned channel) {
     return static_cast<INT_PCM>(int64_t(reference_s16_sample(sample, channel)) * 65536);
 }
 
+// One quiet pulse and a much louder partner. Include both channel orders,
+// overlapping bands and broadband controls, with quiet gaps between cases.
+struct StereoMix { unsigned quiet_hz, loud_hz; double quiet_db; };
+static constexpr StereoMix mixes[] = {
+    {1000, 1370, -90}, {6000, 1370, -100}, {8000, 1370, -110},
+    {6000, 6000, -100}, {6000, 0, -90}, {0, 1370, -90}
+};
+static constexpr unsigned block_frames = 48;
+static constexpr unsigned pulse_frames = 40, pulse_samples = pulse_frames * 480;
+static constexpr unsigned stereo_frames = 2 * pulse_frames * (sizeof(mixes) / sizeof(*mixes));
+
+static INT_PCM stereo_sample(unsigned sample, unsigned channel) {
+    unsigned index = sample / pulse_samples;
+    const auto &mix = mixes[index / 2];
+    bool quiet = channel == (index & 1);
+    unsigned hz = quiet ? mix.quiet_hz : mix.loud_hz;
+    int position = static_cast<int>(sample % pulse_samples) + 1;
+    const int ramp = 1681;
+    int height = std::min({position, ramp, 9600 + ramp - position});
+    if (height <= 0) return 0;
+    uint32_t random = 991213u + position;
+    random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+    double wave = hz ? std::sin((2 * 3.14159265358979323846 * hz / 48000) * position)
+                     : static_cast<int32_t>(random * 2654435761u) / 2147483648.;
+    double peak = quiet ? std::pow(10., mix.quiet_db / 20) : .25;
+    return static_cast<INT_PCM>(std::llround(2147483648. * peak * wave * height / ramp));
+}
+
 #ifndef ADAPTIVE_CODEC_DECODER
 #include "frontend_wrap.inc"
 struct FrontendTrace {
@@ -274,7 +302,9 @@ int main(int argc, char **argv) {
         check_lc_allocator(std::strtoul(argv[2], nullptr, 10));
         return 0;
     }
-    require(argc == 4 || argc == 5, "encoder arguments: mode ceiling output [reset]");
+    bool stereo = argc == 5 && std::strcmp(argv[4], "stereo") == 0;
+    bool reset = argc == 5 && std::strcmp(argv[4], "reset") == 0;
+    require(argc == 4 || reset || stereo, "encoder arguments: mode ceiling output [reset|stereo]");
     unsigned mode = std::strtoul(argv[1], nullptr, 10);
     uint32_t ceiling = std::strtoul(argv[2], nullptr, 10);
     require(mode <= 1 && ceiling >= 128000 && ceiling <= 256000, "encoder case");
@@ -311,6 +341,7 @@ int main(int argc, char **argv) {
             playback_eld_rate_update(previous, ceiling + 800) == 1 &&
             (!mode || playback_eld_rate_update(previous, 128001) == 1), "invalid budget guard");
     bool rollback_checked = false;
+    if (stereo) rates = {ceiling, 128000, ceiling};
     for (uint32_t rate : rates) {
         if (rate != previous && !rollback_checked) {
             // Fail both before and after a real FDK config commit; rollback must preserve audio.
@@ -325,7 +356,7 @@ int main(int argc, char **argv) {
             rollback_checked = true;
         }
         require(playback_eld_rate_update(previous, rate) == 0, "production live update");
-        require(argc == 5 || handleAAC == original, "encoder handle changed");
+        require(reset || handleAAC == original, "encoder handle changed");
         require(aacinf.inputChannels == 2 && aacinf.frameLength == 480 &&
                 aacinf.confSize == initial.confSize &&
                 std::memcmp(aacinf.confBuf, initial.confBuf, initial.confSize) == 0,
@@ -336,18 +367,21 @@ int main(int argc, char **argv) {
         require(mode ? actual_mode >= 1 && actual_mode <= 5 : actual_mode == 0, "committed mode");
         if (rate != previous) {
             ++transitions;
-            if (argc == 5) { // Negative control: actual Close/Open destroys overlap history.
+            if (reset) { // Negative control: actual Close/Open destroys overlap history.
                 require(aacEncClose(&handleAAC) == AACENC_OK, "negative close");
                 encoder_open(mode, rate);
                 aaceld_bitrate = ceiling;
             }
         }
         previous = rate;
-        for (unsigned local = 0; local < 48; ++local, ++frame) {
+        // Check sparse allocation after restoring the full budget on a live encoder.
+        bool pulses = stereo && transitions == 2;
+        for (unsigned local = 0; local < (pulses ? stereo_frames : block_frames); ++local, ++frame) {
             INT_PCM pcm[960]; unsigned char output[2048];
             for (unsigned sample = 0; sample < 480; ++sample)
                 for (unsigned channel = 0; channel < 2; ++channel)
-                    pcm[2 * sample + channel] = reference_sample(uint64_t(frame) * 480 + sample, channel);
+                    pcm[2 * sample + channel] = pulses ? stereo_sample(local * 480 + sample, channel)
+                                                       : reference_sample(uint64_t(frame) * 480 + sample, channel);
             void *inputs[] = {pcm}, *outputs[] = {output};
             INT input_id = IN_AUDIO_DATA, output_id = OUT_BITSTREAM_DATA;
             INT input_size = sizeof(pcm), output_size = sizeof(output);
@@ -412,8 +446,47 @@ static void check_primer_history(UCHAR *config, UINT config_size, UINT rate, UCH
     aacDecoder_Close(original);
 }
 
+static void check_stereo(const INT_PCM *pcm, unsigned delay) {
+    for (unsigned index = 0; index < stereo_frames / pulse_frames; ++index) {
+        const auto &mix = mixes[index / 2];
+        unsigned ear = index & 1;
+        double power[2] = {}, error[2] = {}, projection = 0., gap = 0.;
+        // Compare the middle 100 ms of the pulse and of the subsequent pause.
+        for (unsigned i = 2400; i < 7200; ++i) {
+            unsigned sample = index * pulse_samples + i;
+            for (unsigned side : {0u, 1u}) {
+                unsigned ch = ear ^ side;
+                double reference = stereo_sample(sample, ch);
+                double played = pcm[2 * (sample + delay) + ch];
+                power[side] += reference * reference;
+                error[side] += (reference - played) * (reference - played);
+                if (!side) {
+                    projection += reference * played;
+                    double tail = pcm[2 * (sample + delay + 9600) + ch];
+                    gap += tail * tail;
+                }
+            }
+        }
+        double snr = 10 * std::log10(power[0] / error[0]);
+        double partner = 10 * std::log10(power[1] / error[1]);
+        std::printf("STEREO quiet=%u/%g channel=%u loud=%u snr=%.3f partner=%.3f gain=%.4f gap=%.5f\n",
+                    mix.quiet_hz, mix.quiet_db, ear, mix.loud_hz, snr, partner,
+                    projection / power[0], gap / power[0]);
+        // A noise partner spreads its budget across the whole spectrum.
+        // Quiet noise itself need not be reconstructed like a pure tone.
+        require(partner > (mix.loud_hz ? 38. : 3.), "stereo partner lost precision");
+        if (mix.quiet_hz) {
+            double minimum = !mix.loud_hz ? 22. : mix.quiet_db == -110 ? 19. : 26.;
+            require(snr > minimum && std::abs(projection / power[0] - 1.) < .06,
+                    "quiet stereo tone distorted");
+            require(gap < power[0] * .02, "excessive residual in quiet gap");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
-    require(argc == 2, "decoder arguments: input");
+    bool stereo = argc == 3 && std::strcmp(argv[2], "stereo") == 0;
+    require(argc == 2 || stereo, "decoder arguments: input [stereo]");
     FILE *file = std::fopen(argv[1], "rb"); require(file != nullptr, "open input");
     uint32_t config_size; require(read_u32(file, config_size) && config_size <= 64, "ASC size");
     UCHAR config[64]; require(std::fread(config, 1, config_size, file) == config_size, "read ASC");
@@ -442,6 +515,12 @@ int main(int argc, char **argv) {
             error += difference * difference;
         }
         if (error < best_error) { best_error = error; best_delay = delay; }
+    }
+    if (stereo) {
+        constexpr unsigned prelude = 2 * block_frames;
+        require(frames == prelude + stereo_frames && best_delay == 240, "stereo fixture length and delay");
+        check_stereo(decoded.data() + 2 * prelude * 480, best_delay);
+        return 0;
     }
     double minimum_snr = 100, minimum_gain = 100, maximum_gain = 0;
     for (unsigned start = 4096; start + 1920 <= frames * 480; start += 1920) {

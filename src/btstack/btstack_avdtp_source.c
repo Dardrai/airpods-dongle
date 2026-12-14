@@ -170,7 +170,8 @@ static struct {
     uint32_t epoch_at_prepare, session, usb_revision, unit_started, encode_us, encode_started;
     uint32_t cancelled, deferred_epoch, deferred_session, accessory_epoch;
     uint16_t samples, offset, capacity, reset_cid, sample_rate;
-    bool duck, compact_primer;
+    uint8_t duck;
+    bool compact_primer;
     int error, bytes, consumed;
     uint8_t codec, input, deferred_size, deferred_event[40], deferred_peer[6];
     bool close_pending, reset_pending;
@@ -242,12 +243,12 @@ static uint32_t usb_recovery_drops;
 
 enum { RESTART_IDLE, RESTART_SUSPEND, RESTART_START, RESTART_PRIMING, RESTART_SUBMITTED,
        RESTART_CANCELLED, RESTART_UNCONFIRMED };
-enum { RESTART_RETRY_WINDOW_MS = 30000u };
+enum { RESTART_RETRY_WINDOW_MS = 30000u, RESTART_RELAY_GAME_MS = 8000u };
 static struct {
     uint32_t id, since, session, ownership, encoder_epoch, mic_generation;
     uint16_t cid, media_cid;
     uint8_t seid, peer[6], phase, source, awaiting, peer_signal;
-    bool program, stopped, reconciling;
+    bool program, stopped, reconciling, prepare_relay_game;
 } manual_restart;
 #if AIRPODS_USB_ELD_RTP_RESTART
 // Only an accepted transport boundary can arm a fresh packet timeline.
@@ -1112,23 +1113,26 @@ static void playback_accessory_update(bool dispatch) {
         playback_accessory.session=session;playback_accessory.host=host;
         playback_accessory.cid=media_tracker.avdtp_cid;playback_accessory.input=input;
         playback_accessory.admitted=allowed;
-        if(changed) {
+        // A mic, call or loss of ownership can end admission on the same
+        // channel. Retire both gain ramps before the next source can play.
+        if(changed || !allowed) {
             if(++playback_accessory.epoch==0)++playback_accessory.epoch;
             playback_duck_reset(&sbc_duck);
         }
         atomic_store_explicit(&usb_signal_stamp,0,memory_order_release);
         usb_media_cancel_automatic();
     }
-    uint32_t now=btstack_run_loop_get_time_ms();
     if(allowed && !playback_accessory.state.have_presence) {
         // Wear can arrive before metadata or audio ownership; seed only this session's baseline.
         uint8_t cached[40];
         uint16_t length=aacp_research_cached(5,cached,sizeof(cached));
         if(length>=16 && cached[12]==6)
-            accessory_automation_packet(&playback_accessory.state,cached+8,length-8,now);
+            accessory_automation_packet(&playback_accessory.state,cached+8,length-8,btstack_run_loop_get_time_ms());
     }
     if(!allowed || !dispatch)return;
+    // Sample time after the IRQ's publication so a newer stamp cannot look stale.
     uint32_t stamp=atomic_load_explicit(&usb_signal_stamp,memory_order_acquire);
+    uint32_t now=btstack_run_loop_get_time_ms();
     uint32_t age=now-(stamp-1u);
     uint32_t receipt=usb_media_pause_sent();
     uint8_t action=accessory_automation_poll(&playback_accessory.state,now,
@@ -1158,9 +1162,9 @@ void playback_accessory_cancel_automatic_media(void) {
     usb_media_cancel_automatic();
 }
 
-static bool playback_accessory_duck(void) {
-    return playback_accessory.admitted && accessory_automation_duck(&playback_accessory.state,
-        btstack_run_loop_get_time_ms());
+static uint8_t playback_accessory_duck(void) {
+    if (!playback_accessory.admitted) return ACCESSORY_DUCK_OFF;
+    return accessory_automation_duck(&playback_accessory.state,btstack_run_loop_get_time_ms());
 }
 
 static void playback_accessory_signal(const void *src,uint16_t frames,bool floating) {
@@ -3120,12 +3124,12 @@ static void playback_game_suspended(void) {
     if ((!media_tracker.streaming && !suspend_recovery_pending) || playback_released ||
         !aacp_audio_owned() || playback_game.handoff == GAME_HANDOFF_VERIFY_RESTART)
         return;
-    bool interrupted_normal = playback_game.zero_restart_used && playback_game.restore_failed &&
-        playback_game.changed && playback_game.target == 150;
-    bool usb_game = (playback_game.requested || playback_game.low_sent || interrupted_normal) &&
-        !phone_opened && !phone_active &&
+    // A real media stop, including Restart Audio, permits retrying a failed
+    // normal write on either source. Control reconnects alone do not.
+    bool usb_game = (playback_game.requested || playback_game.low_sent) && !phone_opened && !phone_active;
+    bool recheck = (usb_game || playback_game.restore_failed) &&
         !call_opened && !call_active && !aacp_mic_requested() && !aacp_mic_active();
-    if (!usb_game && !playback_game.waiting_tx && !playback_game.waiting_report) return;
+    if (!recheck && !playback_game.waiting_tx && !playback_game.waiting_report) return;
     // The buds can retain their target, but the old stream's delay report is no longer proof.
     if (playback_game.waiting_tx) aacp_receive_buffer_cancel();
     playback_game_retire_target(&playback_game);
@@ -3154,6 +3158,21 @@ static bool playback_restart_endpoint_idle(void) {
         sc.local_stream_endpoint->initiator_config_state == AVDTP_INITIATOR_STREAM_CONFIG_IDLE;
 }
 
+// Unlike USB, relay cannot enter Game Mode on an already running sender.
+// Only the current, locally suspended channel may prepare its targets here.
+static bool playback_restart_preparing_relay(uint32_t now) {
+    return manual_restart.prepare_relay_game && manual_restart.phase==RESTART_START &&
+        (uint32_t)(now-manual_restart.since)<RESTART_RELAY_GAME_MS &&
+        !manual_restart.awaiting && !media_tracker.streaming && playback_restart_current() &&
+        sc.local_stream_endpoint->state==AVDTP_STREAM_ENDPOINT_OPENED;
+}
+
+static void playback_restart_prepare_start(void) {
+    manual_restart.phase=RESTART_START;
+    manual_restart.prepare_relay_game=manual_restart.source==2 && playback_game.requested &&
+        playback_game_eligible() && playback_game.phase!=GAME_CONFIRMED && !playback_game.failed;
+}
+
 static void playback_restart_begin(uint32_t id, uint8_t source, uint32_t now, bool retry) {
     manual_restart.id = id;
     manual_restart.source = source;
@@ -3170,7 +3189,9 @@ static void playback_restart_begin(uint32_t id, uint8_t source, uint32_t now, bo
     manual_restart.peer_signal = 0;
     manual_restart.reconciling = false;
     manual_restart.since = now;
-    manual_restart.phase = retry ? RESTART_START : RESTART_SUSPEND;
+    manual_restart.prepare_relay_game = false;
+    manual_restart.phase = RESTART_SUSPEND;
+    if (retry) playback_restart_prepare_start();
     manual_restart.awaiting = retry ? 0 : AVDTP_SI_SUSPEND;
     if (!playback_restart_current() || (!retry && avdtp_source_suspend(manual_restart.cid, manual_restart.seid) != ERROR_CODE_SUCCESS)) {
         manual_restart.phase = RESTART_UNCONFIRMED;
@@ -3189,8 +3210,11 @@ static bool playback_restart_automatic(void) {
 
 static void playback_restart_validate(uint32_t now) {
     if (!playback_restart_pending()) return;
+    // Allow two fresh report windows and the 500 ms settle, with one
+    // absolute deadline below the host's ten-second request timeout.
+    uint32_t deadline=manual_restart.prepare_relay_game ? RESTART_RELAY_GAME_MS : PLAYBACK_TRANSITION_MS;
     if (!playback_restart_current()) manual_restart.phase = RESTART_CANCELLED;
-    else if (now - manual_restart.since >= PLAYBACK_TRANSITION_MS) manual_restart.phase = RESTART_UNCONFIRMED;
+    else if (now - manual_restart.since >= deadline) manual_restart.phase = RESTART_UNCONFIRMED;
 }
 
 static void playback_restart_start_sender(void) {
@@ -3225,6 +3249,12 @@ static bool playback_restart_poll(uint32_t now) {
     }
     playback_restart_validate(now);
     if (manual_restart.phase == RESTART_START && !manual_restart.awaiting && !playback_encoder_busy()) {
+        if (playback_restart_preparing_relay(now) && !playback_game.restore_failed) {
+            // A failed low write still needs its normal restore. After a
+            // terminal failure keep playback available and report GAME_FAILED.
+            if (playback_game.changed ? playback_game.phase!=GAME_CONFIRMED :
+                (playback_game.requested && !playback_game.failed)) return true;
+        }
         // A late local Start can have reopened BTstack after our deadline. Its encoder was already reset.
         if (!manual_restart.stopped && sc.local_stream_endpoint->state == AVDTP_STREAM_ENDPOINT_STREAMING && handleAAC)
             playback_restart_start_sender();
@@ -3336,7 +3366,7 @@ static bool playback_restart_signal(uint8_t signal, bool local, bool accepted) {
         critical_section_enter_blocking(&playback_pcm_lock);
         playback_peer_suspend_revision = usb_playback_revision;
         critical_section_exit(&playback_pcm_lock);
-        if (!late_stop) manual_restart.phase = RESTART_START;
+        if (!late_stop) playback_restart_prepare_start();
     } else playback_restart_start_sender();
     return true;
 }
@@ -3746,11 +3776,15 @@ uint8_t dongle_routing_request(uint8_t action, uint32_t expected, uint32_t nonce
     const uint8_t *peer=(const uint8_t *)get_device_addr();
     if (!peer || !peer_address_valid(peer)) return DONGLE_DISCONNECTED;
     if (state.flags&4) return DONGLE_BUSY;
+    // A disconnected pair can still owe a normal-buffer restore. Its next
+    // owned media channel is the first place that work can finish.
+    bool reconnect_repair=action && !a2dp_is_connected_flag && !media_tracker.avdtp_cid &&
+        playback_game.repairing_receiver;
     if (aacp_mic_requested() || aacp_mic_active() || call_active || call_opened ||
         profile_pending || profile_reconnect || a2dp_connect_pending ||
         (playback_released && (a2dp_is_connected_flag || media_tracker.avdtp_cid)) || mic_prepare_open ||
         mic_recovery_pending || phone_output_recovery || suspend_recovery_pending ||
-        (playback_game.changed && (action || playback_game.phase!=GAME_CONFIRMED)) ||
+        (playback_game.changed && !reconnect_repair && (action || playback_game.phase!=GAME_CONFIRMED)) ||
         playback_game.waiting_tx || playback_game.waiting_report ||
         playback_game.restore_failed) return DONGLE_BUSY;
     if (action) {
@@ -3935,9 +3969,13 @@ uint8_t dongle_playback_game_mode(bool enabled) {
             if (!playback_game.low_sent) playback_game_retire_target(&playback_game);
         }
         if (!is_usb_streaming) playback_continuity_reset(&output_continuity);
-        // Off already wants this normal refill. Only cancel the follow-up low write.
-        if (enabled || !is_usb_streaming || playback_adjust.target!=150 ||
-            playback_adjust.interval!=9 || !playback_adjust_busy(&playback_adjust))
+        // Both directions need the current normal refill. On must count
+        // its settling interval from completion, even between poll ticks.
+        if (is_usb_streaming && playback_adjust.target==150 && playback_adjust.interval==9 &&
+            playback_adjust_busy(&playback_adjust)) {
+            playback_game.active=false;
+            if (enabled) playback_adjust.automatic_refill=false;
+        } else
             playback_adjust_cancel_stream(&media_tracker,btstack_run_loop_get_time_ms(),
                                           playback_adjust_interval(&playback_adjust));
     }
@@ -4030,9 +4068,13 @@ void dongle_playback_poll(void) {
     uint32_t now=btstack_run_loop_get_time_ms();
     if (playback_release_pending && (!playback_released || !peer || memcmp(peer,release_peer,6) ||
         aacp_routing_state().revision!=release_revision || aacp_control_session()!=release_session ||
-        media_tracker.avdtp_cid!=release_cid)) playback_release_pending=playback_released=false;
+        media_tracker.avdtp_cid!=release_cid)) {
+        playback_release_pending=playback_released=false;
+        a2dp_accept_incoming=true;
+    }
     if (playback_release_pending && (aacp_mic_requested() || aacp_mic_active() || call_active || call_opened)) {
         playback_release_pending=playback_released=false;
+        a2dp_accept_incoming=true;
         aacp_routing_override();
     }
     // Recovery duty time is sampled here, with one poll interval of boundary uncertainty.
@@ -4130,8 +4172,21 @@ void dongle_playback_poll(void) {
         playback_game.requested && !playback_game.failed && playback_game_low_target(playback_game.target) &&
         playback_game.waiting_report && (uint32_t)(now-playback_game.sent_since)>=2000u;
     bool rebasing=playback_game.handoff==GAME_HANDOFF_RESTORE;
+    // Loss during the 500 ms settle can make a previously healthy normal
+    // estimate obsolete. A single stall still gets the usual catch-up window.
+    bool settling_loss=!playback_game.changed && playback_game.target==150 && output_continuity.unrepaid &&
+        output_continuity.session==aacp_control_session() &&
+        output_continuity.generation==atomic_load_explicit(&encoder_job.epoch,memory_order_relaxed);
+    // A prior low target verified while suspended may also prove empty once
+    // USB is warm. Only a fresh zero on that exact verification counts.
+    bool empty_verification=usb_game_verification.queued && playback_game.low_latency_confirmed &&
+        !reported_delay && playback_game_report_current(&playback_game,delay_revision,delay_arrived_ms) &&
+        usb_game_verification.tx_revision==playback_game.tx_revision && playback_usb_verify_scope(true);
+    bool remeasure=PLAYBACK_GAME_STEADY_PACING && playback_game.requested && !playback_game.failed &&
+        !repair && !playback_game.live_repair_used && !playback_transport_stale &&
+        !playback_adjust_busy(&playback_adjust) && !playback_adjust.failed && (settling_loss || empty_verification);
     bool check_normal=repair ? (!settle_usb || live) :
-        live && (check->cid || low_timeout || rebasing || (!playback_game.requested && !playback_game.restore_failed &&
+        live && (check->cid || remeasure || low_timeout || rebasing || (!playback_game.requested && !playback_game.restore_failed &&
         (!playback_game.target || playback_game.low_sent || playback_game.handoff==GAME_HANDOFF_RETURNED)));
     bool receiver=check_normal && available && a2dp_is_connected_flag && finish_scan_avdtp_codec &&
         playback_game_eligible() && sc.local_stream_endpoint && sc.local_stream_endpoint->l2cap_media_cid &&
@@ -4140,7 +4195,7 @@ void dongle_playback_poll(void) {
     if (repair) available=receiver;
     // A report during Suspend still belongs to the old sender. Explicit
     // release alone needs the restore to finish before closing the link.
-    bool repairing_stream=playback_restart_pending() || suspend_recovery_pending ||
+    bool repairing_stream=(playback_restart_pending() && !playback_restart_preparing_relay(now)) || suspend_recovery_pending ||
         (!playback_released && playback_idle_phase==PLAYBACK_SUSPENDING) ||
         (repair && playback_idle_phase==PLAYBACK_STARTING);
     // Only the original warm, owned USB stream may repeat a normal-buffer write.
@@ -4148,6 +4203,12 @@ void dongle_playback_poll(void) {
     bool check_usb=receiver && live && !repairing_stream && playback_idle_phase==PLAYBACK_RUNNING &&
         !phone_opened && !call_opened && !mic_prepare_open && !mic_recovery_pending &&
         !usb_mic_requested() && !playback_release_pending;
+    if (remeasure && check_usb) {
+        if (empty_verification) playback_usb_verify_cancel();
+        playback_game_retire_target(&playback_game);
+        playback_game.live_repair_used=true;
+        repair=playback_game.repairing_receiver=true;
+    }
     if (repair && !playback_game.changed) available=check_usb;
     if (check->cid) {
         if (!check_usb || check->session!=aacp_control_session() || check->ownership!=aacp_audio_ownership_epoch() ||
@@ -4210,14 +4271,13 @@ void dongle_playback_poll(void) {
                 check_usb && check->cid && playback_game.target==150) {
                 // A retained low target gets the same bounded rebase as a phone
                 // return. First ownership alone does not imply a handoff.
-                if (repair && playback_game.requested && playback_game.low_sent)
+                if (repair && playback_game.requested && playback_game.low_sent && !playback_game.live_repair_used)
                     playback_game.handoff=GAME_HANDOFF_RETURNED;
                 // A positive response confirms the write, not a full receiver.
                 // Rebuild any shortfall as for explicit Off. Never drain an excess.
-                if (reported_delay<1500) {
+                playback_continuity_reset(&output_continuity);
+                if (reported_delay<1500)
                     playback_adjust_request(&playback_adjust,reported_delay,150);
-                    playback_continuity_reset(&output_continuity);
-                }
             }
         } else {
             playback_adjust_request(&playback_adjust,reported_delay,playback_game.target);
@@ -4288,6 +4348,11 @@ void dongle_playback_poll(void) {
         }
         if (aacp_receive_buffer(target)!=DONGLE_ACCEPTED) {
             playback_game=previous;
+            // After settling, give the relay's low write the same two-second
+            // admission budget as a restore. A busy queue must not strand Start.
+            if (playback_game_low_target(target) && playback_restart_preparing_relay(now) &&
+                (uint32_t)(now-playback_game.active_since)>=2500u)
+                playback_game.failed=true;
             // A busy queue consumes the single recheck opportunity.
             if (target==150 && playback_game.waiting_report && check->cid)
                 playback_game_restore_failed(&playback_game);
@@ -4304,8 +4369,14 @@ void dongle_playback_poll(void) {
         else if (playback_game.phase==GAME_PENDING && playback_game.changed && playback_game.low_latency_confirmed)
             playback_game.phase=GAME_CONFIRMED;
     }
-    if (playback_release_pending && !playback_game.changed && !playback_game.waiting_tx &&
-        !playback_game.waiting_report && !playback_game.restore_failed && !playback_adjust_busy(&playback_adjust))
+    if (playback_release_pending && (playback_game.restore_failed || !available)) {
+        // An unavailable or unconfirmed receiver must not deadlock Release.
+        // Keep the debt for this pair without accepting a stale delay report.
+        if (playback_game.waiting_tx) aacp_receive_buffer_cancel();
+        playback_game_retire_target(&playback_game);
+        playback_release_close();
+    } else if (playback_release_pending && !playback_game.changed && !playback_game.waiting_tx &&
+        !playback_game.waiting_report && !playback_adjust_busy(&playback_adjust))
         playback_release_close();
     bt_hci_airpods_flush_timeout(available && playback_game_eligible() &&
         playback_game.requested && playback_game.low_latency_confirmed &&

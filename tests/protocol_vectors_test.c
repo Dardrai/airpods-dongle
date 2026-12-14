@@ -158,7 +158,7 @@ static void layouts(void) {
     unsigned validity_checks = 0;
     for (unsigned i = 0; i < VECTOR_COUNT(layout_vectors); ++i) {
         const layout_vector_t *v = &layout_vectors[i];
-        uint8_t frame[DONGLE_PERFORMANCE_SIZE] = {0};
+        uint8_t frame[DONGLE_RPC_MAXIMUM_PAYLOAD_LENGTH] = {0};
         check(v->size == v->expected_size && v->size <= sizeof(frame), "layout size", v->name);
         for (unsigned f = 0; f < v->count; ++f)
             for (unsigned byte = 0; byte < v->fields[f].size; ++byte)

@@ -9,6 +9,17 @@ void airpods_update_cancel(void) { ++update_cancelled; }
 bool airpods_update_can_send(void) { return false; }
 
 static uint32_t now;
+#if AIRPODS_HEAD_TRACKING
+#include "../src/tinyusb/motion_usb.h"
+uint32_t time_us_32(void) {return now*1000u;}
+int l2cap_can_send_packet_now(uint16_t cid) {(void)cid;return 0;}
+bool dongle_playback_game_timing(void) {return true;}
+void usb_motion_invalidate(void) {}
+uint32_t usb_motion_lease(uint8_t *rate) {*rate=0;return 0;}
+void usb_motion_publish(uint32_t lease,const uint8_t report[USB_MOTION_SIZE]) {
+    (void)lease;(void)report;assert(false); // Status observation never starts a motion lease.
+}
+#endif
 static uint32_t program_stamp;
 static bool standby_watch;
 static bool scan_observing=true;
@@ -576,6 +587,137 @@ static void test_bounded_connect_and_send_timeouts(void) {
     assert(!aacp_cid && !disconnects && aacp_connect_timer.active);
 }
 
+static void send_clock_batch(uint32_t header, uint32_t first) {
+    uint8_t p[46] = {4,0,4,0,0x58,0,1,0};
+    dongle_put32(p+18, header);
+    for (unsigned i=0; i<4; ++i) {
+        dongle_put32(p+22+6*i,first+180u*i);
+        p[26+6*i]=1;
+    }
+    audio(p,aacp_cid,sizeof(p));
+}
+
+static uint32_t primary_revision_for(uint8_t expected) {
+    uint8_t primary;
+    uint32_t revision;
+    aacp_primary_snapshot(&primary, &revision);
+    assert(primary==expected && revision);
+    return revision;
+}
+
+static void test_primary_swap_breaks_mic_clock_once_per_boundary(void) {
+    fixture();ready();
+    uint8_t role[]={4,0,4,0,8,0,1,0,1,0}, swap[]={4,0,4,0,0x47,0};
+    uint32_t initial=primary_revision_for(0);
+    audio(role,aacp_cid,sizeof(role));
+    uint32_t left=primary_revision_for(1);
+    assert(left!=initial);
+    request_capture();drain();
+    send_clock_batch(15,1000);
+    audio(swap,aacp_cid+1,sizeof(swap));
+    audio(role,aacp_cid,sizeof(role));
+    assert(primary_revision_for(1)==left && mic_timing.have_position);
+    audio(swap,aacp_cid,sizeof(swap));
+    uint32_t first=primary_revision_for(0);
+    assert(first!=left && !mic_timing.have_arrival && !mic_timing.have_position);
+    send_clock_batch(10,100);
+    swap[4]=0x48;
+    audio(swap,aacp_cid,sizeof(swap));
+    uint32_t second=primary_revision_for(0);
+    assert(second!=first && !mic_timing.have_arrival && !mic_timing.have_position);
+    send_clock_batch(5,10);
+    role[6]=2;
+    audio(role,aacp_cid,sizeof(role));
+    uint32_t right=primary_revision_for(2);
+    assert(right!=second && !mic_timing.have_arrival && !mic_timing.have_position);
+    send_clock_batch(1,1);
+    assert(mic_timing.role_changes==1 && !mic_timing.packet_pairs &&
+           !mic_timing.header_backwards && !mic_timing.across_uneven);
+    // A re-announcement of the same bud still retires stale diagnostic data.
+    audio(swap,aacp_cid,sizeof(swap));
+    audio(role,aacp_cid,sizeof(role));
+    assert(primary_revision_for(2)!=right && mic_timing.role_changes==1);
+    role[6]=1;
+    audio(role,aacp_cid,sizeof(role));
+    uint32_t back=primary_revision_for(1);
+    assert(mic_timing.role_changes==2);
+    aacp_disconnect();
+    assert(primary_revision_for(0)!=back);
+}
+
+static void test_microphone_wire_timing(void) {
+    fixture();
+    ready();
+    uint8_t before[DONGLE_MIC_TIMING_SIZE], status[DONGLE_MIC_TIMING_SIZE];
+    aacp_mic_timing_snapshot(status);
+    assert(status[0]==1 && !status[1] && !dongle_u32(status+8));
+    now=UINT32_MAX-14;
+    request_capture();
+    drain();
+    uint32_t id=mic_timing.mic_session;
+    assert(id && mic_timing.running && mic_timing.owner==AACP_MIC_USB);
+    // Header, receipt time and position all cross their 32-bit wrap.
+    send_clock_batch(UINT32_MAX-20,UINT32_MAX-400);
+    now+=42;
+    send_clock_batch(9,319);
+    assert(mic_timing.packets==2 && mic_timing.units==8 && mic_timing.packet_pairs==1);
+    assert(mic_timing.arrival_last_ms==42 && mic_timing.header_last_ms==30 &&
+           mic_timing.max_spacing_difference_ms==12 && !mic_timing.header_backwards);
+    assert(!mic_timing.within_uneven && !mic_timing.across_uneven && !mic_timing.irregular_batches);
+    now+=18;
+    send_clock_batch(39,1219); // +360 across packets, normal +180 within each one.
+    assert(mic_timing.first_uneven_packet==3 && !mic_timing.first_uneven_slot &&
+           mic_timing.first_uneven_ticks==360 && mic_timing.first_uneven_arrival_ms==18 &&
+           mic_timing.first_uneven_header_ms==30);
+    assert(mic_timing.across_uneven==1 && mic_timing.within_uneven==0);
+    int16_t pcm[3];
+    assert(!aacp_mic_usb_read(pcm,3));
+    aacp_mic_timing_snapshot(status);
+    aacp_mic_timing_snapshot(before);
+    assert(!memcmp(before,status,sizeof(status)) && status[1] && status[2]==1 && !status[3]);
+    assert(dongle_u32(status+4)==aacp_control_session() && dongle_u32(status+8)==id);
+    assert(dongle_u32(status+12)==60 && dongle_u32(status+16)==3 && dongle_u32(status+20)==12);
+    assert(dongle_u32(status+DONGLE_MIC_TIMING_OFFSET_DECODED)==12);
+    assert(dongle_u32(status+DONGLE_MIC_TIMING_OFFSET_PUBLISHED)==12);
+    assert(dongle_u32(status+DONGLE_MIC_TIMING_OFFSET_USB_ZERO_FRAMES)==3);
+    uint8_t p[40]={4,0,4,0,0x58,0,1,0};
+    dongle_put32(p+18,39);
+    dongle_put32(p+22,1939);dongle_put32(p+28,1939);dongle_put32(p+34,1849);
+    p[26]=p[32]=p[38]=1;
+    assert(audio(p,aacp_cid+1,sizeof(p))==12);
+    now+=31;
+    decode_ok=false;
+    assert(audio(p,aacp_cid,sizeof(p))==15);
+    assert(mic_timing.irregular_batches==1 && mic_timing.header_repeats==1 &&
+           mic_timing.within_uneven==2 && mic_timing.repeated_units==1 && mic_timing.backward_units==1);
+    assert(mic_timing.submit_rejected==3 && mic_timing.first_reject_packet==4 &&
+           mic_timing.first_reject_elapsed_ms==91 && mic_timing.first_reject_arrival_ms==31);
+    decode_ok=true;
+    send_clock_batch(8,2029);
+    assert(mic_timing.header_backwards==1 && mic_timing.header_max_ms==30 &&
+           mic_timing.within_max_ticks==180 && mic_timing.across_max_ticks==360);
+    // No false inter-packet step across invalid input or a new primary.
+    assert(audio(p,aacp_cid,sizeof(p)-1)==19);
+    assert(mic_timing.malformed==1 && !mic_timing.have_position);
+    send_clock_batch(9,98765);
+    uint8_t primary[]={4,0,4,0,8,0,1,0,1,0};
+    audio(primary,aacp_cid,sizeof(primary));
+    send_clock_batch(6,5);
+    assert(mic_timing.role_changes==1 && mic_timing.packet_pairs==4 && mic_timing.across_uneven==1);
+    close_capture();
+    aacp_mic_timing_snapshot(before);
+    now+=100;
+    send_clock_batch(442,1);
+    aacp_mic_timing_snapshot(status);
+    assert(!status[1] && !memcmp(before,status,sizeof(status)));
+    drain();quiet_after_stop();request_capture();drain();
+    assert(mic_timing.running && mic_timing.mic_session!=id && !mic_timing.units);
+    send_clock_batch(3123,7777);
+    assert(!mic_timing.packet_pairs && !mic_timing.within_uneven && !mic_timing.across_uneven);
+    aacp_disconnect();
+    assert(!mic_timing.mic_session && !mic_timing.packets);
+}
+
 static void test_audio_requires_complete_current_requested_sdu(void) {
     fixture();
     capture();
@@ -1009,6 +1151,89 @@ static void model_report_for(const char *model, const char *firmware) {
         unsigned count=(unsigned)strlen(fields[i])+1; memcpy(packet+n,fields[i],count); n+=count;
     }
     audio(packet,aacp_cid,n);
+}
+
+static void test_read_only_hearing_support(void) {
+    fixture(); ready();
+    uint8_t raw[20],slot=DONGLE_CACHED_REPORT_HEARING_SUPPORT;
+    assert(!aacp_research_cached(slot,raw,sizeof(raw)));
+    setting_report(AACP_CONTROL_HEARING_SUPPORT,0x44332211);
+    assert(aacp_research_cached(slot,raw,sizeof(raw))==19 && dongle_u32(raw+15)==0x44332211);
+    assert(!aacp_research_send(raw+8,11));
+    assert(aacp_setting_write(AACP_CONTROL_HEARING_SUPPORT,0)==DONGLE_UNSUPPORTED);
+    control_reset();
+    assert(!aacp_research_cached(slot,raw,sizeof(raw)));
+}
+
+static void test_charge_window_is_scoped_to_one_live_control_session(void) {
+    fixture(); ready();
+    uint8_t body[35]={0},sent=99;
+    const uint32_t start=1792683242u;
+    dongle_put32(body,start); body[8]=25;
+    memcpy(body+10,"2026-10-22T15:34:02+00:00",25);
+    uint32_t session=aacp_control_session();
+    model_report_for("A3063","9B47");
+    assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_STALE);
+    setting_report(DONGLE_SETTING_OPTIMIZED_CHARGING,1);
+    assert(aacp_charge_start(session+1,body)==DONGLE_RPC_ERROR_STALE);
+    dongle_put32(body,UINT32_MAX-14399u);
+    assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_MALFORMED);
+    dongle_put32(body,start);
+    body[34]='X'; assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_MALFORMED); body[34]='0';
+    model_report_for("A3063","9B47a");
+    assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_UNSUPPORTED);
+    model_report_for("A3047","9B47");
+    assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_UNSUPPORTED);
+    model_report_for("A3063","9B47");
+    assert(!aacp_charge_start(session,body));
+    assert(research_tx[4]==0x1b && !memcmp(research_tx+6,body,sizeof(body)));
+    assert(!aacp_charge_take(&sent));
+    drain(); assert(!aacp_charge_take(&sent) && sent==1);
+    const uint8_t clear[21]={4,0,4,0,0x17,0,0,0,2,0,9,0,1};
+    assert(!memcmp(research_tx,clear,sizeof(clear)));
+    drain(); assert(!aacp_charge_take(&sent) && sent==2);
+    uint8_t window[25]={4,0,4,0,0x59,0,17,0,1};
+    dongle_put32(window+9,start); dongle_put32(window+17,start+14400u);
+    assert(!memcmp(research_tx,window,sizeof(window)));
+    drain(); assert(aacp_charge_take(&sent)==1 && sent==3);
+    assert(!aacp_research_send(clear,sizeof(clear)) && !aacp_research_send(window,sizeof(window)));
+    assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_BUSY);
+    for (unsigned failure=0;failure<5;failure++) {
+        now+=5001;
+        model_report_for("A3063","9B47");
+        setting_report(DONGLE_SETTING_OPTIMIZED_CHARGING,1);
+        assert(!aacp_charge_start(session,body));
+        drain(); assert(!aacp_charge_take(&sent));
+        unsigned before=sends;
+        if (!failure) setting_report(DONGLE_SETTING_OPTIMIZED_CHARGING,2);
+        if (failure==1) model_report_for("A3063","9B47");
+        if (failure==2) now+=3000;
+        if (failure==3) {
+            uint8_t swap[6]={4,0,4,0,0x47,0};
+            audio(swap,aacp_cid,sizeof(swap));
+        }
+        if (failure==4) control_reset();
+        drain(); assert(sends==before && aacp_charge_take(&sent)==1 && sent==1);
+        assert(!charge.active && !research_pending && !research_result);
+        if (failure==3) {
+            // A new charge window cannot reuse pre-swap knowledge before a
+            // valid selector arrives, even if the old request was retired.
+            assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_STALE);
+            uint8_t end[]={4,0,4,0,0x48,0}, role[]={4,0,4,0,8,0,0,0,1,0};
+            audio(end,aacp_cid,sizeof(end));
+            audio(role,aacp_cid,sizeof(role));
+            assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_STALE);
+            role[6]=2;
+            audio(role,aacp_cid+1,sizeof(role));
+            assert(aacp_charge_start(session,body)==DONGLE_RPC_ERROR_STALE);
+            drain();assert(sends==before && !charge.active);
+            audio(role,aacp_cid,sizeof(role));
+            assert(!aacp_charge_start(session,body));
+            drain();assert(!aacp_charge_take(&sent) && sent==1);
+            drain();assert(!aacp_charge_take(&sent) && sent==2);
+            drain();assert(aacp_charge_take(&sent)==1 && sent==3);
+        }
+    }
 }
 
 static void test_case_information_is_current_and_read_only(void) {
@@ -2456,6 +2681,17 @@ int main(void) {
     assert(!aacp_update_mtu(peer));
     aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,(uint8_t*)update_role_packet,sizeof(update_role_packet));
     assert(aacp_update_mtu(peer)==remote_mtu);
+#if AIRPODS_HEAD_TRACKING
+    uint8_t config[]={4,0,4,0,0x55,0,1,1,0,50};
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid+1,config,sizeof(config));
+    config[5]=1;
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,config,sizeof(config));
+    assert(!head_motion_status().advertised_valid);
+    config[5]=0;
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,config,sizeof(config));
+    assert(head_motion_status().advertised_valid && head_motion_status().advertised==50);
+    assert(head_motion_status().primary==2 && !head_motion_status().rate_hz);
+#endif
     unsigned cancelled=update_cancelled;
     aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,(uint8_t*)update_role_packet,sizeof(update_role_packet));
     assert(update_cancelled==cancelled);
@@ -2465,9 +2701,39 @@ int main(void) {
     assert(update_ingress==1);
     update_test_bond=false;assert(!aacp_update_mtu(peer));update_test_bond=true;
     fixture_security=0;assert(!aacp_update_mtu(peer));fixture_security=LEVEL_2;
+    uint8_t swap[]={4,0,4,0,0x47,0,0,0,0,0};
+    unsigned prior_sends=sends;
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid+1,swap,6);
+    swap[5]=1;
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,swap,6);
+    assert(update_cancelled==cancelled && aacp_update_mtu(peer));
+    swap[5]=0;
+    for (unsigned i=0;i<2;++i) {
+        swap[4]=0x47+i;
+        aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,swap,i?10:6);
+        assert(update_cancelled==cancelled+1 && !aacp_update_mtu(peer));
+#if AIRPODS_HEAD_TRACKING
+        assert(!head_motion_status().primary && !head_motion_status().advertised_valid);
+#endif
+        aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,(uint8_t*)update_role_packet,sizeof(update_role_packet));
+        assert(aacp_update_mtu(peer)==remote_mtu && sends==prior_sends && !aacp_tx_count);
+        cancelled=update_cancelled;
+    }
+    uint8_t unknown_role[]={4,0,4,0,8,0,0,0,1,0};
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,unknown_role,sizeof(unknown_role));
+    assert(!aacp_update_mtu(peer) && update_cancelled==cancelled+1);
+#if AIRPODS_HEAD_TRACKING
+    assert(head_motion_status().primary==2);
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,config,sizeof(config));
+    assert(head_motion_status().advertised_valid);
+#endif
+    cancelled=update_cancelled;
     uint8_t changed_role[]={4,0,4,0,8,0,1,0,0,0};
     aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,changed_role,sizeof(changed_role));
     assert(update_cancelled==cancelled+1);aacp_disconnect();assert(!aacp_update_mtu(peer));
+#if AIRPODS_HEAD_TRACKING
+    assert(!head_motion_status().primary && !head_motion_status().advertised_valid);
+#endif
     test_case_information_is_current_and_read_only();
     test_phone_takeover_after_media_keeps_release_evidence();
     test_pause_soon_after_same_phone_media_snapshot();
@@ -2508,6 +2774,8 @@ int main(void) {
     test_usb_cancel_and_stop_are_not_lost();
     test_stale_channel_events();
     test_bounded_connect_and_send_timeouts();
+    test_primary_swap_breaks_mic_clock_once_per_boundary();
+    test_microphone_wire_timing();
     test_audio_requires_complete_current_requested_sdu();
     test_watchdog_is_bounded_and_cancelable();
     test_reconnect_never_invents_microphone_demand();
@@ -2522,6 +2790,8 @@ int main(void) {
     test_host_controls_preserve_mic_capacity_and_readback();
     test_research_lifecycle_and_cache();
     test_research_allowed_packets();
+    test_charge_window_is_scoped_to_one_live_control_session();
+    test_read_only_hearing_support();
     test_eq_cache_and_guarded_writes();
     test_queued_eq_cannot_overwrite_a_replaced_or_invalidated_baseline();
     test_typed_settings_and_confirmation();

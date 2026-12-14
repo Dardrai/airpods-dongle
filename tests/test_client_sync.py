@@ -9,26 +9,25 @@ import sync_clients
 
 
 class ClientSyncTest(unittest.TestCase):
-    def test_both_clients_share_vectors_and_detect_modified_exports(self):
+    def test_windows_export_shares_vectors_and_detects_changes(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = pathlib.Path(directory)
-            for kind in sync_clients.CLIENTS:
-                target = root / kind
-                sync_clients.sync(kind, target)
-                sync_clients.sync(kind, target, check=True)
+            target = pathlib.Path(directory)
+            sync_clients.sync(target)
+            sync_clients.sync(target, check=True)
+            check_client_protocol.check(target)
+            vectors = target / "windows/daemon/tests/fixtures/dongle-protocol-vectors.json"
+            self.assertEqual(vectors.read_text(), (sync_clients.ROOT / "protocol/vectors.json").read_text())
+            self.assertFalse((target / "app").exists())
+            vectors.write_text("{}")
+            with self.assertRaises(ValueError):
                 check_client_protocol.check(target)
-                vectors = target / sync_clients.CLIENTS[kind]["protocol/vectors.json"]
-                self.assertEqual(vectors.read_text(), (sync_clients.ROOT / "protocol/vectors.json").read_text())
-                vectors.write_text("{}")
-                with self.assertRaises(ValueError):
-                    check_client_protocol.check(target)
-                with self.assertRaises(ValueError):
-                    sync_clients.sync(kind, target, check=True)
+            with self.assertRaises(ValueError):
+                sync_clients.sync(target, check=True)
 
     def test_missing_export_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             target = pathlib.Path(directory)
-            sync_clients.sync("android", target)
+            sync_clients.sync(target)
             (target / "tools/check_dongle_protocol.py").unlink()
             with self.assertRaises(OSError):
                 check_client_protocol.check(target)
@@ -46,9 +45,9 @@ class ClientSyncTest(unittest.TestCase):
             except OSError as error:
                 self.skipTest(f"Directory symlinks unavailable: {error}")
             with self.assertRaises(ValueError):
-                sync_clients.sync("android", target)
+                sync_clients.sync(target)
             self.assertEqual(sentinel.read_text(), "preserve")
-            self.assertFalse((target / "app").exists())
+            self.assertFalse((target / "windows").exists())
 
 
 if __name__ == "__main__":

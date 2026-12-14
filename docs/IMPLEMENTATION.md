@@ -1,8 +1,7 @@
 # Reviewed differences
 
-The baseline is han-um's two-way fork. USBPods upstream is kept as a separate
-Git remote for comparison. `SOURCES.json` records both revisions and the NTPods
-reference file hashes used for these changes.
+The baseline is han-um's two-way fork. [SOURCES.json](../SOURCES.json) records
+the upstream revisions and NTPods reference hashes used for comparison.
 
 | Area | Baseline problem | Current behavior |
 | --- | --- | --- |

@@ -1,4 +1,7 @@
-# Phone bridge and NTPods USB audit
+# Historical phone bridge and NTPods USB audit
+
+This review covers the earlier baseline documented below. See
+[phone connections](PHONE-TRANSPORT.md) and [USB controls](USB-CONTROL.md) for current behavior.
 
 What this repo does: The Pico receives aptX/SBC from a phone or PCM audio over
 USB, then encodes audio for the AirPods. NTPods uses standard USB HID for dongle

@@ -1,27 +1,33 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Earbud-only UARP v5/v6 update session adapted from the LibrePods updater.
+"""Earbud and charging-case UARP v5/v6 update session adapted from the LibrePods updater.
 
 The transport owns one bonded pair and control-link epoch. send() writes a whole
 AACP frame or raises. receive(timeout) returns one frame, None on timeout, or
 raises on disconnect. The caller opens a fresh transport for verification.
 """
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 import secrets
 import struct
 import time
 
-from airpods_catalog import MAX_PACKAGE, release_order
+import airpods_case
+from airpods_catalog import FAMILIES, MAX_PACKAGE, PRO3, family_for_model, release_order
 
 
-BUDS = frozenset(('A3063', 'A3064'))
-CASE = 'A3122'
+BUDS = frozenset(PRO3.buds)
+CASE = PRO3.case
+IMAGE_TAGS = frozenset(tag for family in FAMILIES for tag in family.case_tags)
 HEADER = bytes.fromhex('04 00 04 00 4f 00')
 MODEL_QUERY = bytes.fromhex('bc 09 63 00 20 00 00 00 01')
 MODEL_REPLY = bytes.fromhex('bc 09 63 00 21 00 00 00 00 00 00 00 01 00 00 00 05')
 EMPTY = (0, 0, 0, 0)
 SERVING = ('offered', 'transferring')
 TERMINAL = ('up-to-date', 'accepted', 'deferred', 'declined', 'awaiting-readback')
+RECONNECT_HINT = ('Keep both earbuds nearby and the case open. Run the CLI disconnect command, '
+                  'then connect to refresh the AirPods controls. Run update-firmware --verify-build BUILD '
+                  'with the expected build. Add --case-only for the case.')
 
 
 @dataclass(frozen=True)
@@ -32,6 +38,7 @@ class Component:
     active: str | None
     staged: str | None
     phase: str
+    case_notice: bytes | None = None
 
 
 def _build(version):
@@ -48,6 +55,7 @@ class _Peer:
     route: int
     sequence: int = 0
     synced: bool = False
+    hinted: bool = False
     protocol: int = 0
     supported: bool = False
     model: str = ''
@@ -56,6 +64,14 @@ class _Peer:
     phase: str = 'discovering'
     asset_id: int = 0
     served: bool = False
+    paused: bool = False
+    firmware_processed: bool = False
+    inbound: '_Inbound | None' = None
+    case_notice: bytes | None = None
+    ticket_id: int = 0
+    ticket: bytes | None = None
+    ticket_served: bool = False
+    ticket_processed: bool = False
 
     def message(self, kind, body):
         self.sequence = self.sequence % 65535 + 1
@@ -78,6 +94,30 @@ class _Image:
                 rows % 40 or table + rows > size):
             raise ValueError('Verified image does not match the selected catalog release')
         self.stream, self.size, self.count = stream, size, rows // 40
+        self.family = getattr(stream, 'family', PRO3)
+        table_data = self.read(table, rows)
+        self.images = []
+        for width, tag, meta, meta_size, start, length in struct.iter_unpack('>I4s16x4I', table_data):
+            if width != 40 or meta + meta_size > size or start + length > size:
+                raise ValueError('Malformed image descriptor')
+            if length and (tag in IMAGE_TAGS or tag == b'FTAB'):
+                if start < table + rows:
+                    raise ValueError('Image overlaps its descriptor table')
+                self.images.append((tag, start, start + length))
+        if not any(tag == b'FTAB' for tag, _, _ in self.images):
+            raise ValueError('Missing earbud payload')
+
+    def check_case_layout(self):
+        # Both Pro 2 archives can include the alternate STM image.
+        found = [tag for tag, _, _ in self.images if tag in IMAGE_TAGS]
+        if self.family.signing == b'R1FW':
+            found = [tag for tag in found if tag not in {b'STFC', b'STFW'} or tag in self.family.case_tags]
+        if sorted(found) != sorted(self.family.case_tags):
+            raise RuntimeError('No complete matching case firmware in the verified package')
+
+    def contains_payload(self, model, offset, length):
+        tags = self.family.case_tags if model == self.family.case else (b'FTAB',)
+        return any(tag in tags and offset < end and start < offset + length for tag, start, end in self.images)
 
     def offer(self, asset_id):
         return struct.pack('>IHH5IH', 0, 1, asset_id, *self.version, self.size, self.count)
@@ -102,10 +142,93 @@ class _LinkChanged(RuntimeError):
     pass
 
 
+class _Inbound:
+    """A bounded IM4M challenge or a queued case MTIC that blocks discovery."""
+    def __init__(self, body):
+        self.body = body
+        self.tag, kind, self.handle, *version, size, parts = struct.unpack('>4sHH5IH', body)
+        self.parts = parts
+        self.version = tuple(version)
+        if self.handle not in range(1, 65535):
+            raise RuntimeError('Invalid case asset handle')
+        if self.tag == b'IM4M':
+            valid = kind == 2 and parts == 1 and not any(version) and 95 <= size <= 8192
+        else:
+            valid = (self.tag == b'MTIC' and kind == 10 and 1 <= parts <= 64
+                     and 44 + 40 * parts <= size <= 131072)
+        if not valid:
+            raise RuntimeError('Unexpected charging case asset')
+        self.data = bytearray(size)
+        self.sections = self._sections()
+        self.pending = None
+        self.complete = False
+        self.accepted = False
+        self.offset, self.end = next(self.sections)
+
+    def _sections(self):
+        if self.tag == b'IM4M':
+            yield 0, len(self.data)
+            return
+        from airpods_mtic import validate_asset
+        # The case can wait for completion of its diagnostic before reporting
+        # versions. Follow the descriptor order. Never save the diagnostic.
+        yield 0, 44
+        header = struct.unpack_from('>11I', self.data)
+        first = 44 + 40 * self.parts
+        if header[:7] != (2, 44, len(self.data), *self.version) or header[9:] != (44, first - 44):
+            raise RuntimeError('Unexpected MTIC header')
+        def span(start, length):
+            if start < first or start + length > len(self.data) or not length:
+                raise RuntimeError('Invalid case diagnostic range')
+            return start, start + length
+        if header[8]:
+            yield span(*header[7:9])
+        for pos in range(44, first, 40):
+            yield pos, pos + 40
+            row = struct.unpack_from('>I4s8I', self.data, pos)
+            if row[:2] != (40, b'MTIC'):
+                raise RuntimeError('Invalid case diagnostic descriptor')
+            yield span(*row[6:8])
+            yield span(*row[8:10])
+        validate_asset(self.data, self.version, len(self.data), self.parts)
+
+    def next_request(self):
+        if self.complete or self.pending:
+            return None
+        self.pending = struct.pack('>HIH', self.handle, self.offset, min(self.end - self.offset, 192))
+        return self.pending
+
+    def receive(self, body):
+        if len(body) < 12 or body[2:10] != self.pending:
+            return False
+        count = int.from_bytes(body[10:12], 'big')
+        if (body[:2] != bytes(2) or len(body) != 12 + count or
+                not 1 <= count <= int.from_bytes(body[8:10], 'big')):
+            raise RuntimeError('Invalid case asset range')
+        self.data[self.offset:self.offset + count] = body[12:]
+        self.pending = None
+        self.offset += count
+        if self.offset == self.end:
+            section = next(self.sections, None)
+            if section is None:
+                self.complete = True
+            else:
+                self.offset, self.end = section
+        return True
+
+
 class UarpSession:
-    def __init__(self, transport):
+    def __init__(self, transport, *, family=None, case_only=False, previous=None):
         self.transport = transport
+        self.family = family
+        self.case_only = case_only
+        # The case may announce reachability only once during a control
+        # connection. A hint schedules a probe, never authorizes a transfer.
+        self._previous = previous or {}
+        self._signing = None
+        self._worker = None
         self.peers = {0: _Peer(0)}
+        self._withdrawn = set()
         self.started = False
         self.image = None
         self.attempted = set()
@@ -136,7 +259,7 @@ class UarpSession:
             self._send(peer, 1, struct.pack('>H', 7))
         elif not peer.model:
             self._send(peer, 0xffff, MODEL_QUERY)
-        elif peer.model in BUDS or peer.model == CASE:
+        elif self.family and peer.model in (*self.family.buds, self.family.case):
             for prop, value in ((5, peer.active), (6, peer.staged)):
                 if value is None:
                     self._send(peer, 3, struct.pack('>I', prop))
@@ -150,10 +273,20 @@ class UarpSession:
         known = self.peers.get(route)
         if kind == 0x19:
             self._send(self.peers[0], 0x1a, struct.pack('>HH', 0, route))
-            if known and self.image and known.model in BUDS:
-                raise _LinkChanged('Earbud update route ended')
+            if known and self.image and known.model in self._models():
+                raise _LinkChanged('AirPods update route ended')
+            self._previous = {name: p for name, p in self._previous.items() if p.route != route}
             self.peers.pop(route, None)
+            self._withdrawn.add(route)
             return
+        if known:
+            known.hinted = False
+        elif len(self.peers) >= 3:
+            # A stale hint must never occupy a live announcement's slot.
+            stale = min((p for p in self.peers.values() if p.hinted),
+                        key=lambda p: (p.model in self._models(), bool(p.model)), default=None)
+            if stale:
+                del self.peers[stale.route]
         full = known is None and len(self.peers) >= 3
         self._send(self.peers[0], 0x18, struct.pack('>HH', 0x0b if full else 0, route))
         if not full and known is None:
@@ -180,12 +313,36 @@ class UarpSession:
             if len(raw) != 5 or raw[:1] != b'A' or not raw[1:].isdigit():
                 return
             peer.model = raw.decode('ascii')
-            if peer.route == 0 and peer.model not in BUDS:
-                raise RuntimeError('Primary endpoint is not a supported AirPods Pro 3 earbud')
+            if peer.route == 0:
+                family = family_for_model(peer.model)
+                if peer.model not in family.buds or self.family and family != self.family:
+                    raise RuntimeError('Primary AirPod does not match the selected firmware family')
+                if not self.family:
+                    self.family = family
+                    for other in self.peers.values():
+                        if other.route and other.model:
+                            self._read_missing(other)
+                primary = self._previous.get(peer.model)
+                if primary and primary.route == 0:
+                    for name, hint in self._previous.items():
+                        if name not in self._models() or not 1 <= hint.route <= 65534:
+                            continue
+                        if hint.route not in self.peers and len(self.peers) < 3:
+                            self.peers[hint.route] = _Peer(hint.route, hinted=not self.image)
+                            self._read_missing(self.peers[hint.route])
+                        # The case may offer a blocking diagnostic just once. The bulk
+                        # session rechecks both model IDs before acknowledging it.
+                        child = self.peers.get(hint.route)
+                        if (self.image and self.case_only and name == PRO3.case and hint.case_notice
+                                and child and not child.inbound):
+                            self._incoming(child, hint.case_notice)
+                self._previous = {}
+            elif self.family and peer.model != self.family.case:
+                peer.inbound = None
             if any(other is not peer and other.model == peer.model for other in self.peers.values()):
                 raise _LinkChanged('Ambiguous AirPods component identity')
             self._read_missing(peer)
-        elif kind == 4 and len(body) == 26 and peer.model and peer.phase == 'discovering':
+        elif kind == 4 and len(body) == 26 and self.family and peer.model in (*self.family.buds, self.family.case) and peer.phase == 'discovering':
             status, prop, size, *version = struct.unpack('>H6I', body)
             if status == 0 and size == 16 and prop in (5, 6):
                 if prop == 5:
@@ -200,44 +357,163 @@ class UarpSession:
             peer.phase = 'awaiting-readback'
             return
         # Record intent before writing: an exception cannot prove the buds missed Apply.
+        if self.case_only and peer.phase == 'discovered':
+            print('The case already staged this build. Close the lid and leave it powered.', flush=True)
         if self.before_apply:
             self.before_apply(peer.model)
         self.attempted.add(peer.model)
         peer.phase = 'applying'
         self._send(peer, 0x0a)
 
+    def _models(self):
+        return (self.family.case,) if self.case_only else self.family.buds
+
+    def _read_case_asset(self, peer):
+        item = peer.inbound
+        if not item or peer.paused or not peer.supported or peer.model != self.family.case:
+            return
+        root = self.peers[0]
+        if root.model not in self.family.buds or not root.supported:
+            return
+        if not item.accepted:
+            item.accepted = True
+            self._send(peer, 0x0d, item.body)
+        request = item.next_request()
+        if request:
+            self._send(peer, 6, request)
+
+    def _incoming(self, peer, body):
+        if len(body) != 30 or not peer.route:
+            return
+        if body[:4] == b'MTIC':
+            if self.family != PRO3 or peer.model not in ('', self.family.case):
+                return
+        elif body[:4] == b'IM4M':
+            if peer.model != self.family.case or peer.phase not in SERVING:
+                return
+            if not self.family.signing:
+                raise RuntimeError('Unexpected personalization request from case')
+        else:
+            return
+        if peer.inbound:
+            if peer.inbound.body != body:
+                raise RuntimeError('Case changed the announced asset during transfer')
+            if peer.inbound.accepted:
+                self._send(peer, 0x0d, body)
+                if peer.inbound.complete:
+                    self._send(peer, 9, struct.pack('>HH', peer.inbound.handle, 1))
+            return
+        if body[:4] == b'IM4M' and peer.ticket_id:
+            raise RuntimeError('Unexpected personalization request from case')
+        peer.inbound = _Inbound(body)
+        self._read_case_asset(peer)
+
+    def _withdraw_diagnostic(self, peer, handle):
+        prior = self._previous.get(PRO3.case)
+        if prior and prior.route == peer.route and prior.case_notice and prior.case_notice[6:8] == handle:
+            self._previous = {name: p for name, p in self._previous.items() if name != PRO3.case}
+        if peer.case_notice and peer.case_notice[6:8] == handle:
+            peer.case_notice = None
+        item = peer.inbound
+        if item and item.tag == b'MTIC' and item.body[6:8] == handle:
+            peer.inbound = None
+            if item.accepted:
+                self._send(peer, 0x10, handle)
+                self._read_missing(peer)
+
+    def _case_reply(self, peer, body):
+        item = peer.inbound
+        if not item or not item.accepted or not item.receive(body):
+            return
+        self._last_progress = time.monotonic()
+        if not item.complete:
+            self._read_case_asset(peer)
+            return
+        if item.tag == b'IM4M':
+            challenge = bytes(item.data)
+            try:
+                request = airpods_case.request(challenge, peer.asset_id, self.image)
+            except ValueError as error:
+                raise RuntimeError('Invalid case personalization challenge') from error
+        self._send(peer, 9, struct.pack('>HH', item.handle, 1))
+        if item.tag == b'IM4M':
+            # Signing may take longer than the Pico's 5 s lease. The main thread
+            # continues receiving UARP and discards results on route loss.
+            self._worker = ThreadPoolExecutor(max_workers=1)
+            self._signing = peer, self._worker.submit(airpods_case.personalize, challenge, request)
+
+    def _publish_ticket(self):
+        peer, job = self._signing
+        if not job.done() or peer.paused:
+            return
+        self._signing = None
+        if self.peers.get(peer.route) is not peer or peer.phase not in SERVING:
+            raise _LinkChanged('Personalization route expired')
+        peer.ticket = job.result()
+        peer.ticket_id = peer.asset_id % 65534 + 1
+        self._send(peer, 5, struct.pack('>4sHH16xIH', b'IM4M', 2, peer.ticket_id, len(peer.ticket), 1))
+
+    def _range(self, peer, body):
+        handle, offset, requested = struct.unpack('>HIH', body)
+        firmware = handle == peer.asset_id
+        ticket = peer.ticket if handle == peer.ticket_id else None
+        size = self.image.size if firmware else len(ticket) if ticket else 0
+        status, data = 0, b''
+        if not size:
+            status = 0x11
+        elif offset >= size:
+            status = 4
+        elif not requested:
+            status = 5
+        else:
+            headers = 34 if peer.route else 26
+            maximum = min(206 if self.case_only else 971,
+                          getattr(self.transport, 'tx_max', 1005) - headers)
+            if maximum < 1:
+                raise RuntimeError('Negotiated dongle MTU cannot carry firmware data')
+            count = min(requested, size - offset, maximum)
+            data = self.image.read(offset, count) if firmware else ticket[offset:offset+count]
+        self._send(peer, 7, struct.pack('>H', status) + body + struct.pack('>H', len(data)) + data)
+        if data:
+            if firmware:
+                if not peer.served and self.image.contains_payload(peer.model, offset, len(data)):
+                    peer.served = True
+                    if self.case_only:
+                        print('The case is receiving its firmware. Close the lid and leave the case powered.', flush=True)
+            elif offset + len(data) > len(peer.inbound.data):
+                # Reading just the echoed challenge does not fetch the ticket.
+                peer.ticket_served = True
+            peer.phase = 'transferring'
+            self._last_progress = time.monotonic()
+
+    def _processed(self, peer, body):
+        handle, flags = struct.unpack('>HH', body)
+        if not handle or handle not in (peer.asset_id, peer.ticket_id):
+            return
+        self._send(peer, 0x0f, body)
+        if peer.phase not in SERVING:
+            return
+        if flags != 1:
+            peer.phase = 'declined'
+            return
+        if handle == peer.asset_id and peer.served:
+            peer.firmware_processed = True
+        if handle == peer.ticket_id and peer.ticket_served:
+            peer.ticket_processed = True
+            peer.ticket = None
+            peer.inbound = None
+        if peer.firmware_processed and (not self.case_only or not self.family.signing or peer.ticket_processed):
+            self._apply(peer)
+
     def _transfer(self, peer, kind, body):
         if kind == 6 and len(body) == 8 and peer.phase in SERVING:
-            handle, offset, requested = struct.unpack('>HIH', body)
-            status, data = 0, b''
-            if handle != peer.asset_id:
-                status = 0x11
-            elif offset >= self.image.size:
-                status = 4
-            elif not requested:
-                status = 5
-            else:
-                # The 12-byte range reply, AACP, and inner/outer UARP headers
-                # must fit the peer's negotiated L2CAP MTU as a single SDU.
-                headers = 34 if peer.route else 26
-                maximum = min(971, getattr(self.transport, 'tx_max', 1005) - headers)
-                if maximum < 1:
-                    raise RuntimeError('Negotiated dongle MTU cannot carry firmware data')
-                data = self.image.read(offset, min(requested, self.image.size - offset, maximum))
-            self._send(peer, 7, struct.pack('>H', status) + body + struct.pack('>H', len(data)) + data)
-            if data:
-                peer.served = True
-                peer.phase = 'transferring'
-                self._last_progress = time.monotonic()
+            self._range(peer, body)
         elif kind == 8 and body in (b'\x00\x01', b'\x00\x02'):
+            peer.paused = body[1] == 1
             self._send(peer, 0x0e, body)
-        elif kind == 9 and len(body) == 4 and peer.asset_id and struct.unpack_from('>H', body)[0] == peer.asset_id:
-            self._send(peer, 0x0f, body)
-            if peer.phase in SERVING:
-                if body[2:] != b'\x00\x01':
-                    peer.phase = 'declined'
-                elif peer.served:
-                    self._apply(peer)
+            self._read_case_asset(peer)
+        elif kind == 9 and len(body) == 4:
+            self._processed(peer, body)
         elif kind == 0x0b and len(body) == 4 and peer.phase == 'applying':
             status, disposition = struct.unpack('>HH', body)
             if status == 0 and disposition == 1:
@@ -274,12 +550,34 @@ class UarpSession:
             kind, body = message
         if kind in (0, 2, 4, 0xffff):
             self._identify(peer, kind, body)
-        elif self.image and peer.model in BUDS and peer.supported:
-            self._transfer(peer, kind, body)
+            if self.case_only and self.image and kind == 0xffff:
+                for other in self.peers.values():
+                    self._read_case_asset(other)
+            return
+        if self.case_only and peer.route and kind == 0x0c and len(body) == 2:
+            self._withdraw_diagnostic(peer, body)
+            return
+        if not self.image:
+            # Read-only discovery retains just the announcement, never its payload.
+            if self.case_only and peer.route and kind == 5 and len(body) == 30 and body[:4] == b'MTIC':
+                peer.case_notice = body
+            return
+        if self.case_only and kind == 5:
+            self._incoming(peer, body)
+        elif peer.model in self._models() and peer.supported:
+            if kind == 7 and self.case_only:
+                self._case_reply(peer, body)
+            elif kind == 0x0f and peer.inbound and peer.inbound.tag == b'MTIC' and peer.inbound.complete:
+                if body == struct.pack('>HH', peer.inbound.handle, 1):
+                    peer.inbound = None
+                    self._read_missing(peer)
+            else:
+                self._transfer(peer, kind, body)
 
     def _results(self):
-        return {p.model: Component(p.model, p.route, p.protocol, _build(p.active), _build(p.staged), p.phase)
-                for p in self.peers.values() if p.model in BUDS or p.model == CASE}
+        return {p.model: Component(p.model, p.route, p.protocol, _build(p.active), _build(p.staged), p.phase,
+                                   p.case_notice if p.model == PRO3.case else None)
+                for p in self.peers.values() if self.family and p.model in (*self.family.buds, self.family.case)}
 
     def _discover(self, timeout):
         if not math.isfinite(timeout) or timeout <= 0:
@@ -291,15 +589,27 @@ class UarpSession:
         deadline = time.monotonic() + timeout
         retry_at = time.monotonic() + 2
         retries = 0
+        probe = None if self.image else getattr(self.transport, 'route_hints', None)
         while (remaining := deadline - time.monotonic()) > 0:
-            if {p.model for p in self.peers.values() if p.phase == 'discovered'} >= BUDS:
-                break
+            root = self.peers[0]
+            if self.family and root.phase == 'discovered':
+                ready = {p.model for p in self.peers.values() if p.phase == 'discovered'
+                         and not (self.case_only and p.inbound)}
+                if ready.issuperset(self._models()):
+                    break
             if retries < 2 and time.monotonic() >= retry_at:
                 for peer in self.peers.values():
                     if peer.phase == 'discovering':
                         self._read_missing(peer)
                 retries += 1
                 retry_at = time.monotonic() + 2
+            if retries and probe and self.family and root.model:
+                if len(self.peers) < 3 and set(self._models()).difference(p.model for p in self.peers.values()):
+                    for route in probe():
+                        if route not in self.peers and route not in self._withdrawn and len(self.peers) < 3:
+                            self.peers[route] = _Peer(route, hinted=True)
+                            self._read_missing(self.peers[route])
+                probe = None
             wait = min(remaining, max(.01, retry_at - time.monotonic())) if retries < 2 else remaining
             packet = self._receive(wait)
             if packet is not None:
@@ -313,7 +623,7 @@ class UarpSession:
         release_order(catalog_build)
         self._discover(timeout)
         for peer in self.peers.values():
-            if peer.model in BUDS:
+            if self.family and peer.model in self._models():
                 peer.phase = 'verified' if _build(peer.active) == catalog_build else 'not-active'
         return self._results()
 
@@ -323,17 +633,26 @@ class UarpSession:
             raise ValueError('Update timeouts must be positive and finite')
         deadline = time.monotonic() + timeout_s
         image = _Image(verified_stream, catalog_build)
-        self._discover(min(discovery_timeout, deadline - time.monotonic()))
-        buds = [p for p in self.peers.values() if p.model in BUDS]
-        if ({p.model for p in buds} != BUDS or any(not p.supported or p.phase != 'discovered' or
-                _build(p.active) is None for p in buds)):
-            raise RuntimeError('Need both identified Pro 3 earbuds with supported protocol and fresh versions')
+        if image.family not in FAMILIES or self.family and self.family != image.family:
+            raise RuntimeError('Verified image belongs to a different firmware family')
+        if self.case_only:
+            image.check_case_layout()
+        self.family = image.family
         self.image = image
+        self._discover(min(discovery_timeout, deadline - time.monotonic()))
+        selected = [p for p in self.peers.values() if p.model in self._models()]
+        if ({p.model for p in selected} != set(self._models()) or
+                any(not p.supported or p.phase != 'discovered' or _build(p.active) is None or
+                    (p.inbound and p.model == self.family.case) for p in [self.peers[0], *selected])):
+            raise RuntimeError('Missing a matching primary and target with supported protocol and fresh versions. '
+                               + RECONNECT_HINT)
+        # Check the whole selection before offering or applying either earbud.
+        blocked = any(p.active > image.version or p.staged not in (EMPTY, image.version) for p in selected)
         self.before_apply = before_apply
         self.attempted = set(attempted_models)
         first_id = secrets.randbelow(65534) + 1
         try:
-            for index, peer in enumerate(buds):
+            for index, peer in enumerate(selected):
                 if time.monotonic() >= deadline:
                     raise TimeoutError('AirPods update time limit reached')
                 if peer.active == image.version:
@@ -342,28 +661,33 @@ class UarpSession:
                     peer.phase = 'awaiting-readback'
                 elif peer.active > image.version:
                     peer.phase = 'declined'
+                elif blocked:
+                    peer.phase = 'deferred'
                 elif peer.staged == image.version:
                     self._apply(peer)
-                elif peer.staged != EMPTY:
-                    peer.phase = 'deferred'
                 else:
                     peer.asset_id = (first_id - 1 + index) % 65534 + 1
                     peer.phase = 'offered'
                     self._send(peer, 5, image.offer(peer.asset_id))
             self._last_progress = time.monotonic()
-            while any(p.phase not in TERMINAL for p in buds):
+            while any(p.phase not in TERMINAL for p in selected):
                 remaining = min(deadline, self._last_progress + idle_timeout) - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError('Timed out waiting for AirPods firmware update progress')
-                packet = self._receive(remaining)
+                packet = self._receive(min(.1, remaining) if self._signing else remaining)
                 if packet is not None:
                     self._feed(packet)
+                if self._signing:
+                    self._publish_ticket()
         except (TimeoutError, _LinkChanged):
             if not self.attempted:
                 raise
-            for peer in buds:
+            for peer in selected:
                 if peer.phase == 'applying':
                     peer.phase = 'awaiting-readback'
                 elif peer.phase not in TERMINAL:
                     peer.phase = 'interrupted'
+        finally:
+            if self._worker:
+                self._worker.shutdown(wait=False, cancel_futures=True)
         return self._results()

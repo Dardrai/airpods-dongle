@@ -21,12 +21,14 @@ static uint8_t frame[1024];
 static uint16_t used;
 static uint32_t fragment_ms, generation, active_lease, probe_ms, last_sample_ms, last_bad_clock_ms;
 static uint64_t announcement, last_timestamp;
-static uint16_t tx_sequence;
+static uint16_t tx_sequence, role_wait_ms;
 static uint8_t role[4], service, probes, applied_rate;
 static bool receive_enabled, rediscover_after_stop, retried, at_sequence_wrap;
 static bool rearm_on_return, bad_clock_in_run;
 static realtime_metric_t rx_work;
-static uint32_t envelopes, poses;
+static uint32_t envelopes, poses, withheld, waiting_since;
+static uint8_t advertised, role_retries;
+static bool advertised_valid, waiting_role;
 static head_motion_parse_stats_t parse_stats;
 static head_motion_clock_stats_t clock_stats;
 static uint64_t previous_inner_us;
@@ -48,6 +50,7 @@ static void new_source(void) {
     probes = 0;
     rediscover_after_stop = false;
     retried = false;
+    waiting_role = false;
     usb_motion_invalidate();
 }
 
@@ -64,6 +67,8 @@ void head_motion_reset(void) {
     active_lease = 0;
     announcement = 0;
     tx_sequence = 0;
+    advertised_valid = false;
+    advertised = 0;
     memset(role, 0, sizeof(role));
     forget_service();
 }
@@ -79,7 +84,10 @@ void head_motion_yield(void) {
 }
 
 void head_motion_role(const uint8_t next[4]) {
-    if (next[0] > 2) return;
+    // Unknown selectors cannot replace a trusted physical mapping. A swap
+    // boundary explicitly invalidates the mapping, even if the same bud returns.
+    if (next[0] != 1 && next[0] != 2) return;
+    waiting_role = false;
     if (!memcmp(role, next, sizeof(role))) return;
     bool changed_bud = role[0] && role[0] != next[0];
     // The first role may arrive in the middle of initial service discovery.
@@ -93,6 +101,29 @@ void head_motion_role(const uint8_t next[4]) {
         ++generation;
         usb_motion_invalidate();
     }
+}
+
+void head_motion_advertised(const uint8_t *body, uint16_t size) {
+    // Version 1, exactly one byte following the little-endian length. This
+    // is an observation, never a request to change the active subscription.
+    if (size != 4 || body[0] != 1 || body[1] != 1 || body[2]) return;
+    advertised = body[3];
+    advertised_valid = true;
+}
+
+bool head_motion_retry_role(uint32_t now, bool (*refresh)(void)) {
+    // Valid poses keep the normal sensor watchdog healthy. Refresh the AACP
+    // notification subscription independently, at most twice per active lease.
+    if (!active_lease || !waiting_role || stream != RUNNING || role_retries >= 2 ||
+        now - waiting_since < role_wait_ms) return false;
+    // Busy locally is not a request sent to the buds. Space accepted
+    // notifications four seconds apart, even if the first one was delayed.
+    waiting_since = now;
+    role_wait_ms = 250;
+    if (!refresh()) return false;
+    role_wait_ms = 4000;
+    ++role_retries;
+    return true;
 }
 
 typedef struct { const uint8_t *p; size_t size; } bytes_t;
@@ -256,7 +287,15 @@ static head_motion_result_t sample(const uint8_t *p, bool long_report, uint64_t 
     last_sample_ms = now;
     retried = false;
     ++poses;
-    if (!role[0]) return MOTION_ACCEPTED; // Windows needs the primary to select its calibration.
+    if (!role[0]) {
+        ++withheld;
+        if (!waiting_role) {
+            waiting_role = true;
+            waiting_since = now;
+            role_wait_ms = 1000;
+        }
+        return MOTION_ACCEPTED; // Windows needs the primary to select its calibration.
+    }
     uint8_t report[USB_MOTION_SIZE] = {1, long_report};
     memcpy(report + 2, role, sizeof(role));
     put32(report + 6, generation);
@@ -469,8 +508,8 @@ realtime_metric_t head_motion_receive_work(void) {
 }
 
 head_motion_status_t head_motion_status(void) {
-    return (head_motion_status_t){envelopes, poses, generation, service, role[0], stream,
-                                  stream == RUNNING ? applied_rate : 0};
+    return (head_motion_status_t){envelopes, poses, generation, withheld, service, role[0], stream,
+                                  stream == RUNNING ? applied_rate : 0, advertised, advertised_valid};
 }
 
 head_motion_parse_stats_t head_motion_parse_stats(void) {
@@ -511,6 +550,7 @@ void head_motion_poll(uint32_t now, uint8_t max_rate, bool (*send)(uint8_t *, ui
     uint32_t lease = max_rate ? usb_motion_lease(&rate) : 0;
     if (lease != active_lease) {
         active_lease = lease;
+        role_retries = 0;
         used = 0;
         new_source();
         if (stream == RUNNING || stream == START_FIFO_SET) stream = STOP_REQUESTED;

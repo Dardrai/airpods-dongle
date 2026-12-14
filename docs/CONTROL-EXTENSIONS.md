@@ -1,11 +1,10 @@
 # Dongle control extensions
 
-The [version-1 USB reports](USB-CONTROL.md) provide phone
-controls, device settings, output profiles, Game Mode, performance readings and
-nearby finding. The implementation and host tests are complete; Pico/AirPods
-hardware verification is pending. The default reconnect policy is Manual;
-ordinary polling never requests ownership unless Automatic was explicitly saved
-with feature 23.
+Use [version 1 report 3](USB-CONTROL.md#settings-transport) for typed
+features. Start with [the feature table](#settings-rpc-additions). The
+[specification](../protocol/dongle-protocol.json) lists USB-only requests.
+The saved reconnect policy defaults to Manual. Reading status does not
+grant audio ownership.
 
 All integer fields are little-endian. Layout lengths below are exact.
 
@@ -52,6 +51,8 @@ request, staged and committed exactly like ATT/AACP requests. Its first byte is:
 | 10: settings workflow lease | action u8, token u32 | acquire: version u8=1, token u32; renew/release: empty |
 | 11: audio trace | none, or USB selector 1, 2 or 3 | Default is the 512-byte event history. Selectors 1 and 2 read or arm the [late-packet snapshot](AUDIO-CONTINUITY.md#single-late-usb-packet). On the packet-paced explicit-feedback build, selector 3 reads the USB queue filter in 12 little-endian bytes: version u8=1, eligible u8, target frames u16, filtered post-read frames in Q8 u32, and parked frames u32. Use eligible samples to measure settling. |
 | 12: diagnostic BLE scan policy | enabled u8 (0/1) | empty; disabling expires after 120 seconds |
+| 13: AAC-ELD inspection | none | [400-byte snapshot](#aac-eld-signal-inspection-typed-feature-13-firmware-0122) including audio payload when enabled |
+| 14: enable inspection | enabled u8 (0/1) | empty |
 | 15: phone input counters | none | read-only queue/decoder snapshot: v1 52 bytes, v2 64 bytes |
 | 16: physical volume snapshot | none | 24-byte version-1 status; capability 128 |
 | 17: USB host volume authority | action u8, token u32, level u8 | 24-byte status; USB client only; capability 128 |
@@ -59,10 +60,19 @@ request, staged and committed exactly like ATT/AACP requests. Its first byte is:
 | 19: radio and adaptive bitrate | none | read-only, cached 128-byte version-1 snapshot; USB or phone |
 | 20: routing status | none | 32-byte version-1 snapshot; capability 512 |
 | 21: authorized handover | action u8 (0 release, 1 acquire), expected intent revision u32, nonzero request nonce u32 | routing snapshot; capability 512 |
+| 22 | reserved | unavailable |
 | 23: reconnect policy | query: none; set: mode u8 (0 Manual, 1 Automatic) | version u8=1, effective mode u8 |
 | 24: firmware version | none | version u8=1, major u8, minor u8, patch u16 little-endian, variant u8 (0 standard, 1 experimental radio0076) |
+| 25: A2DP priority | none | [Scheduling status](#a2dp-source-priority-usb-typed-feature-25), USB only |
+| 26: AirPods update | action and arguments | [Update transport](USB-CONTROL.md#airpods-update-transport), USB only, capability 1024 |
+| 27: restart audio | action u8, request ID u32 | [8-byte restart receipt](USB-CONTROL.md#restart-audio), USB only |
 | 28: battery state | none | 44-byte version-1 AACP battery snapshot; accepted control session required |
 | 29: Game Mode receiver buffer | omit target to read, or supply target in ms as u8 | USB only, version u8=1 and saved target u8 |
+| 30: motion status | none | [32-byte status](USB-CONTROL.md#motion-status), USB only |
+| 31: diagnostic offer | action and arguments | [Primary earbud diagnostics](USB-CONTROL.md#optional-primary-earbud-diagnostics), USB only |
+| 32: microphone timing | none | [144-byte snapshot](USB-CONTROL.md#microphone-timing), USB only |
+| 33: charge to full | control session and UTC fields | [Send count](USB-CONTROL.md#four-hour-charge-request), USB only |
+| 34: primary earbud | none | [12-byte status](USB-CONTROL.md#primary-earbud-status), USB only |
 
 Use `[29]` to query the preference and `[29, ms]` to save 15, 30 or 60 ms
 while playback and capture are idle. A new dongle defaults to 60 ms.
@@ -398,15 +408,14 @@ evidence of a poor signal. Completed packet credits can include discarded data;
 they are not receiver delivery acknowledgements or a retransmission count.
 Link quality is vendor-defined and has no universal signal-strength threshold.
 
-The supplied Windows/Android collector reads only this cached snapshot every
-two seconds, with no companion application required:
+From a source checkout, use the Windows or Linux collector to read the
+cached snapshot every two seconds.
 
 ```text
 python tools/audio_diagnostics.py --radio --serial PICO_SERIAL --seconds 600 --output radio.jsonl
 ```
 
-Android/Linux requires access to the dongle's hidraw interface (root on the test
-Pixel). A disconnected or unsupported controller remains explicitly unknown.
+Linux requires access to the dongle's `hidraw` interface. A disconnected or unsupported controller remains explicitly unknown.
 Older firmware returns unsupported rather than a fabricated measurement.
 
 ## Settings workflow lease
@@ -477,8 +486,9 @@ has a 15-second deadline.
 Starting headset pairing cancels any pending profile reconnect before discovery.
 
 Startup priming stays fixed at 100 ms. USB retains at most 1,440 frames during
-startup, targets 960 frames remaining after a normal read, and allows 3,840 frames
-during active AAC-ELD playback. Larger codec units extend the active capacity.
+startup and targets 960 frames remaining after a normal read. The base high-water
+mark is 3,840 frames. A running stream can temporarily retain extra units
+under the [burst policy](AUDIO-CONTINUITY.md#buffering-and-scheduling).
 Excessive stalls reconcile discarded PCM and scheduling debt in one counted
 recovery; healthy playback no longer uses the old unconditional 30 ms trim.
 The phone queue is unchanged. See [audio continuity](AUDIO-CONTINUITY.md).
@@ -494,6 +504,9 @@ For a supported, owned output, normal startup also requests a fresh 150 ms
 preparation once per control/ownership epoch. This clears a low-buffer setting
 left by an earlier host or boot. Admission and receipt are bounded; unsupported
 headsets and standby dongles do not receive this write.
+
+The LED pulses twice on entry and goes dark for three seconds on exit.
+The previous connection indication then resumes.
 
 The current gate requires a recognized Pro 3, firmware major at least 8,
 negotiated AAC-ELD and that endpoint's advertised delay-reporting support.
@@ -515,7 +528,7 @@ fill and does not repeat the adjustment. Manual toggles and 150 ms restoration
 use their original deadlines. A ten-second deadline fails an outstanding adjustment
 and requests restoration rather than claiming completion. Pauses, microphone
 use, peer/session changes and transport stops cancel the temporary rate.
-Gaming ELD packets hold at most two access units, versus three normally.
+The standard USB AAC-ELD path sends one 480-sample unit per packet.
 The phone input still prepares while suspended; its live clock is separate.
 Earlier USB builds prepared the low target before Start and verified it after
 the startup prime. Current firmware starts an owned USB stream first. After
@@ -526,6 +539,18 @@ A player pause that keeps AVDTP running preserves the confirmed target.
 Microphone use or disabling Game Mode also requests restoration. A same-pair
 AACP reconnect retains an outstanding restore. Confirmation waits are bounded.
 See [USB Game Mode transitions](GAME-TRANSITION.md).
+
+Queued, sent and confirmed are separate states. Confirmation requires actual
+successful command transmission and a new nonzero AVDTP delay report within
+two seconds. An old report cannot confirm a new request. This establishes a
+transport response, not measured speaker delay or a guarantee that the buds
+adopted exactly the requested buffer. During a live adjustment, status remains
+pending (or restoring) until its finite rate change ends.
+The request is armed before enqueueing because BTstack may send synchronously.
+The successful-send callback records the delay-report revision, so a report that
+arrived while the command was queued cannot confirm it.
+
+### Earlier measurements
 
 Pro 3 / 9A348 testing of the live request produced a fresh 159 ms report and no
 clear audible reduction. With 0.1.15 and the stream suspended, disabling then
@@ -538,12 +563,7 @@ playback samples retained the same connection, with zero underflows, send
 failures or recoveries and no increase in the cumulative PCM drop counter.
 The last delay report remained 60 ms; no new report was received during playback.
 
-Queued, sent and confirmed are separate states. Confirmation requires actual
-successful command transmission and a new nonzero AVDTP delay report within
-two seconds. An old report cannot confirm a new request. This establishes a
-transport response, not measured speaker delay or a guarantee that the buds
-adopted exactly the requested buffer. During a live adjustment, status remains
-pending (or restoring) until its finite rate change ends. On 27 October 2026,
+On 27 October 2026,
 the 0.1.16 live board check completed on/off/on adjustments without a reconnect
 or media suspension. The listener confirmed clean, continuous playback in both
 directions and less delay on entry. The immediate reports were 76, 65 and 116 ms;
@@ -554,9 +574,6 @@ with Game Mode on using a visual test while listening.
 No send failures or recoveries occurred. The three comparison windows added no
 underflow frames, but the bounded source queue did discard 1296, 384 and 864
 frames respectively; this is not a lossless PCM or long-duration stability claim.
-The request is armed before enqueueing because BTstack may send synchronously.
-The successful-send callback records the delay-report revision, so a report that
-arrived while the command was queued cannot confirm it.
 
 ## Audio profile status (20 bytes)
 
@@ -669,12 +686,9 @@ The cache's offline type `0x12` reports are not admitted to nearby finding. Case
 battery information does not establish a separate case transmitter. The finder
 does not enroll Find My, ring a case, pair, acquire audio or change hearing data.
 
-Ear detection uses the existing cached report slot 5. Both apps retain their
-existing player-specific pause ownership; stale reports, reconnects and manual
-playback changes cannot authorize an unrelated player to resume. USB/phone input
-ownership in the profile status also revokes the other app's automatic pause.
-Firmware sends no global media resume on ear reinsertion.
-
+Ear detection uses cached report slot 5. When Automatic Ear Detection is on,
+the Pico can send USB Consumer Pause and Play on wear changes. These keys
+cannot identify the player. See [settings behavior](SETTINGS-PARITY.md#conversation-awareness-and-automatic-ear-detection).
 
 ## AAC-ELD signal inspection (typed feature 13, firmware 0.1.22)
 
@@ -696,12 +710,6 @@ Only an accepted transport submission updates the AU; malformed packet framing
 increments its error count without replacing the previous good snapshot.
 Neither an accepted send nor this snapshot proves receiver delivery. Inspection
 includes a short segment of program audio; default counters omit it.
-
-Double-pressing BOOTSEL now requests the opposite Game Mode through the same
-live control path as typed feature 4. On acceptance, enabling displays two finite
-LED pulses; disabling displays three seconds off, then restores the underlying
-connected/off state. It does not block the audio worker or write pairing flash.
-From 0.1.39, power-up starts in normal mode; a double press enables Game Mode.
 
 Typed feature 14 takes two bytes, 14 and enabled (0/1), and returns no payload.
 Detailed inspection starts disabled. Enable/renew grants a 120-second capture

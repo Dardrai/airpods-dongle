@@ -1,7 +1,18 @@
 # USB controls, version 1
 
-Version-1 reports include the typed features described in
-[control extensions](CONTROL-EXTENSIONS.md).
+Start with the [vendor collection](#companion-collection), then read
+[status](#status-report). Report 2 handles [basic commands](#command-report).
+Report 3 carries [settings transactions](#settings-transport) and
+[typed features](CONTROL-EXTENSIONS.md). The [machine-readable spec](../protocol/dongle-protocol.json)
+defines opcodes, capabilities, byte offsets and model-specific settings.
+
+| Task | Reference |
+| --- | --- |
+| Identify a bud and read poses | [Head tracking](#head-tracking-preview), [primary role](#primary-earbud-status), [motion counters](#motion-status) |
+| Track volume and playback | [Stem volume](#stem-volume), [Game Mode](CONTROL-EXTENSIONS.md#game-mode), [Restart Audio](#restart-audio) |
+| Change firmware | [Enter the Pico bootloader](#usb-bootloader-entry) or [transfer an AirPods update](#airpods-update-transport) |
+| Inspect a connection | [Primary earbud diagnostics](#optional-primary-earbud-diagnostics), [microphone timing](#microphone-timing) |
+| Check charging | [Battery status](CONTROL-EXTENSIONS.md#detailed-battery-state), [four-hour request](#four-hour-charge-request) |
 
 Audio and the microphone use the Windows USB Audio 2 driver. Media keys use HID.
 NTPods uses a separate vendor HID collection on the same interface; opening it
@@ -24,7 +35,7 @@ accepts the switch, confirmation uses read-only requests.
 
 ## Head tracking preview
 
-Build with `-DAIRPODS_HEAD_TRACKING=ON` for AirPods Pro 3 motion over USB HID.
+Release builds enable AirPods Pro 3 motion over USB HID with `-DAIRPODS_HEAD_TRACKING=ON`.
 On the audio personality (`CAFE:4015`, USB device revision `0x0102`), find the
 vendor HID collection with usage page `0xFF31` and usage `0x01`. Match its USB
 serial to the dongle selected for playback. Motion is nested under that
@@ -105,6 +116,38 @@ On Windows, NTPods takes the surround mix from Steam Streaming Speakers and
 renders it to the dongle’s stereo endpoint.
 [Windows setup](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/PICO-DONGLE.md#spatial-audio)
 
+### Primary earbud status
+
+USB typed feature `[34]` works with or without head tracking. Its 12-byte
+reply contains version 1, the primary earbud (0 unknown, 1 left, 2 right),
+two reserved zero bytes, the role revision and the AACP control session.
+Both counters are little-endian u32 values. For per-ear reads, require a
+known role and compare both counters before and after the operation.
+A switch away and back invalidates the result even if the final side matches.
+
+### Motion status
+
+USB typed feature `[30]` reads a snapshot without starting a subscription.
+The 32-byte v1 reply has eight single-byte fields followed by six LE u32s.
+The first eight are version, primary (0 unknown, 1 left, 2 right), service,
+stage (0 stopped, 1 starting, 2 running, 3 or 4 stopping), applied request in
+Hz, advertised-valid flag, advertised value and zero. The words are motion
+generation, received envelopes, accepted samples, USB mailbox updates,
+samples withheld for missing primary, and AACP control session. Compare
+wrapping counters on the same boot. A USB mailbox update can be superseded
+before the host receives it.
+
+Only the exact AACP `0x55` v1 body `01 01 00 xx` supplies the advertised
+value. Its units are unverified. It cannot change the active request. Unknown
+`0x08` selectors leave a trusted physical mapping intact. For a live motion
+lease with valid samples but no role, the dongle attempts the existing
+notification subscription after one second and once more four seconds
+after the first accepted refresh. A local refusal delays the next attempt
+by 250 ms without consuming either refresh. A coordinated swap
+boundary (`0x47` or `0x48`) retires the old mapping and any current UARP
+session. The dongle waits for a fresh recognized role before publishing
+poses, starting a charge override or permitting UARP. It sends no simulated swap acknowledgements.
+
 ## Stem volume
 
 From 0.1.48, native AirPods gain is retained. A fresh, transaction-matched AVRCP
@@ -124,11 +167,8 @@ replayed merely because a connection returns.
 
 The dongle does not scale USB PCM by volume. Explicit USB mute zeros samples and
 retains the gain for unmute. Windows uses the advertised hardware master control;
-player/session volume controls may still alter their own audio. Android's normal
-USB mixer can apply an additional software gain, so full native synchronization
-requires the privileged [host bridge](HOST-VOLUME.md). Standalone native stems
-remain usable without that bridge, but the firmware does not claim to disable
-Android's mixer or synchronize its software slider by itself.
+player and session volume controls may still alter their own audio.
+See [host volume](HOST-VOLUME.md) for gain ownership and software mixers.
 
 The previous HID-relative/anchor scheme, its audible dip/rebound and premature
 maximum cues are recorded in [volume evidence](VOLUME-EVIDENCE.md). The captured
@@ -188,10 +228,11 @@ ordering only, not audio, microphone payloads or full Bluetooth traffic.
 ## Companion collection
 
 Identify the collection by usage page `FF31`, usage `0001`, feature report length
-64 and the `APDG` version handshake. The development USB VID/PID is `CAFE:4015`;
-it is not sufficient identification by itself. Never open a consumer-keyboard
-collection for commands. This version requires exactly one dongle; commands are
-disabled when multiple dongles are present.
+64 and the `APDG` version handshake. Audio mode uses `CAFE:4015`. Control-only
+mode uses `CAFE:4005` before audio connects and while the phone relay owns
+the input. Match the USB serial as well as the interface, especially after
+re-enumeration. With multiple boards, pass `--serial` to the CLI. Keep
+commands off the consumer-key collection.
 
 All offsets include HID report ID 2 at byte 0. Integer fields are little-endian.
 Both directions have bytes 1–4 `APDG`, byte 5 version 1 and byte 6 length 64.
@@ -214,7 +255,7 @@ command. Bluetooth work runs on core 0, outside the USB interrupt.
 | 36–39 | Last command sequence |
 | 40 | Result: 0 none, 1 accepted, 2 busy, 3 stale target, 4 unsupported, 5 disconnected, 6 malformed |
 | 41 | Last command opcode; 0 for an invalid opcode |
-| 42–43 | Capabilities: pair/reconnect (1), confirmed noise-control support (2), phone pairing (4), settings transport (8), typed feature RPC (16), settings workflow lease (32), battery observation flags (64), USB host volume authority (128), active-audio runtime update (256), explicit routing handover (512) |
+| 42–43 | Capabilities: pair/reconnect (1), confirmed noise-control support (2), phone pairing (4), settings transport (8), typed feature RPC (16), settings workflow lease (32), battery observation flags (64), USB host volume authority (128), active-audio runtime update (256), explicit routing handover (512), USB AirPods update transport (1024) |
 | 44 | With capability 64: component present mask, left 1, right 2, case 4 |
 | 45 | With capability 64: components observed through case BLE association, same bit order |
 | 46–63 | Reserved zero |
@@ -258,7 +299,8 @@ metadata and guarded in-case self-checks. Typed feature requests also provide
 device settings, output profiles, guarded Game Mode, performance readings and a
 selected-pair nearby finder. [Control extensions](CONTROL-EXTENSIONS.md) defines
 their payloads. Dongle state remains separate from the PC Bluetooth connection.
-Sensor streaming, case ringing and companion handoff are not exposed.
+Motion uses its own [HID input report](#head-tracking-preview). Use [routing
+features 20 and 21](CONTROL-EXTENSIONS.md#explicit-routing-handover) for audio handoff.
 
 | Offset | Meaning |
 |---|---|
@@ -326,8 +368,14 @@ workflow lease and send the six-byte AACP request `04 00 04 00 22 00`, then
 read slot 8 until its revision changes. The case version comes from this
 report, independently of the earbuds' version in slot 1. Run
 `python tools/airpods.py case-firmware` to perform the read.
-Ear detection uses fresh slot-5 reports and player ownership in the host app;
-the firmware never sends a global resume command for ear reinsertion.
+USB slot 9 is a read-only cache of the current session's hearing support
+report (`09/3D`), with the same age and revision envelope. `hearing-backup`
+stores the reported bytes with the other settings. Missing support stays
+absent. No raw or scalar support write is permitted.
+
+The dongle uses USB Consumer Pause on ear removal. Reinsertion can send
+Play only after its own Pause was delivered and playback went idle.
+Connecting the buds alone does not start playback.
 
 ATT opens Basic-mode PSM `001F` on the selected, encrypted Classic link; it
 does not create another radio connection. Firmware bounds packet types and
@@ -355,9 +403,7 @@ Cancellation stops waiting only. Model-specific guards match NTPods; raw
 calibration data is not a calibrated hearing test.
 
 USB audio, microphone and stem controls have worked on Pico 2 W without NTPods.
-The current candidate's remaining hardware checks are recorded in
-[audio continuity](AUDIO-CONTINUITY.md); prior listening results do not validate
-every later firmware change.
+See [audio continuity](AUDIO-CONTINUITY.md) for the sender policy and earlier listening checks.
 
 ## AirPods update transport
 
@@ -376,13 +422,20 @@ feature 26 and one action byte. The rest of the request and its response are:
 | 5 Acknowledge | Token `u32`, RX serial `u32` | Empty |
 | 6 Close | Token `u32` | Empty |
 | 7 Select bulk data | Token `u32` | Empty |
+| 8 Read route hints | Token `u32` | Version 1, two downstream route IDs (`u16` each, zero if absent) |
+
+Action 8 is a read-only HID request. Some buds announce a downstream route
+only once per connection. The Pico retains up to two IDs between host
+transactions on that link. Withdrawal removes an ID. A primary, peer, USB
+generation or control session change invalidates both. A host may probe an ID
+during discovery, but must read the model and versions again before trusting it.
 
 TX and RX numbering start at 1 for each session. TX fragments must be
 contiguous. Status distinguishes staged data from a complete frame accepted
 by L2CAP. RX reads return the oldest frame until its serial is acknowledged.
 The Bluetooth transport passes complete AACP `0x004f` messages to and from
 the selected bonded pair. Archive trust, component discovery, firmware range
-requests and Apply belong to the host. An open session requires idle audio
+requests, case personalization and Apply belong to the host. An open session requires idle audio
 and stays scoped to the current USB control generation, encrypted link and
 primary bud. The five-second idle lease is renewed by status requests.
 Overflow, link changes and expired sessions retire pending data.
@@ -394,6 +447,119 @@ feature payload up to 512 bytes. A response starts with `APU1`, a `u16`
 payload length and a `u8` RPC error (0 on success), followed by the response
 payload. Use one transaction at a time. Open, Probe and Close use HID.
 Closing the serial port ends the bulk session and restores serial diagnostics.
+
+## Four-hour charge request
+
+Typed USB feature 33 takes 40 bytes. Byte 0 is 33. At offset 1 supply the
+current feature 28 control session (u32). Offsets 5 and 9 contain Unix
+seconds and sub-second microseconds (u32). Offset 13 contains 25 (u16).
+At offset 15 supply the same UTC time as 25 ASCII bytes in the form
+`YYYY-MM-DDTHH:MM:SS+00:00`. Integers are little-endian.
+
+Only the selected, encrypted Pro 3 connection on 9B47 with a reported
+enabled optimized charging preference is eligible. The Pico supplies
+the clock header, fixed prediction clear and four-hour window. The
+clock must be nonzero and the window must fit in u32 seconds. The
+three sends share the transport and one three-second deadline. A changed
+control session, active bud, model or setting report invalidates the
+operation. A completed RPC returns one byte, the count of packets sent
+(0–3). A lost reply leaves the result unknown. Even 3 says nothing
+about acceptance or the actual charge level. Do not retry automatically.
+The two policy writes are excluded from generic raw AACP requests.
+
+## Optional primary-earbud diagnostics
+
+Typed USB feature 31 reads a single MTIC offer while audio and microphone
+use are idle. It shares the exclusive transport lease with feature 26.
+The two tokens cannot be interchanged. The reader sends only direct-root
+sync, protocol negotiation, model and active-version reads, an exact MTIC
+announcement acknowledgement, bounded ranges and explicit transfer completion.
+No CDC, firmware offers, Apply, signing, case forwarding or arbitrary UARP
+sends are exposed here. Relay and case assets require another source.
+
+Use the connected peer and USB generation from report 2. Integers below are
+little-endian except for the original UARP bodies. Polling drives the
+exchange. A lease expires after five seconds idle or 120 seconds total.
+Offers arriving before the current Sync reply are ignored. One offer can
+wait through negotiation. It is acknowledged only after the direct root
+reports a supported protocol, a Pro 3 earbud model and its active version.
+Starting audio, changing the selected device, losing the primary or USB
+connection, or replacing the AACP session cancels the lease.
+
+| Request bytes | Reply |
+| --- | --- |
+| `31 1 1` + six peer bytes + u32 generation | Version 1 and a nonzero u32 token |
+| `31 2` + token | 55-byte status described below |
+| `31 3` + token + u32 offset | Empty while pending, then the offset followed by 1–448 bytes |
+| `31 4` + token | Empty on acceptance. Poll for state 2 to confirm completion |
+| `31 5` + token | Empty. Release the reader without requesting completion |
+
+Status starts with version 1, state (0 waiting, 1 ready, 2 done), negotiated
+UARP version (5 or 6) and a reserved zero. Once ready, offsets 4, 9 and 25
+contain a five-byte model (A3063/A3064), four big-endian active-version
+words and the original 30-byte announcement. That announcement is `MTIC`,
+big-endian u16 type 10, u16 ID, four u32 version words, u32 total bytes and
+u16 part count. The limits are 128 KiB and 64 descriptors. Read from offset
+zero and advance by the actual response length. Repeating the current offset
+returns the retained data. The Pico holds only a header and one chunk.
+
+**Explicit completion may consume the pending diagnostic.** First validate
+the collected SuperBinary v2 against the announcement, including the 44-byte
+header and contiguous 40-byte descriptor table. Require an MTIC tag, nonempty
+metadata and a complete nonempty payload for every descriptor. Reject overlaps
+among all sections, including global metadata. Preserve opaque event data.
+The CLI closes without completion unless explicitly invoked with `--finish`.
+Save or retain the validated data
+before sending operation 4. A missing offer or an asset without a particular
+record gives no evidence about playback quality.
+
+## Microphone timing
+
+USB typed feature `[32]` requires the current control connection. The
+read-only response is a 144-byte snapshot, pinned across all pages of that
+RPC. The exact offsets are in the `mic_timing` layout of
+[dongle-protocol.json](../protocol/dongle-protocol.json). The first four
+bytes are version 1, running (0 or 1), capture owner (0 none, 1 USB, 2 call)
+and zero. Remaining fields are little-endian unsigned 32-bit words. No
+payload samples or identifiers are stored by this feature.
+
+A successful mic START send begins a new nonzero `mic_session` on this boot.
+A close or watchdog teardown freezes that session, and control retirement
+clears it. A zero mic session means no recorded stream. Count differences
+are comparable only within one boot, control session and mic session. Host
+elapsed time, counters and positive clock steps use modulo 2³² arithmetic.
+The read samples decoder and USB progress independently while the stream
+runs. Work in flight can finish after close.
+
+Only structurally complete AACP `0x58` subtype 1 packets on the running
+channel participate. A malformed packet or change in primary selector breaks
+the comparison chain. A coordinated swap followed by its role report
+counts as one change. `packet_pairs` counts compared packet boundaries.
+`irregular_batches` counts packets with a unit count other than four. This
+is a reference for the traced writer, not a requirement for decoding.
+
+- `arrival_*` measures host BTstack handling intervals. `header_*` is
+  the sender's 32-bit millisecond clock at byte 18. Differences compare
+  intervals on their own clocks. A repeated header has zero interval.
+  Backward deltas (high bit set) are counted separately and excluded from
+  forward maxima and the maximum absolute difference. The last deltas
+  are raw unsigned steps, zero when there is no previous packet.
+- The 32-bit positions before each length byte start at offset 22.
+  `within_uneven` and `across_uneven` count steps other than 180 ticks
+  inside a packet and at its boundary respectively. They include repeated
+  and backward positions. The two tick maxima include only forward steps.
+  The traced 9B47 writer can rebase between packets. An unusual step
+  cannot establish loss or justify a decoder reset.
+- First-event packet numbers start at 1, with 0 for no such event.
+  `first_uneven_slot` starts at 0, so 0 identifies a packet boundary.
+  `first_uneven_ticks` is the raw position delta. The associated arrival
+  and header steps belong to the incoming packet and are zero if it had
+  no predecessor. Rejection elapsed time is measured from mic START.
+- `submit_rejected` counts failed queue submissions. `decoded` counts
+  valid decoder frames, including those discarded at a full PCM queue.
+  `published` counts those delivered into the PCM queue. `usb_zero_frames`
+  counts mono frames short at USB reads during that session, including
+  initial priming. Call ownership reports zero for this USB-only metric.
 
 ## Restart Audio
 

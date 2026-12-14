@@ -8,7 +8,7 @@ static void ears(accessory_automation_t *s,uint8_t left,uint8_t right,uint32_t n
     accessory_automation_packet(s,p,sizeof(p),now);
 }
 static void speech(accessory_automation_t *s,uint8_t stage,uint32_t now) {
-    const uint8_t p[]={4,0,4,0,0x4b,0,0,0,0,stage};
+    const uint8_t p[]={4,0,4,0,0x4b,0,2,0,1,stage};
     accessory_automation_packet(s,p,sizeof(p),now);
 }
 static void fixture(accessory_automation_t *s) {
@@ -174,9 +174,18 @@ static void test_cancellation_queue_failure_and_resume_bounds(void) {
 
 static void test_bounded_conversation_awareness(void) {
     accessory_automation_t s;fixture(&s);
+    uint8_t malformed[]={4,0,4,0,0x4b,0,2,0,1,1,0};
+    accessory_automation_packet(&s,malformed,sizeof(malformed),1);
+    for(unsigned i=5;i<=8;++i) {
+        malformed[i]^=1;
+        accessory_automation_packet(&s,malformed,10,1);
+        malformed[i]^=1;
+    }
+    assert(!accessory_automation_duck(&s,1));
     speech(&s,2,1);speech(&s,3,2);assert(!accessory_automation_duck(&s,2));
     speech(&s,1,100);assert(accessory_automation_duck(&s,100));
-    speech(&s,2,30099);assert(accessory_automation_duck(&s,60098));
+    speech(&s,2,200);speech(&s,1,30099);
+    assert(accessory_automation_duck(&s,60098)==ACCESSORY_DUCK_SECOND);
     assert(!accessory_automation_duck(&s,60099));
     speech(&s,3,60100);assert(!accessory_automation_duck(&s,60100));
     speech(&s,1,100);speech(&s,2,30100);assert(!accessory_automation_duck(&s,30100));
@@ -189,7 +198,7 @@ static void test_bounded_conversation_awareness(void) {
     assert(accessory_automation_duck(&s,30099));assert(!accessory_automation_duck(&s,30100));
     speech(&s,1,UINT32_MAX-100u);assert(accessory_automation_duck(&s,29898));
     assert(!accessory_automation_duck(&s,29899));
-    const uint8_t short_packet[]={4,0,4,0,0x4b,0,0,0,0};
+    const uint8_t short_packet[]={4,0,4,0,0x4b,0,2,0,1};
     accessory_automation_packet(&s,short_packet,sizeof(short_packet),30000);
     assert(!accessory_automation_duck(&s,30000));
 }

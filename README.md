@@ -1,20 +1,32 @@
 # AirPods Dongle
 
-Turn a **Raspberry Pi Pico 2 W** into a USB audio adapter for AirPods.
-Use it for driverless stereo playback, Windows head-tracked surround with
-AirPods Pro 3, or as a Bluetooth music relay from a phone.
+Use your AirPods as **USB headphones and a microphone** on Windows or Linux
+with a **Raspberry Pi Pico 2 W**. The Pico handles Bluetooth and encodes the
+audio. Stereo playback, stem controls and Game Mode work without a companion
+app on supported AirPods.
 
-**[Download firmware (UF2)](https://github.com/Ripthulhu/airpods-dongle/releases/latest/download/airpods_dongle.uf2)** ·
-[Release notes and checksums](https://github.com/Ripthulhu/airpods-dongle/releases/latest) ·
-[NTPods for Windows](https://github.com/Ripthulhu/ntpods/releases/tag/dongle-nightly) ·
-[LibrePods for Android](https://github.com/Ripthulhu/librepods/releases/latest)
+**[Download the UF2](https://github.com/Ripthulhu/airpods-dongle/releases/latest/download/airpods_dongle.uf2)**
+· [Python CLI](https://github.com/Ripthulhu/airpods-dongle/releases/latest/download/airpods-cli.zip)
+· [NTPods for Windows](https://github.com/Ripthulhu/ntpods/releases/tag/dongle-nightly)
+· [Release notes and checksums](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
+
+## What do I need?
+
+| What you want to do | What you need |
+| --- | --- |
+| [Listen, make USB calls and use the stems](#set-up-usb-audio) | Pico 2 W, USB data cable and the built-in USB Audio Class 2 driver. The original Pico W has too little RAM. |
+| [Switch between PC and phone](#switch-between-pc-and-phone) | A phone paired directly to the AirPods for two-host switching, or paired to the Pico for Bluetooth music relay. |
+| [Use Game Mode](#game-mode) | AirPods Pro 3 with firmware version 8 or later, AAC-ELD and Bluetooth delay reporting. |
+| [Hear head-tracked surround](#windows-spatial-audio) | AirPods Pro 3, Windows 11 x64, NTPods and Steam Streaming Speakers. |
+| [Adjust AirPods settings](#controls-and-diagnostics) | NTPods on Windows or Python 3.10+ on Windows or Linux. |
+| [Check and install AirPods firmware](#update-the-airpods-from-windows) | A compatible earbud and case combination, a Windows PC and the matching updater. |
 
 ## Set up USB audio
 
 1. Hold **BOOTSEL** while plugging the Pico 2 W into a computer with a USB data
    cable. Release it when the boot drive appears. Copy `airpods_dongle.uf2` to
-   the drive. The Pico restarts automatically. Use the same UF2 for PC and
-   phone dongles. Each board keeps its own pairing and settings when updated.
+   the drive. The Pico restarts automatically. Each board keeps its own
+   pairing and settings when updated.
 2. For a new pair, put the AirPods case in pairing mode with its light flashing
    white. On the powered Pico, hold **BOOTSEL** for at least one second and
    release before three seconds. For AirPods already saved on the dongle, press
@@ -23,12 +35,17 @@ AirPods Pro 3, or as a Bluetooth music relay from a phone.
    Windows lists it as **Headphones (AirPods Dongle)**. The headphones and
    microphone appear once the Bluetooth audio connection to the AirPods is up.
 
-USB audio uses the host’s USB Audio Class 2 driver. Stereo playback and stem
-controls work without a companion app or a custom Windows driver. The original
-Pico W has insufficient RAM for this build. A phone used over USB needs host
-(OTG) support and enough power for the Pico.
+USB playback accepts 48 kHz stereo float32, signed 32-bit PCM and signed
+16-bit PCM. The Bluetooth link prefers AAC-ELD and can fall back to AAC or SBC.
+[Quiet stereo handling](docs/ANDROID-PROTOCOL-PARITY.md#playback-and-recovery)
+preserves low-level detail in sparse AAC-ELD bands when one channel is much
+louder.
 
-## Buttons and automatic switching
+To **update the Pico**, pause playback and close the microphone and head
+tracking first. Repeat step 1 with the new UF2. For the earbuds or case,
+use the [AirPods updater](#update-the-airpods-from-windows).
+
+### Button and LED
 
 | BOOTSEL on a powered dongle | Result |
 | --- | --- |
@@ -41,17 +58,46 @@ The LED is off while disconnected, solid while connected, and blinks while
 searching for AirPods to pair. Game Mode On gives two brief pulses. Off gives
 three seconds of darkness before the LED returns to its connection indication.
 
-Game Mode defaults to a **60 ms receiver buffer**. To see the saved target,
-run `python tools/airpods.py get game-buffer`. Pause playback and microphone
-use, then run `python tools/airpods.py set game-buffer 30` to try a shorter
-buffer. Choose **15**, **30** or **60** ms. The dongle remembers your choice
-across reboots. [CLI instructions](docs/CLI.md#game-mode-receiver-buffer)
+## Feature availability
 
-Actual listening latency also depends on the host and the Bluetooth link. After a phone handoff
-or a pause that stops Bluetooth audio, the Pico restores normal buffering
-before requesting Game Mode again. USB AAC-ELD keeps the original pitch and
-uses USB feedback to target a separate 20 ms playback reserve.
-[Game Mode and USB feedback](docs/GAME-TRANSITION.md)
+The following covers the **0.1.79 source tree**. Check the version on the
+[release page](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
+and use the CLI from the same release as the UF2. A model can support settings
+without supporting head tracking or updates.
+
+| Feature | Status | Scope |
+| --- | --- | --- |
+| Stereo, microphone and [hardware volume](docs/HOST-VOLUME.md) | Available | The USB endpoint appears once Bluetooth audio connects. Stem swipes and USB master volume share AirPods gain on supported hosts. |
+| [Battery, wear state and listening controls](docs/SETTINGS-PARITY.md) | Model dependent | Settings profiles cover AirPods 1–5, Pro 1–3 and Max models. The CLI shows what the connected device reports. |
+| Automatic Ear Detection and Conversation Awareness | Available | Pause and resume compatible USB players. Speech lowers USB or relay music without changing the volume slider. The new speech stages still need listening checks. |
+| [Low-latency playback and recovery](docs/GAME-TRANSITION.md) | Available | 60 ms receiver target by default. Change it with the CLI. A brief glitch can still occur at the start of a phone handoff. |
+| [Head tracking](docs/USB-CONTROL.md#head-tracking-preview) | Pro 3 | Up to 100 Hz requested, capped at 50 Hz in Game Mode. NTPods renders the surround mix on the PC. |
+| [Hearing profile backup](docs/CLI.md#hearing-profile-backup) | Read-only | Pro 3 on 9B47. Save a plain file and compare it after reconnecting. Keep the file private. |
+| [AirPods firmware updates](docs/CLI.md#update-support) | Preview | Seven model and case combinations. Case installs and support beyond Pro 3 are experimental. |
+| [Charge to Full Now](docs/ANDROID-PROTOCOL-PARITY.md#temporary-full-charge) | Experimental | Request a four-hour exception on Pro 3 with 9B47 and optimized charging enabled. Only submission can be confirmed. |
+| [Bluetooth phone calls through the relay](docs/PHONE-TRANSPORT.md#phone-calls-over-bluetooth-disabled-by-default) | Disabled in releases | The relay carries music. Use the USB microphone for PC calls. |
+
+## Game Mode
+
+Double-press **BOOTSEL** during playback to switch modes. The switch starts
+off after power-up. The Pico remembers your [receiver target](docs/CLI.md#game-mode-receiver-buffer)
+across restarts. Choose **60 ms** for more tolerance of uneven packet
+delivery, or try 30 or 15 ms while playback and the mic are idle.
+
+```sh
+python tools/airpods.py get game-buffer
+python tools/airpods.py set game-buffer 60
+```
+
+The target describes buffering inside the AirPods. The Pico separately aims
+to keep **20 ms** of USB audio in reserve. Neither value measures total
+listening latency. After a phone handoff or a pause that suspends Bluetooth,
+the Pico refills the normal 150 ms buffer before requesting Game Mode again.
+The USB sender changes packet timing to maintain pitch.
+
+## Switch between PC and phone
+
+### Phone connected directly to the AirPods
 
 **Manual** is the default. Press once or choose **Connect** to request audio.
 The AirPods can also initiate a connection themselves.
@@ -64,6 +110,24 @@ audio. On AirPods Pro 3, starting PC playback can also acquire audio after
 fresh idle reports from the buds. Phone music, ringing or call reports block
 that automatic request. Two-host call handoff still needs a live call test.
 [Routing details](docs/PHONE-TRANSPORT.md#audio-ownership-and-takeover)
+
+If the phone cannot share the connection, [disconnect the dongle from the
+AirPods](docs/CLI.md#pairing-and-connections) before using the phone.
+Use `connect` to take them back without pairing again.
+
+### Bluetooth music relay
+
+Keep the Pico powered. Hold **BOOTSEL** for at least three seconds and release.
+In the phone’s Bluetooth settings, pair **AirPods Dongle** within two minutes.
+This sends phone music to the AirPods already paired to the Pico. The relay
+accepts LHDC v5 on compatible setups, with classic aptX or SBC available as
+fallbacks.
+
+The phone’s Bluetooth music connection selects the relay input and normally
+hides the dongle’s USB audio endpoints. Disconnect **AirPods Dongle** in the
+phone’s Bluetooth settings to return to USB, even if the phone player is
+already paused.
+[Phone bridge and call support](docs/PHONE-TRANSPORT.md)
 
 ## Windows spatial audio
 
@@ -80,78 +144,51 @@ The firmware accepts requests up to 100 Hz with a 50 Hz cap in Game Mode.
 Keep the dongle microphone idle while using head tracking.
 [Windows setup and calibration](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/PICO-DONGLE.md#spatial-audio)
 
-## Bluetooth music relay
+## Update the AirPods from Windows
 
-Keep the Pico powered. Hold **BOOTSEL** for at least three seconds and release.
-In the phone’s Bluetooth settings, pair **AirPods Dongle** within two minutes.
-This sends phone music to the AirPods already paired to the Pico. The relay
-accepts LHDC v5 on compatible setups, with classic aptX or SBC available as
-fallbacks.
+Use the updater for the **AirPods themselves**. To update the Pico, use
+the [UF2 instructions](#set-up-usb-audio). The Pico carries the update
+messages over Bluetooth. The PC fetches and verifies the package from Apple
+and requests case signing when required.
 
-The phone’s Bluetooth music connection selects the relay input and normally
-hides the dongle’s USB audio endpoints. Disconnect **AirPods Dongle** in the
-phone’s Bluetooth settings to return to USB, even if the phone player is
-already paused. Bluetooth call audio through the relay is experimental and
-disabled in releases. A phone connected by USB can still route calls over USB,
-subject to its own audio routing.
-[Phone bridge and call support](docs/PHONE-TRANSPORT.md)
+See [AirPods firmware in NTPods](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/PICO-DONGLE.md#airpods-firmware).
+For the CLI, check the [model and case list](docs/CLI.md#update-support).
+It includes Pro 3, Pro 2 Lightning and USB-C, AirPods 4 with and without ANC,
+and both AirPods 5 case variants. Start with a read-only check.
 
-## Controls and audio formats
+```powershell
+python tools/airpods.py check-update
+python tools/airpods.py check-update --verify-download
+```
 
-[NTPods](https://github.com/Ripthulhu/ntpods/tree/dongle-only) provides Windows
-11 x64 controls. [LibrePods](https://github.com/Ripthulhu/librepods/blob/main/android/DONGLE.md)
-provides Android controls. Both use the dongle’s existing control interfaces.
-The [AirPods CLI](docs/CLI.md) uses USB HID on Windows and `hidraw` on Linux or
-Android. Close competing control apps before using the CLI.
+Neither command installs anything. Follow the [installation guide](docs/CLI.md#install-airpods-firmware-over-usb)
+to update both earbuds or [only the case](docs/CLI.md#update-only-the-charging-case).
+After reconnecting, verify the **active** build on each updated component.
+
+## Controls and diagnostics
+
+Use [NTPods](https://github.com/Ripthulhu/ntpods/tree/dongle-only) on Windows,
+or extract the [CLI ZIP](https://github.com/Ripthulhu/airpods-dongle/releases/latest/download/airpods-cli.zip)
+and run these commands from the `airpods-cli` folder. Close other control
+apps before using the CLI. On Linux, allow access to the dongle's `hidraw` device.
 
 ```sh
-python tools/airpods.py help
 python tools/airpods.py status
+python tools/airpods.py settings
 python tools/airpods.py get mode
 python tools/airpods.py set mode transparency
 ```
 
-[Download the CLI ZIP](https://github.com/Ripthulhu/airpods-dongle/releases/latest/download/airpods-cli.zip).
-USB playback accepts 48 kHz stereo float32, signed 32-bit PCM and signed 16-bit
-PCM. The Bluetooth link to the AirPods prefers AAC-ELD and can fall back to AAC
-or SBC. [Settings by model](docs/SETTINGS-PARITY.md) ·
-[Hardware volume](docs/HOST-VOLUME.md) ·
-[USB and motion protocol](docs/USB-CONTROL.md) ·
-[Serial console and USB bootloader entry](docs/USB-CONTROL.md#usb-bootloader-entry)
+| If you notice… | Try this |
+| --- | --- |
+| No USB headphones | Check `python tools/airpods.py status`. Connect the saved AirPods with one press. Disconnect a phone paired to the Pico's music relay. |
+| Audio stays distorted | Keep AAC-ELD music playing, close microphone input and run `python tools/airpods.py restart-audio`. It briefly interrupts audio on the same connection and preserves the Game Mode choice. |
+| The listening room stops following you | Run `python tools/airpods.py motion-status` to see which bud is primary and where reports stop. |
+| Hitches while the mic is open | `python tools/airpods.py mic-timing` shows the current or last high-quality mic session without opening the microphone. |
 
-## Build from source
-
-GitHub Actions tests and publishes unified firmware from `main`.
-`BUILD.json`, `COMMIT.txt` and `SHA256SUMS` in each release identify the build
-and bind it to the source. For a local release-equivalent build, install Python
-3, Git, CMake 3.17+, Ninja, Arm GNU Embedded C/C++ with newlib, and
-`qemu-system-arm`. Run from the repo root in a POSIX shell.
-
-```sh
-python3 tools/prepare_sdk.py --sdk .sdk/pico-sdk
-cmake -S . -B build -G Ninja \
-  -DPICO_SDK_PATH="$PWD/.sdk/pico-sdk" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DAIRPODS_USB_FLOAT=ON \
-  -DAIRPODS_HEAD_TRACKING=ON \
-  -DAIRPODS_PIXEL_PACKET_PACING=ON \
-  -DAIRPODS_USB_EXPLICIT_FEEDBACK=ON \
-  -DAIRPODS_USB_ELD_RTP_RESTART=ON \
-  -DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=ON \
-  -DAIRPODS_EXPERIMENTAL_RADIO0076=ON
-cmake --build build --parallel 2
-```
-
-The output is `build/airpods_dongle.uf2`. The SDK helper pins Pico SDK 2.3.1
-and verifies the radio transport patches. Run `python3 tools/test.py --sanitize`
-for native regression checks. [Firmware CI](https://github.com/Ripthulhu/airpods-dongle/actions/workflows/firmware.yml) ·
-[Developer documentation](docs/README.md)
-
-When bumping the firmware version, add `docs/releases/<version>.md` with a
-short account of what changed since the previous release and why it matters
-in use. Link directly to technical details when helpful. The publisher adds
-the build configuration, validation summary, attached files and source commit.
-[0.1.72 release notes](https://github.com/Ripthulhu/airpods-dongle/releases/tag/v0.1.72-6bfc536268f6)
+See the [CLI command list](docs/CLI.md#commands), [saved diagnostics and receiver reports](docs/ANDROID-PROTOCOL-PARITY.md#diagnostics),
+[USB protocol](protocol/README.md), [build instructions](docs/BUILD.md) and
+[documentation index](docs/README.md).
 
 ## Attribution
 

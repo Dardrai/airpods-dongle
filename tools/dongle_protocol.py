@@ -146,6 +146,11 @@ FEATURES = {
     'restart_audio': 27,
     'read_battery_state': 28,
     'game_buffer': 29,
+    'motion_status': 30,
+    'mtic_read': 31,
+    'mic_timing': 32,
+    'charge_to_full': 33,
+    'primary_status': 34,
 }
 SETTINGS_LEASE_ACTIONS = {'acquire': 0, 'renew': 1, 'release': 2}
 RECONNECT_POLICIES = {'manual': 0, 'automatic': 1}
@@ -159,6 +164,7 @@ CACHED_REPORTS = {
     'settings_snapshot': 6,
     'equalizer': 7,
     'case_information': 8,
+    'hearing_support': 9,
 }
 CACHED_REPORT_ENVELOPE_FIELDS = {'age_milliseconds': (0, 4), 'revision': (4, 4)}
 INPUT_OWNERSHIPS = {'idle': 0, 'usb': 1, 'phone': 2}
@@ -282,6 +288,46 @@ LAYOUTS = {
         'groups': {'target': {'ms_15': 15, 'ms_30': 30, 'ms_60': 60}},
         'flag_groups': (),
         'constants': {},
+    },
+    'primary_status': {
+        'size': 12,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'primary': (1, 1), 'reserved': (2, 2), 'generation': (4, 4), 'control_session': (8, 4)},
+        'signed': (),
+        'groups': {},
+        'flag_groups': (),
+        'constants': {},
+    },
+    'motion_status': {
+        'size': 32,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'primary': (1, 1), 'service': (2, 1), 'stage': (3, 1), 'applied_hz': (4, 1), 'advertised_valid': (5, 1), 'advertised': (6, 1), 'reserved': (7, 1), 'generation': (8, 4), 'envelopes': (12, 4), 'accepted': (16, 4), 'published': (20, 4), 'withheld_no_role': (24, 4), 'control_session': (28, 4)},
+        'signed': (),
+        'groups': {},
+        'flag_groups': (),
+        'constants': {},
+    },
+    'mic_timing': {
+        'size': 144,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'running': (1, 1), 'owner': (2, 1), 'reserved': (3, 1), 'control_session': (4, 4), 'mic_session': (8, 4), 'elapsed_ms': (12, 4), 'packets': (16, 4), 'units': (20, 4), 'malformed': (24, 4), 'irregular_batches': (28, 4), 'role_changes': (32, 4), 'packet_pairs': (36, 4), 'arrival_last_ms': (40, 4), 'arrival_max_ms': (44, 4), 'header_last_ms': (48, 4), 'header_max_ms': (52, 4), 'header_repeats': (56, 4), 'header_backwards': (60, 4), 'max_spacing_difference_ms': (64, 4), 'within_uneven': (68, 4), 'across_uneven': (72, 4), 'repeated_units': (76, 4), 'backward_units': (80, 4), 'within_max_ticks': (84, 4), 'across_max_ticks': (88, 4), 'submit_rejected': (92, 4), 'decoded': (96, 4), 'published': (100, 4), 'usb_zero_frames': (104, 4), 'first_uneven_packet': (108, 4), 'first_uneven_slot': (112, 4), 'first_uneven_ticks': (116, 4), 'first_uneven_arrival_ms': (120, 4), 'first_uneven_header_ms': (124, 4), 'first_reject_packet': (128, 4), 'first_reject_elapsed_ms': (132, 4), 'first_reject_arrival_ms': (136, 4), 'first_reject_header_ms': (140, 4)},
+        'signed': (),
+        'groups': {},
+        'flag_groups': (),
+        'constants': {},
+    },
+    'mtic_status': {
+        'size': 55,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'state': (1, 1), 'protocol': (2, 1), 'reserved': (3, 1), 'model': (4, 5), 'active_version': (9, 16), 'announcement': (25, 30)},
+        'signed': (),
+        'groups': {'operation': {'open': 1, 'poll': 2, 'read': 3, 'finish': 4, 'close': 5}, 'state': {'waiting': 0, 'ready': 1, 'done': 2}},
+        'flag_groups': (),
+        'constants': {'max_bytes': 131072, 'max_parts': 64, 'max_chunk': 448, 'session_ms': 120000},
     },
     'firmware_version': {
         'size': 6,

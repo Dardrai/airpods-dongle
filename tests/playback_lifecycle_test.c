@@ -6,15 +6,18 @@
 #include <string.h>
 static void playback_restart_channel_changed(void) {}
 static bool playback_restart_pending(void) {return false;}
+static bool playback_restart_preparing_relay(uint32_t time) {(void)time;return false;}
 static bool playback_restart_signal(unsigned signal,bool local,bool accepted) {(void)signal;(void)local;(void)accepted;return false;}
 #include "../src/btstack/playback_options.h"
 #include "../src/btstack/playback_adjust.h"
 #include "../src/btstack/playback_continuity.h"
 static playback_continuity_t output_continuity;
+static bool playback_transport_stale;
 static playback_adjust_t playback_adjust;
 static struct {bool active;} playback_claim;
 static playback_usb_verification_t usb_game_verification;
 static void playback_usb_verify_cancel(void) {memset(&usb_game_verification,0,sizeof(usb_game_verification));}
+static bool playback_usb_verify_scope(bool activity) {(void)activity;return false;}
 static bool playback_usb_verify_poll(uint32_t time) {(void)time;return false;}
 static void playback_accessory_poll(void) {}
 static void playback_usb_verify_sent(void) {}
@@ -928,6 +931,39 @@ static void game_commands_preserve_usb_history_until_clock_work(void) {
     is_usb_streaming=previous_usb;
 }
 
+static void enable_waits_for_normal_usb_refill(void) {
+    for(unsigned running=0;running<2;++running) {
+        media_failure_fixture();
+        playback_released=playback_release_pending=mic_prepare_open=mic_recovery_pending=false;
+        game_ready=game_eligible=audio_owned=pcm_warm=send_synchronously=true;
+        is_usb_streaming=media_tracker.streaming=true;
+        memcpy(game_peer,address,6);game_session=control_session;
+        playback_adjust_cancel(&playback_adjust);buffer_result=0;
+        playback_game=(playback_game_t){.requested=true,.changed=true,.target=PLAYBACK_GAME_DEFAULT_MS,
+            .phase=GAME_CONFIRMED,.low_sent=true,.low_latency_confirmed=true,.active=true};
+        assert(dongle_playback_game_mode(false)==DONGLE_ACCEPTED);
+        dongle_playback_poll();assert(buffer_target==150 && playback_game.waiting_report);
+        ++delay_revision;reported_delay=110;++now;dongle_playback_poll();
+        assert(playback_adjust.pending && playback_adjust.goal_frames==139*48);
+        unsigned writes=buffer_serial;
+        if(running) {
+            playback_adjust_start(&playback_adjust,now);
+            now+=9;playback_adjust_sent(&playback_adjust,480,now,true);
+        }
+        assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED);
+        assert(playback_adjust_busy(&playback_adjust) && playback_adjust.sent_frames==running*480);
+        dongle_playback_poll();assert(buffer_serial==writes);
+        if(!running)playback_adjust_start(&playback_adjust,now);
+        for(unsigned n=running;n<139;++n) {
+            now+=9;playback_adjust_sent(&playback_adjust,480,now,true);
+            dongle_playback_poll();assert(buffer_serial==writes);
+        }
+        assert(!playback_adjust_busy(&playback_adjust) && !playback_adjust.failed);
+        now+=499;dongle_playback_poll();assert(buffer_serial==writes);
+        ++now;dongle_playback_poll();assert(buffer_serial==writes+1 && buffer_target==game_buffer_ms);
+    }
+}
+
 static void idle_inputs_and_preferences_do_not_reclaim_the_buds(void) {
     connection_requested=false;audio_owned=false;
     a2dp_is_connected_flag=a2dp_connect_pending=profile_pending=profile_reconnect=false;
@@ -1014,7 +1050,8 @@ static void handover_release_preserves_pairing_and_requires_a_current_intent(voi
 }
 
 static void handover_restores_game_mode_only_on_its_original_owner(void) {
-    for(unsigned override=0;override<3;++override){
+    enum { NORMAL, OVERRIDE, SESSION, MIC, EMPTY, BUSY, LOST_BEFORE_SEND };
+    for(unsigned reason=NORMAL;reason<=LOST_BEFORE_SEND;++reason){
         address[0]=1;memset(address+1,0,5);
         memcpy(game_peer,address,sizeof(address));
         playback_released=playback_release_pending=profile_pending=profile_reconnect=a2dp_connect_pending=false;
@@ -1026,19 +1063,52 @@ static void handover_restores_game_mode_only_on_its_original_owner(void) {
         routing_state=(aacp_routing_state_t){.revision=20};
         playback_adjust=(playback_adjust_t){0};buffer_result=0;send_synchronously=true;
         playback_game=(playback_game_t){.requested=true,.changed=true,.target=PLAYBACK_GAME_DEFAULT_MS,
-            .phase=GAME_CONFIRMED,.low_latency_confirmed=true};
+            .phase=GAME_CONFIRMED,.low_sent=true,.low_latency_confirmed=true};
+        game_session=control_session;
         unsigned before=disconnects;now+=100;
-        assert(dongle_routing_request(0,20,200+override)==DONGLE_ACCEPTED);
+        assert(dongle_routing_request(0,20,200+reason)==DONGLE_ACCEPTED);
         assert(playback_release_pending && disconnects==before && playback_game.requested);
+        if(reason==BUSY)buffer_result=DONGLE_BUSY;
+        if(reason==LOST_BEFORE_SEND)send_synchronously=false;
         dongle_playback_poll();
+        if(reason>=EMPTY) {
+            unsigned cancels=buffer_cancels;
+            if(reason==LOST_BEFORE_SEND) {
+                assert(playback_game.waiting_tx);
+                game_ready=false;
+            } else {
+                if(reason==EMPTY) {
+                    assert(buffer_target==150 && playback_game.waiting_report);
+                    ++delay_revision;reported_delay=0;++now;dongle_playback_poll();
+                }
+                now=playback_game.sent_since+1999;dongle_playback_poll();
+                assert(playback_release_pending && disconnects==before);
+            }
+            ++now;dongle_playback_poll();
+            assert(disconnects==before+1 && playback_released && !playback_release_pending);
+            assert(!a2dp_accept_incoming && playback_game.requested && playback_game.repairing_receiver);
+            assert(playback_game.low_sent && !playback_game.restore_failed);
+            assert(!playback_game.waiting_tx && !playback_game.waiting_report);
+            assert(buffer_cancels==cancels+(reason==LOST_BEFORE_SEND));
+            assert(dongle_routing_request(1,21,400)==DONGLE_BUSY);
+            audio_owned=game_ready=false;
+            signaling_released(40);
+            now+=60000;dongle_playback_poll();
+            assert(!a2dp_accept_incoming && !a2dp_connect_pending && playback_game.repairing_receiver);
+            assert(dongle_routing_request(1,21,400)==DONGLE_ACCEPTED);
+            assert(!playback_released && a2dp_accept_incoming && playback_game.repairing_receiver);
+            continue;
+        }
         assert(buffer_target==150 && playback_game.waiting_report && disconnects==before);
-        if(override==1)assert(aacp_takeover_request(address));
-        if(override==2)++control_session;
+        if(reason==OVERRIDE)assert(aacp_takeover_request(address));
+        if(reason==SESSION)++control_session;
+        if(reason==MIC)mic_requested=true;
         ++delay_revision;reported_delay=1500;++now;dongle_playback_poll();
         assert(!playback_release_pending && playback_game.requested);
-        assert(disconnects==before+(override==0));
-        if(override)assert(!playback_released);
+        assert(disconnects==before+(reason==NORMAL));
+        if(reason!=NORMAL)assert(!playback_released && a2dp_accept_incoming);
     }
+    send_synchronously=true;buffer_result=0;
 }
 static void reconnect_policy_fixture(void) {
     connect_cid=20;connect_status=0;
@@ -1298,5 +1368,6 @@ int main(int argc,char **argv) {
     game_buffer_persists_without_changing_the_switch();
     reconnect_policy_is_verified_and_respects_manual_release();
     receiver_repair_follows_selected_pair();
+    enable_waits_for_normal_usb_refill();
     puts("playback lifecycle: passive boot, bounded explicit reconnect, unchanged incoming/profile recovery and Pair cancellation passed");
 }

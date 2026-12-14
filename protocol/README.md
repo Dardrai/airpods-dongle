@@ -1,15 +1,45 @@
-# Dongle control protocol: spec and golden vectors
+# AirPods Dongle control protocol
 
-`dongle-protocol.json` is the single source of truth for the USB HID / phone
-control protocol: report framing and offsets, command opcodes, result and RPC
-error codes, typed feature IDs, cached report slots, the settings snapshot
-layout, the AirPods setting catalog with value domains, the per-model
-setting profiles, the request and response layouts of the typed features
-(audio profile, performance, nearby finder, physical volume, volume
-authority, firmware version, Game Mode buffer, routing handover and routing status) and the
-USB identity and HID collection. It describes what the firmware does; where the prose in
-`docs/USB-CONTROL.md` or `docs/CONTROL-EXTENSIONS.md` disagrees, the spec and
-the firmware win.
+Use this reference to build a client for a Pico 2 W. Start with
+[CLI examples](../docs/CLI.md) for user-facing behavior. Use
+[`dongle-protocol.json`](dongle-protocol.json) for the version 1 wire
+constants and [`vectors.json`](vectors.json) for byte-level test cases.
+The firmware and host tools generate their shared definitions from this
+specification.
+
+## First connection
+
+1. Find the [vendor collection](../docs/USB-CONTROL.md#companion-collection)
+   by usage and USB serial. The dongle changes USB identity when audio
+   becomes available. Reopen the same board after re-enumeration.
+2. Read [status report 2](../docs/USB-CONTROL.md#status-report).
+   Check the header, capabilities, selected address and connection generation.
+   A USB device can be available before Bluetooth audio connects.
+3. For a [basic command](../docs/USB-CONTROL.md#command-report), use the fresh
+   target and a new sequence. Read the matching receipt. A local receipt
+   alone cannot confirm that a setting changed on the AirPods.
+4. Use [report 3](../docs/USB-CONTROL.md#settings-transport) for typed features.
+   Serialize access and consume the last response page before releasing
+   the transaction. Discard stale state when the connection changes.
+   Read back uncertain writes before deciding whether to repeat them.
+
+## Find a feature
+
+| Task | Report or typed feature | Contract |
+| --- | --- | --- |
+| Controls and settings | Report 2, features 1, 2 and 10 | [Settings](../docs/CONTROL-EXTENSIONS.md#settings-rpc-additions) and [workflow lease](../docs/CONTROL-EXTENSIONS.md#settings-workflow-lease) |
+| Route ownership and reconnects | Features 20, 21 and 23 | [Explicit handover](../docs/CONTROL-EXTENSIONS.md#explicit-routing-handover) and [reconnect policy](../docs/CONTROL-EXTENSIONS.md#reconnect-preference) |
+| Audio profile and Game Mode | Features 3, 4, 9 and 29 | [Output profiles](../docs/CONTROL-EXTENSIONS.md#output-profiles) and [receiver target](../docs/GAME-TRANSITION.md#game-mode-receiver-target) |
+| Recover AAC-ELD | Feature 27 | [Restart Audio](../docs/USB-CONTROL.md#restart-audio) |
+| Volume | USB Audio Class, features 16 and 17 | [Hardware gain and authority](../docs/HOST-VOLUME.md) |
+| Motion and primary earbud | HID reports 4 and 5, features 30 and 34 | [Head tracking](../docs/USB-CONTROL.md#head-tracking-preview) and [primary status](../docs/USB-CONTROL.md#primary-earbud-status) |
+| Charging and battery | Features 28 and 33 | [Battery state](../docs/CONTROL-EXTENSIONS.md#detailed-battery-state) and [charge exception](../docs/USB-CONTROL.md#four-hour-charge-request) |
+| AirPods update | Feature 26 and USB serial | [Transfer, targeting and reconnect](../docs/USB-CONTROL.md#airpods-update-transport) |
+| Capture diagnostics | Features 31 and 32 | [Primary earbud reports](../docs/USB-CONTROL.md#optional-primary-earbud-diagnostics) and [microphone timing](../docs/USB-CONTROL.md#microphone-timing) |
+
+The optional [Bluetooth control transport](../docs/CONTROL-EXTENSIONS.md#phone-transport)
+wraps reports 2 and 3. Check the `clients` restriction on each feature before
+using it over Bluetooth. The current LibrePods app controls the AirPods directly.
 
 ## Conventions
 
@@ -48,32 +78,29 @@ Outputs (committed, so the firmware build needs no extra step):
 | `src/tinyusb/dongle_protocol_spec.h` | named constants, setting value validator, write predicates |
 | `src/btstack/dongle_settings_spec.h` | setting catalog and per-model profile table |
 | `tools/dongle_protocol.py` | the same data for the Python tools and the CLI |
-| `protocol/generated/DongleControlProtocol.kt` | Kotlin constants consumed by LibrePods Android |
+| `protocol/generated/DongleControlProtocol.kt` | Kotlin constants for external clients |
 | `protocol/generated/dongle_control_protocol.rs` | Rust constants consumed by NTPods |
 
-The Kotlin binding uses package `me.kavishdevar.librepods.dongle` and object
-`DongleControlProtocol`. Each spec section becomes a nested object, each `name` an UPPER_SNAKE
-constant, field offsets end in `_OFFSET` and multi-byte sizes in `_SIZE`.
+The sample Kotlin package is `io.github.ripthulhu.airpodsdongle`. Existing
+clients can supply their package name with `--kotlin-package` when generating
+a standalone file.
 
-## Updating app clients
+## Updating NTPods
 
-Export both bindings and the shared test vectors from this checkout:
+Use the root of the NTPods `dongle-only` checkout. Update the local generated
+files first, then export to the Windows client.
 
-```
+```sh
 python3 tools/gen_protocol.py
-python3 tools/sync_clients.py --android /path/to/librepods/android --windows /path/to/ntpods
-python3 tools/sync_clients.py --android /path/to/librepods/android --windows /path/to/ntpods --check
+python3 tools/sync_clients.py --windows /path/to/ntpods
+python3 tools/sync_clients.py --windows /path/to/ntpods --check
 ```
 
-The export writes only the generated module, golden vectors, offline verifier and
-`dongle-protocol.lock.json`. The lock records the specification/generator hashes
-and exact exported text hashes. Both app CI workflows run
-`tools/check_dongle_protocol.py` from their client root (Android's root is its
-`android` directory). This detects edited or missing exports without requiring
-network access or another repository. The source-side `--check` also detects a
-client pinned to an older specification. Parsing and transport ownership stay in
-the existing app modules; their tests decode these same vectors through production
-code. Update all clients when changing the wire format.
+The export writes the Rust binding, test vectors, offline verifier and
+`dongle-protocol.lock.json`. The lock includes hashes of the specification,
+generator and exported text. Run `python3 tools/check_dongle_protocol.py` in
+the NTPods repo to check its files offline. Run the final command above to
+also detect a client pinned to an older specification.
 
 ## Golden vectors (`vectors.json`)
 
@@ -99,8 +126,7 @@ checks the six address bytes against the firmware's selected device and rejects
 reuse of nonce 123. See [explicit handover](../docs/CONTROL-EXTENSIONS.md#explicit-routing-handover)
 for the steps on phones without Apple multipoint.
 
-Consumers in this repository: `tests/protocol_vectors_test.c` (production C
-code; `tools/test.py` converts the JSON with `gen_protocol.py --vectors-c`) and
-`tests/test_protocol_vectors.py` (generated Python module and CLI). The exported
-vectors also exercise LibrePods Android and NTPods production parsers. Add new
-cases to the JSON rather than to one language's test so all clients share them.
+[Firmware tests](../tests/protocol_vectors_test.c) replay C fixtures generated
+by `tools/gen_protocol.py --vectors-c`. The [Python tests](../tests/test_protocol_vectors.py)
+cover the CLI and generated bindings. Add cases to `vectors.json` so firmware,
+CLI and NTPods can test the same bytes.

@@ -14,12 +14,15 @@
 void head_motion_reset(void);
 void head_motion_yield(void);
 void head_motion_role(const uint8_t role[4]);
+void head_motion_advertised(const uint8_t *body, uint16_t size);
+bool head_motion_retry_role(uint32_t now, bool (*refresh)(void));
 bool head_motion_receive(const uint8_t *packet, uint16_t length, uint32_t now);
 // Read under the Bluetooth context lock. Counts consumed RX callbacks, including fragments.
 realtime_metric_t head_motion_receive_work(void);
 typedef struct {
-    uint32_t envelopes, poses, generation;
-    uint8_t service, primary, stage, rate_hz;
+    uint32_t envelopes, poses, generation, withheld;
+    uint8_t service, primary, stage, rate_hz, advertised;
+    bool advertised_valid;
 } head_motion_status_t;
 head_motion_status_t head_motion_status(void);
 typedef enum {

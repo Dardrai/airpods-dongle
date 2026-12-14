@@ -1,41 +1,58 @@
-# Settings parity: firmware and CLI
+# AirPods settings and model support
 
-Reviewed against LibrePods core and its guarded dongle controller on 2026-11-09.
-Firmware 0.1.64 keeps the existing HID protocol, radio .0076, audio formats,
-volume synchronization and connection policy. All commands are documented by
-`python tools/airpods.py help`; these changes do not add Android UI controls.
+The [model profiles](../protocol/dongle-protocol.json) determine which
+settings the Pico can write. Run `python tools/airpods.py settings` to see
+what this connection reports, then check [names and values](CLI.md#setting-values).
+The profile alone cannot guarantee a successful write. Some controls also
+require a firmware version, a fresh baseline or a matching characteristic.
 
 Existing feature-2 and cached-slot-6 snapshots keep their original 23 IDs for
 installed NTPods versions that reject unfamiliar IDs. The CLI opts into EN 352
 and Gain Swipe readback through feature-2 `[2,1]`; no Windows app update is needed
 to keep its existing settings working.
 
-Firmware 0.1.65 adds the music behavior behind two existing settings: Conversation
-Awareness speech events drive smooth, temporary PCM attenuation on USB and relay
-music; Automatic Ear Detection drives USB Consumer Pause/Play on wear transitions.
-Neither needs a companion app or custom Windows/Linux driver. These actions
-respect current settings and ownership, never change host/hardware volume, and
-stop during known dongle call/microphone paths. Conversation Awareness uses a
-uniform quarter-amplitude reduction for active speech stages, rather than
-Android's configurable stage behavior. Dedicated Play/Pause support depends on
-the host/player; generic USB cannot track every manual media action or identify
-a host call using the host's own microphone. Windows listening checks confirmed
-Conversation Awareness and ear pause/resume with NTPods closed. Physical Linux
-testing remains outstanding. Firmware 0.1.66 also seeds initial wear state from
-the current session's cache when that report precedes metadata or audio ownership;
-seeding never performs a media action. See the [release notes](releases/0.1.66.md).
+## Conversation Awareness and Automatic Ear Detection
 
-| Setting | Previously missing | Path and validation |
-| --- | --- | --- |
-| EN 352 Protection | Firmware catalog and CLI | AACP `09/37`, 1 on/2 off; known Pro 3 only; received valid scalar baseline |
-| Gain Swipe | Firmware catalog and CLI | AACP `09/2F`, 1 on/2 off; known Pro 2/3; received valid scalar baseline |
-| Smart Routing / Allow Auto Connect | CLI names | Existing `09/20`, `09/36`, ordinary toggle encoding and model guards |
-| Game Mode | Normal CLI command | Existing typed features 4/9, reports requested vs confirmed/waiting separately |
-| Loud Sound Reduction | CLI transaction | ATT UUID `a48fec08-3921-43db-82aa-afbce8ebb4fb`; strict byte 0/1; discovered advertised write properties, exact readback |
-| EQ | Firmware raw allowlist, cache and CLI | Strict opcode 63 packet; new cache slot 7; current model/report required and queued-revision fence |
-| Hearing Aid / Media Assist | CLI transaction | Existing raw AACP plus cache slots 2–4; enrollment, fitting, mutual exclusion and fresh mode confirmation |
-| Headphone Accommodations / Audiogram | CLI transaction | Existing 140-byte PME subtype 2 plus coupled Custom Transparency; preserve fitting, enrollment and unrelated adjustments |
-| Hearing / Custom Transparency adjustments | CLI transaction | Existing discovered ATT characteristics, full-record compare/patch/readback; no fabricated default record |
+Both features work without a companion app or custom driver. They respect
+the current audio owner and stop during known dongle calls or microphone
+use. Neither changes host or AirPods volume.
+
+In 0.1.79, Conversation Awareness adjusts PCM amplitude for both USB and
+relay music. Only a complete `04 00 04 00 4B 00 02 00 01 stage` report
+from the current connection can change the speech stage.
+
+| Report | Playback amplitude |
+| --- | --- |
+| 1 | Begin at 25%. A repeated start preserves the quieter second stage. |
+| 2 | Reduce to 15% if speech is active. |
+| 3 | Return to 25% if speech is active. |
+| 4 or 6–9 | Restore full playback amplitude. |
+
+Both channels ramp together over 150 ms when reducing amplitude and 500 ms
+when restoring it. Speech attenuation expires after 30 seconds without an
+active-stage report. The three stage levels are fixed in the firmware.
+
+Automatic Ear Detection sends USB Consumer Pause and Play on wear changes.
+Support depends on the player. Generic USB cannot track every manual media
+action or identify a call using the host's own mic. Initial wear state can come
+from the current connection's cache without sending a media action.
+[Earlier Windows checks](releases/0.1.66.md) covered ear pause/resume and the
+original single-level attenuation. The new stages have software regression
+coverage. Windows and Linux listening checks are still pending.
+
+## How settings reach the AirPods
+
+| Setting | Requirements |
+| --- | --- |
+| EN 352 Protection | Pro 3 with a known scalar baseline. AACP `09/37` uses 1 for on and 2 for off. |
+| Gain Swipe | Pro 2 or Pro 3 with a known baseline. The same encoding applies to `09/2F`. |
+| Smart Routing and Allow Auto Connect | Model-specific toggles at `09/20` and `09/36`. The Pico's [reconnect policy](CLI.md#reconnect-policy) is separate. |
+| Game Mode | Typed features 4 and 9 distinguish a request from confirmation. Feature 29 saves the target. |
+| Loud Sound Reduction | ATT UUID `a48fec08-3921-43db-82aa-afbce8ebb4fb`, write support and exact readback of 0 or 1. |
+| EQ | Opcode 63 and cache slot 7 require a current model and a fresh revision. |
+| Hearing Aid and Media Assist | AACP and cache slots 2–4 check enrollment, fitting, mutual exclusion and mode confirmation. |
+| Headphone Accommodations and Audiogram | A 140-byte PME subtype 2 record and Custom Transparency must preserve the existing fitting and related settings. |
+| Hearing and Custom Transparency adjustments | Discover ATT characteristics and edit the full reported record. Read it back before confirming. |
 
 ## Hearing transaction details
 

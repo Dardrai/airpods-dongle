@@ -698,7 +698,16 @@
     {"name": "read Game Mode buffer", "feature": "game_buffer", "payload": "1d"},
     {"name": "save 15 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d0f"},
     {"name": "save 30 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d1e"},
-    {"name": "save 60 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d3c"}
+    {"name": "save 60 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d3c"},
+    {"name": "read microphone timing", "feature": "mic_timing", "payload": "20"},
+    {"name": "read current link update route hints", "feature": "airpods_update_transport", "payload": "1a0811223344"},
+    {"name": "read primary without motion", "feature": "primary_status", "payload": "22"},
+    {"name": "read motion status", "feature": "motion_status", "payload": "1e"},
+    {"name": "open primary MTIC reader", "feature": "mtic_read", "payload": "1f01010102030405062a000000"},
+    {"name": "poll primary MTIC reader", "feature": "mtic_read", "payload": "1f0211223344"},
+    {"name": "read primary MTIC offset 448", "feature": "mtic_read", "payload": "1f0311223344c0010000"},
+    {"name": "finish primary MTIC", "feature": "mtic_read", "payload": "1f0411223344"},
+    {"name": "close primary MTIC reader", "feature": "mtic_read", "payload": "1f0511223344"}
   ],
   "aacp_readback": [
     {
@@ -871,6 +880,10 @@
     {"name": "rejected: set level 128", "layout": "volume_authority", "valid": false, "hex": "11030700000080", "fields": {"feature": 17, "action": "set_level", "token": 7, "level": 128}},
     {"name": "rejected: unknown action 4", "layout": "volume_authority", "valid": false, "hex": "11040700000000", "fields": {"feature": 17, "action": 4, "token": 7, "level": 0}},
     {"name": "saved Game Mode buffer", "layout": "game_buffer", "hex": "011e", "fields": {"version": 1, "target": "ms_30"}},
+    {"name": "microphone timing, one boundary step", "layout": "mic_timing", "hex": "010101002a0000000800000049000000030000000c000000000000000000000000000000020000001d0000001f0000001e0000001e00000000000000000000000100000000000000010000000000000000000000b400000068010000000000000b0000000b000000000000000300000000000000680100001d0000001e00000000000000000000000000000000000000", "fields": {"version": 1, "running": 1, "owner": 1, "control_session": 42, "mic_session": 8, "elapsed_ms": 73, "packets": 3, "units": 12, "packet_pairs": 2, "arrival_last_ms": 29, "arrival_max_ms": 31, "header_last_ms": 30, "header_max_ms": 30, "max_spacing_difference_ms": 1, "across_uneven": 1, "within_max_ticks": 180, "across_max_ticks": 360, "decoded": 11, "published": 11, "first_uneven_packet": 3, "first_uneven_slot": 0, "first_uneven_ticks": 360, "first_uneven_arrival_ms": 29, "first_uneven_header_ms": 30}},
+    {"name": "primary after a role switch", "layout": "primary_status", "hex": "01020000290000002a000000", "fields": {"version": 1, "primary": 2, "generation": 41, "control_session": 42}},
+    {"name": "motion with late role and independent advertised value", "layout": "motion_status", "hex": "010210021e01320029000000ff030000de030000d9030000050000002a000000", "fields": {"version": 1, "primary": 2, "service": 16, "stage": 2, "applied_hz": 30, "advertised_valid": 1, "advertised": 50, "generation": 41, "envelopes": 1023, "accepted": 990, "published": 985, "withheld_no_role": 5, "control_session": 42}},
+    {"name": "MTIC waiting for model and offer", "layout": "mtic_status", "hex": "01000600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "fields": {"version": 1, "state": "waiting", "protocol": 6}},
     {"name": "firmware: standard 0.1.67", "layout": "firmware_version", "hex": "010001430000", "fields": {"version": 1, "major": 0, "minor": 1, "patch": 67, "variant": 0}},
     {"name": "firmware: radio0076 with 16-bit patch", "layout": "firmware_version", "hex": "010102030101", "fields": {"version": 1, "major": 1, "minor": 2, "patch": 259, "variant": 1}},
     {"name": "routing status: idle, no headset bound", "layout": "routing_status", "hex": "0120000001000000000000000000000000000000e80300000000000000000000", "fields": {"version": 1, "length": 32, "flags": [], "stage": "idle", "revision": 1, "control_session": 0, "last_action": "none", "uptime_milliseconds": 1000, "age_milliseconds": 0, "nonce": 0}},

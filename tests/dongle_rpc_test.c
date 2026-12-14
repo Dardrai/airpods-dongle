@@ -37,13 +37,19 @@ void dongle_att_cancel(void) {cancellations++;att_result=0;}
 dongle_att_result_t dongle_att_take(uint8_t *out,uint16_t cap,uint16_t *n) {
     (void)cap;if(att_result==1){out[0]=0x0b;out[1]=7;*n=2;}return att_result;
 }
+static unsigned charge_requests;
+uint8_t aacp_charge_start(uint32_t session,const uint8_t clock_body[35]) {
+    assert(session==9 && clock_body[0]==42 && dongle_rpc_transport_current());
+    ++charge_requests;return 0;
+}
+int aacp_charge_take(uint8_t *sent) {*sent=2;return aacp_result;}
 bool aacp_research_send(const uint8_t *p,uint16_t n) {assert(p && n==140);aacp_sent++;return true;}
 int aacp_research_take(void) {return aacp_result;}
 void aacp_research_cancel(void) {aacp_result=0;}
 int aacp_setting_take(void) {int value=setting_result;setting_result=0;return value;}
 void aacp_setting_cancel(void) {setting_result=0;}
 uint16_t aacp_research_cached(uint8_t slot,uint8_t *out,uint16_t cap) {
-    assert((slot==4 || slot==7 || slot==DONGLE_CACHED_REPORT_CASE_INFORMATION) && cap>=144);
+    assert((slot==4 || slot==7 || slot==DONGLE_CACHED_REPORT_CASE_INFORMATION || slot==DONGLE_CACHED_REPORT_HEARING_SUPPORT) && cap>=144);
     last_cache_slot=slot;
     unsigned size=slot==4 ? 144 : slot==7 ? 21 : 39;
     for(unsigned i=0;i<size;i++)out[i]=(uint8_t)i;
@@ -154,7 +160,9 @@ int main(void) {
     slot=DONGLE_CACHED_REPORT_CASE_INFORMATION;send_packet(3,5,1,0,&slot,1);send_packet(6,5,0,0,NULL,0);
     assert(last_cache_slot==slot && clients[0].phase==COMPLETE && clients[0].total==39 && clients[0].payload[38]==38);
     ++slot;send_packet(3,6,1,0,&slot,1);send_packet(6,6,0,0,NULL,0);
-    assert(last_cache_slot==DONGLE_CACHED_REPORT_CASE_INFORMATION && clients[0].phase==FAILED && clients[0].failure==UNSUPPORTED);
+    assert(last_cache_slot==DONGLE_CACHED_REPORT_HEARING_SUPPORT && clients[0].phase==COMPLETE);
+    ++slot;send_packet(3,7,1,0,&slot,1);send_packet(6,7,0,0,NULL,0);
+    assert(clients[0].phase==FAILED && clients[0].failure==UNSUPPORTED);
     ++connection;
     assert(!dongle_rpc_client_get(DONGLE_CLIENT_USB, buffer));
     dongle_rpc_available(false);
@@ -170,8 +178,11 @@ int main(void) {
     assert(clients[0].phase==FAILED && clients[0].failure==BUSY);
     simulated_update=false;
     dongle_rpc_client_available(1,true);dongle_rpc_poll();
+    slot=DONGLE_CACHED_REPORT_HEARING_SUPPORT;
+    send_phone(3,1,1,0,&slot,1);send_phone(6,1,0,0,NULL,0);
+    assert(clients[1].phase==FAILED && clients[1].failure==UNSUPPORTED);
     uint8_t acquire[]={DONGLE_FEATURE_SETTINGS_WORKFLOW_LEASE,0,0,0,0,0};
-    send_phone(7,1,sizeof(acquire),0,acquire,sizeof(acquire));send_phone(6,1,0,0,NULL,0);
+    send_phone(7,2,sizeof(acquire),0,acquire,sizeof(acquire));send_phone(6,2,0,0,NULL,0);
     assert(lease_owner==1);
     uint8_t probe[]={DONGLE_FEATURE_AIRPODS_UPDATE_TRANSPORT,0};
     send_packet(7,2,sizeof(probe),0,probe,sizeof(probe));send_packet(6,2,0,0,NULL,0);
@@ -189,6 +200,23 @@ int main(void) {
     assert(clients[0].phase==FAILED && clients[0].failure==BUSY && lease_owner==1);
     send_packet(7,7,1,0,game_buffer,1);send_packet(6,7,0,0,NULL,0);
     assert(clients[0].phase==COMPLETE && lease_owner==1);
+    uint8_t mtic[]={DONGLE_FEATURE_MTIC_READ,1,1,1,2,3,4,5,6,10,0,0,0};
+    send_packet(7,8,sizeof(mtic),0,mtic,sizeof(mtic));send_packet(6,8,0,0,NULL,0);
+    assert(clients[0].phase==FAILED && clients[0].failure==BUSY && lease_owner==1);
+    uint8_t charge[40]={DONGLE_FEATURE_CHARGE_TO_FULL,9,0,0,0,42};
+    send_packet(7,9,40,0,charge,40);send_packet(6,9,0,0,NULL,0);
+    assert(clients[0].phase==FAILED && clients[0].failure==BUSY && !charge_requests);
+    release_lease();
+    send_phone(7,3,40,0,charge,40);send_phone(6,3,0,0,NULL,0);
+    assert(clients[1].phase==FAILED && clients[1].failure==UNSUPPORTED && !charge_requests);
+    send_packet(7,10,39,0,charge,39);send_packet(6,10,0,0,NULL,0);
+    assert(clients[0].phase==FAILED && clients[0].failure==MALFORMED && !charge_requests);
+    aacp_result=0;
+    send_packet(7,11,40,0,charge,40);send_packet(6,11,0,0,NULL,0);
+    assert(clients[0].phase==RUNNING && charge_requests==1);
+    aacp_result=1;dongle_rpc_poll();
+    assert(clients[0].phase==COMPLETE && clients[0].total==1 && clients[0].payload[0]==2);
+    assert(transport_owner<0);
     dongle_rpc_available(false);assert(!dongle_rpc_usb_current(connection));
     puts("dongle RPC: dirty publication, live transport/deadlines, fragments, pages, replay, cancellation and generation fencing passed");
     return 0;

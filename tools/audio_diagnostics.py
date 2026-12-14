@@ -264,6 +264,10 @@ class Unsupported(RuntimeError):
     pass
 
 
+class SessionChanged(RuntimeError):
+    """The dongle changed transport generation during an RPC."""
+
+
 class RequestRejected(RuntimeError):
     def __init__(self, code, stage=None):
         self.code = code
@@ -392,7 +396,7 @@ def rpc_request(device, payload, generation=None, operation=7):
         raise ValueError('Invalid settings RPC operation or payload length')
     current = struct.unpack_from('<I', device.get(2), 8)[0]
     if generation is not None and generation != current:
-        raise RuntimeError('Pico session changed; reconnect before issuing another command')
+        raise SessionChanged('Pico session changed; reconnect before issuing another command')
     with getattr(device, 'transaction', nullcontext)():
         return _rpc_locked(device, payload, current, operation)
 
@@ -404,10 +408,10 @@ def _rpc_locked(device, payload, generation, operation):
     page_changed = False
     while True:
         if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
-            raise RuntimeError('Pico session changed before request')
+            raise SessionChanged('Pico session changed before request')
         initial = device.get(3)
         if struct.unpack_from('<I', initial, 8)[0] != generation:
-            raise RuntimeError('Pico session changed before request')
+            raise SessionChanged('Pico session changed before request')
         phase = initial[21]
         total, offset = struct.unpack_from('<HH', initial, 16)
         partial = phase == 3 and offset + initial[20] < total
@@ -427,7 +431,7 @@ def _rpc_locked(device, payload, generation, operation):
 
     def send(op, total=0, offset=0, payload=b''):
         if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
-            raise RuntimeError('Pico session changed during request')
+            raise SessionChanged('Pico session changed during request')
         data = bytearray(64)
         data[:7] = bytes((3,)) + HEADER
         data[7] = op
@@ -439,7 +443,7 @@ def _rpc_locked(device, payload, generation, operation):
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
             if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
-                raise RuntimeError('Pico session changed during request')
+                raise SessionChanged('Pico session changed during request')
             data = device.get(3)
             if data[7] == operation and struct.unpack_from('<II', data, 8) == (generation, sequence):
                 if data[21] == 4:
@@ -475,7 +479,7 @@ def _rpc_locked(device, payload, generation, operation):
         send(4, offset=len(output))
         page = wait(3, len(output))
     if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
-        raise RuntimeError('Pico session changed during read')
+        raise SessionChanged('Pico session changed during read')
     return output
 
 

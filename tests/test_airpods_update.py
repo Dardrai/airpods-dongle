@@ -1,6 +1,7 @@
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
+import struct
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -9,6 +10,9 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import airpods_update as update
+import airpods_update_usb as usb
+from airpods_update_usb import RequestRejected, UpdateTransport
+from test_airpods_uarp import Fixture, OLD, TARGET, ZERO, image
 
 
 def components(left='8B34', right='8B34', *, staged=None):
@@ -38,6 +42,123 @@ class WindowsUpdateTest(unittest.TestCase):
             self.assertTrue(update.verify(self.device, '9B47'))
         self.assertIn('A3064 active 8B34, staged 9B47', self.output.getvalue())
         session.install.assert_not_called()
+
+    def test_fresh_complete_pair_activates_during_download_without_apply(self):
+        radio = Fixture()
+        radio.state['A3064'] = TARGET, ZERO
+        radio.state['A3063'] = OLD, TARGET
+        radio.open = radio.close = lambda: None
+
+        @contextmanager
+        def download(asset):
+            radio.state['A3063'] = TARGET, ZERO
+            yield image()
+
+        with radio.clock(), patch.object(update, 'UpdateTransport', return_value=radio), \
+                patch.object(update.airpods_catalog, 'verified_firmware', download):
+            self.assertTrue(update.install(self.device))
+            self.assertFalse(radio.writes(5) or radio.writes(10))
+            self.assertFalse(update._journal(self.target, '9B47').exists())
+
+    def test_independent_checks_reprobe_hinted_routes_and_require_fresh_versions(self):
+        for case_only, route, other in ((False, 9, 'A3048'), (True, 17, 'A3059')):
+            radio = Fixture()
+            radio.state = {model: (TARGET, ZERO) for model in radio.state}
+            hinted = []
+
+            class ReadOnly(UpdateTransport):
+                def open(self):
+                    self.token = 123
+
+                def send(self, raw):
+                    radio.send(raw)
+
+                def receive(self, timeout):
+                    return radio.receive(timeout)
+
+            def rpc(device, data, generation):
+                if data[1] == 6:
+                    return b''
+                self.assertEqual(data, struct.pack('<BBI', 26, 8, 123))
+                hinted.append(radio.now)
+                return struct.pack('<BHH', 1, 17, 9)
+
+            with self.subTest(case_only=case_only), radio.clock(), patch.object(update, 'UpdateTransport', ReadOnly), \
+                    patch.object(usb, '_report', return_value=(self.target.peer, self.target.generation, True)), \
+                    patch.object(usb, 'rpc_request', side_effect=rpc):
+                self.assertTrue(update.verify(self.device, '9B47', case_only=case_only))
+                self.assertFalse(hinted)
+                radio.tx.clear()
+                self.assertTrue(update.verify(self.device, '9B47', case_only=case_only))
+                self.assertEqual([2], hinted)
+                self.assertEqual([0, 17, 9], [r for r, _ in radio.writes(0xffff)])
+                radio.state[radio.routes[route]] = OLD, TARGET
+                self.assertFalse(update.verify(self.device, '9B47', case_only=case_only))
+                radio.routes[route] = other
+                radio.state[other] = TARGET, ZERO
+                self.assertFalse(update.verify(self.device, '9B47', case_only=case_only))
+                self.assertEqual(3, len(hinted))
+                self.assertFalse(radio.writes(5) or radio.writes(10))
+
+    def test_second_check_explains_how_to_refresh_missing_one_shot_routes(self):
+        for case_only in (False, True):
+            radio = Fixture()
+            radio.state = {model: (TARGET, ZERO) for model in radio.state}
+            radio.open = radio.close = lambda: None
+            self.output.seek(0)
+            self.output.truncate()
+            with self.subTest(case_only=case_only), radio.clock(), \
+                    patch.object(update, 'UpdateTransport', return_value=radio):
+                self.assertTrue(update.verify(self.device, '9B47', case_only=case_only))
+                self.assertNotIn('disconnect', self.output.getvalue())
+                self.assertFalse(update.verify(self.device, '9B47', case_only=case_only))
+                self.assertIn('disconnect', self.output.getvalue())
+                self.assertIn('then connect', self.output.getvalue())
+                self.assertFalse(radio.writes(5) or radio.writes(10))
+
+    def test_faulted_close_after_apply_still_verifies_without_resending(self):
+        old = Fixture()
+        old.state['A3063'] = TARGET, ZERO
+        old.state['A3064'] = OLD, TARGET
+        new = Fixture()
+        new.state = {model: (TARGET, ZERO) for model in new.state}
+        fresh_handle, fresh_target = Mock(), Mock()
+        closed = []
+
+        class FaultAfterApply(UpdateTransport):
+            def open(self):
+                self.token = 1
+                self.tx_max = 1005
+                self.radio = old if self.target is old_target else new
+
+            def _rpc(self, action, body=b''):
+                if action == 6:
+                    closed.append(self.radio)
+                    if self.radio is old and self.radio.writes(10):
+                        raise RequestRejected(5)
+                else:
+                    assert action == 3
+                    self.radio.send(body[8:])
+                    raise RequestRejected(5)
+
+            def send(self, raw):
+                if raw[8:10] == bytes((0, 10)):
+                    return super().send(raw)
+                self.radio.send(raw)
+
+            def receive(self, timeout):
+                return self.radio.receive(timeout)
+
+        old_target = self.target
+        with patch.object(update, 'UpdateTransport', FaultAfterApply), \
+                patch.object(update.airpods_catalog, 'verified_firmware', return_value=image()), \
+                patch.object(update, 'wait_reconnect', return_value=(fresh_handle, fresh_target)) as wait:
+            self.assertTrue(update.install(self.device))
+        wait.assert_called_once()
+        self.assertEqual([old, old, new], closed)
+        self.assertEqual([(0, b'')], old.writes(10))
+        self.assertFalse(new.writes(5) or new.writes(10))
+        self.assertTrue((update._journal(old_target, '9B47') / 'A3064').exists())
 
     def test_installs_remaining_bud_after_verified_reconnect(self):
         calls = []
@@ -141,11 +262,41 @@ class WindowsUpdateTest(unittest.TestCase):
         session = Mock()
         with patch.object(update, 'UarpSession', return_value=session), patch.object(update, 'UpdateTransport'), \
              patch.object(update.airpods_catalog, 'verified_firmware') as download:
-            for reports in ({'A3063': components()['A3063']}, components('10C123', '8B34')):
+            conflicting = components()
+            conflicting['A3064'].staged = '8C1'
+            for reports in ({'A3063': components()['A3063']}, components('10C123', '8B34'), conflicting):
                 session.discover.return_value = reports
                 with self.assertRaises(RuntimeError):
                     update.install(self.device)
         download.assert_not_called()
+
+    def test_case_only_verifies_new_active_build_after_reconnect_without_reapplying(self):
+        family = update.airpods_catalog.FAMILIES[3]
+        primary, model = family.buds[0], family.case
+        before = {primary: SimpleNamespace(route=0, active='8B41', staged=None),
+                  model: SimpleNamespace(route=14, active='8B41', staged='9B47', phase='deferred')}
+        session = Mock()
+        session.discover.return_value = before
+
+        def apply(stream, build, *, before_apply, discovery_timeout):
+            before_apply(model)
+            return before
+
+        session.install.side_effect = apply
+        after = {**before, model: SimpleNamespace(route=29, active='9B47', staged=None)}
+        session.verify.side_effect = (after, before)
+        new, connected = Mock(), Mock()
+        with patch.object(update, 'UarpSession', return_value=session) as create, \
+             patch.object(update, 'UpdateTransport'), patch.object(update.airpods_catalog, 'verified_firmware'), \
+             patch.object(update, 'wait_reconnect', return_value=(new, connected)) as reconnect:
+            self.assertTrue(update.install(self.device, case_only=True))
+            self.assertFalse(update.install(self.device, case_only=True))
+            self.assertFalse(update.verify(self.device, '9B47', case_only=True))
+        self.assertTrue(all(call.kwargs['case_only'] for call in create.call_args_list))
+        self.assertEqual({model}, {p.name for p in update._journal(self.target, '9B47').iterdir()})
+        session.install.assert_called_once()
+        reconnect.assert_called_once_with(self.target, timeout_s=1200)
+        new.close.assert_called_once()
 
     def test_bad_archive_never_opens_bulk_transport(self):
         session = Mock()

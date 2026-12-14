@@ -706,6 +706,58 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(device.routing_writes), 1)
         self.assertEqual(struct.unpack_from('<I', device.status, 8)[0], 43)
 
+    def test_generation_change_during_receipt_poll_retries_only_the_read(self):
+        for connect in (True, False):
+            for replaced in (False, True):
+                device = ConnectionDongle()
+
+                def change_session(route):
+                    if device.routing_reads == 1:
+                        struct.pack_into('<I', device.status, 8, 43)
+                        struct.pack_into('<I', device.report, 8, 43)
+                        if replaced:
+                            route[28] ^= 1
+
+                device.supersede = change_session
+                with self.subTest(connect=connect, replaced=replaced), patch.object(airpods.time, 'sleep'):
+                    client = airpods.SettingsClient(device)
+                    if replaced:
+                        with self.assertRaisesRegex(airpods.Unconfirmed, 'receipt'):
+                            client.connection(connect)
+                    else:
+                        self.assertIn('connected', client.connection(connect))
+                    self.assertEqual(len(device.routing_writes), 1)
+                    self.assertEqual(device.routing_reads, 2)
+
+    def test_receipt_poll_allows_transient_busy_or_stale_but_stops_at_deadline(self):
+        for error, recover in ((2, True), (3, True), (2, False), (1, False)):
+            device, clock = ConnectionDongle(), Clock()
+            request = airpods.typed_request
+            polls = 0
+
+            def transient(reader, payload):
+                nonlocal polls
+                if payload == b'\x14' and device.routing_writes:
+                    polls += 1
+                    if not recover or polls == 1:
+                        raise airpods.RequestRejected(error)
+                return request(reader, payload)
+
+            with patch.object(airpods, 'typed_request', side_effect=transient), \
+                 patch.object(airpods.time, 'monotonic', side_effect=lambda: clock.now), \
+                 patch.object(airpods.time, 'sleep', side_effect=clock.sleep):
+                client = airpods.SettingsClient(device)
+                if recover:
+                    self.assertIn('ownership confirmed', client.connection(True))
+                else:
+                    with self.assertRaises(airpods.Unconfirmed):
+                        client.connection(True)
+                    if error == 1:
+                        self.assertEqual(polls, 1)
+                    else:
+                        self.assertTrue(100 <= polls <= 121)
+                self.assertEqual(len(device.routing_writes), 1)
+
     def test_routing_does_not_accept_other_peer_revision_action_or_nonce(self):
         for offset in (12, 4, 18, 28):
             device = ConnectionDongle()

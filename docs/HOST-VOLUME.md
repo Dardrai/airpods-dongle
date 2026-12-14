@@ -1,13 +1,14 @@
 # USB host volume authority
 
-## Native-gain policy from 0.1.48
+## Native gain
 
 AirPods gain is the rendering volume. The USB firmware preserves native stem
 steps, publishes confirmed gain through the existing UAC master Feature Unit,
 and forwards explicit host UAC changes as absolute AirPods requests. It does not
 generate a relative HID volume key, restore an anchor, or reserve artificial
 headroom. Pause, resume and readback alone must not send a gain adjustment.
-USB PCM remains unscaled in the dongle except for explicit mute.
+Master volume does not scale PCM except for explicit mute. Conversation
+Awareness can separately reduce playback amplitude without changing gain.
 
 Windows advertises hardware volume and mute for this endpoint. On the PC test
 host, `IAudioEndpointVolume::QueryHardwareSupport` returned 3. This identifies
@@ -15,27 +16,19 @@ the hardware-control path; it is not a measurement of arbitrary application
 gain or received PCM amplitude. The existing UAC interrupt reports a changed
 master Volume CUR without generating another user gesture.
 
-Android's ordinary USB mixer can still attenuate PCM locally. Native gain in
-firmware does not change that host policy. The privileged bridge described below
-must establish unity media gain and reflect the exact observed 0–127 AirPods
-level into the phone UI. Acquisition must not quantize the current AirPods gain
-to the phone's coarser volume index. Without a capable host bridge, native stems
-still control the buds but Android's software slider remains independent.
+## When two sliders change the sound
 
-## Origin of the host extension
+Check whether the app or system mixer attenuates PCM before it reaches USB.
+An application slider can alter playback even when hardware gain is in sync.
+Compare the same track on the direct USB endpoint and through any virtual
+speakers. Keep the player volume fixed. Check whether a stem swipe moves
+the USB master control and whether an explicit host change reaches the buds.
 
-Android's normal USB path can attenuate the PCM in software while the AirPods
-change physical gain locally. Relaying a stem change as HID Up/Down and then
-restoring the AirPods near maximum creates two volume controls. The old anchor
-126 also lets each upward native gesture reach 127, causing a maximum cue below
-the phone slider's maximum. A different arbitrary anchor cannot establish one
-volume authority. See [captured evidence](VOLUME-EVIDENCE.md).
-
-Candidate 0.1.45 fixes the reproduced pause/resume and AVRCP-only reconnect
-lifecycle defects in the existing relay. It also provides an explicit host
-authority mode for a host that delegates software volume to actual AirPods gain.
-This protocol alone does not change Android mixer behavior or claim to fix the
-maximum cue on an ordinary unprivileged Android USB path.
+The [earlier relay measurements](VOLUME-EVIDENCE.md) show why restoring
+the buds to a fixed high gain after each swipe caused an audible rebound
+and an early maximum-volume cue. A host should use the native gain path
+unless it can delegate its mixer to the physical control, follow the
+specific output and undo that delegation when it disconnects.
 
 ## Wire contract
 
@@ -98,27 +91,3 @@ after revocation. UAC feedback remains quiet for the rest of
 that USB session because the firmware cannot know whether the host restored its
 software mixer. A new valid lease may adopt fresh gain; a new USB session returns
 to the standalone policy. Expiry never raises gain or restores an old anchor.
-
-## Android host requirements
-
-The host must establish one real gain authority before claiming synchronization.
-Registering a privileged absolute-volume callback alone is insufficient in the
-reviewed Android 17 implementation. Its native audio-policy absolute-volume map
-must also use the selected USB route; otherwise software attenuation remains.
-The native map is keyed by device type and currently ignores address, so a
-prototype must guard other USB outputs of the same type. Restore prior behavior
-and native policy on disconnect, cancellation and broker death. A host that cannot
-provide that cleanup must leave the bridge unavailable.
-
-Reference APIs are `AudioDeviceVolumeManager` absolute-volume dispatch and
-`AudioSystem.setDeviceAbsoluteVolumeEnabled(type, address, enabled, stream)`.
-Detect API signatures/capabilities at runtime. Reconcile the fresh physical and
-host index while playback is paused, then enable the native path. Do not add
-guessed inverse PCM gain or silence unrelated AirPods tones. Zero/mute must stay
-zero through setup and cleanup. Both apps' implementation and Pixel listening
-verification are separate from the firmware's regression checks.
-
-Sources: [Android 17 manager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/media/java/android/media/AudioDeviceVolumeManager.java),
-[AudioService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/audio/AudioService.java),
-[AudioSystem](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/media/java/android/media/AudioSystem.java),
-[native policy](https://android.googlesource.com/platform/frameworks/av/+/refs/heads/android17-release/services/audiopolicy/managerdefault/AudioPolicyManager.cpp).

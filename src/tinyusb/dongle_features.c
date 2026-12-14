@@ -9,6 +9,10 @@
 #include "../btstack/btstack_ble_scan.h"
 #include "../btstack/phone_sink.h"
 #include "../btstack/volume_authority.h"
+#if AIRPODS_HEAD_TRACKING
+#include "../btstack/head_motion.h"
+#include "motion_usb.h"
+#endif
 
 static uint8_t battery_state(uint8_t *out, uint16_t *length) {
     uint32_t session = aacp_control_session();
@@ -200,6 +204,13 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
             if (result!=DONGLE_ACCEPTED) return error(result);
             out[0]=1;out[1]=automatic?DONGLE_RECONNECT_POLICY_AUTOMATIC:DONGLE_RECONNECT_POLICY_MANUAL;*length=2;return 0;
         }
+        case DONGLE_FEATURE_MIC_TIMING:
+            if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+            if (size != 1 || capacity < DONGLE_MIC_TIMING_SIZE) return DONGLE_RPC_ERROR_MALFORMED;
+            if (!aacp_control_ready()) return DONGLE_RPC_ERROR_DISCONNECTED;
+            aacp_mic_timing_snapshot(out);
+            *length = DONGLE_MIC_TIMING_SIZE;
+            return 0;
         case DONGLE_FEATURE_GAME_BUFFER: {
             if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
             if ((size != 1 && size != 2) || capacity < DONGLE_GAME_BUFFER_SIZE)
@@ -216,6 +227,43 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
             *length = DONGLE_GAME_BUFFER_SIZE;
             return 0;
         }
+        case DONGLE_FEATURE_PRIMARY_STATUS: {
+            if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+            if (size != 1 || capacity < DONGLE_PRIMARY_STATUS_SIZE) return DONGLE_RPC_ERROR_MALFORMED;
+            uint32_t session = aacp_control_session(), revision;
+            if (!session || !aacp_control_ready()) return DONGLE_RPC_ERROR_DISCONNECTED;
+            memset(out, 0, DONGLE_PRIMARY_STATUS_SIZE);
+            out[DONGLE_PRIMARY_STATUS_OFFSET_VERSION] = DONGLE_PRIMARY_STATUS_VERSION;
+            aacp_primary_snapshot(out + DONGLE_PRIMARY_STATUS_OFFSET_PRIMARY, &revision);
+            dongle_put32(out + DONGLE_PRIMARY_STATUS_OFFSET_GENERATION, revision);
+            dongle_put32(out + DONGLE_PRIMARY_STATUS_OFFSET_CONTROL_SESSION, session);
+            *length = DONGLE_PRIMARY_STATUS_SIZE;
+            return 0;
+        }
+#if AIRPODS_HEAD_TRACKING
+        case DONGLE_FEATURE_MOTION_STATUS: {
+            if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+            if (size != 1 || capacity < DONGLE_MOTION_STATUS_SIZE) return DONGLE_RPC_ERROR_MALFORMED;
+            if (!aacp_control_ready()) return DONGLE_RPC_ERROR_DISCONNECTED;
+            head_motion_status_t motion = head_motion_status();
+            out[0] = DONGLE_MOTION_STATUS_VERSION;
+            out[1] = motion.primary;
+            out[2] = motion.service;
+            out[3] = motion.stage;
+            out[4] = motion.rate_hz;
+            out[5] = motion.advertised_valid;
+            out[6] = motion.advertised;
+            out[7] = 0;
+            dongle_put32(out + 8, motion.generation);
+            dongle_put32(out + 12, motion.envelopes);
+            dongle_put32(out + 16, motion.poses);
+            dongle_put32(out + 20, usb_motion_counts().queued);
+            dongle_put32(out + 24, motion.withheld);
+            dongle_put32(out + 28, aacp_control_session());
+            *length = DONGLE_MOTION_STATUS_SIZE;
+            return 0;
+        }
+#endif
         case DONGLE_FEATURE_READ_FIRMWARE_VERSION:
             if(size!=1)return DONGLE_RPC_ERROR_MALFORMED;
             *length=firmware_info(out,capacity);return *length?0:DONGLE_RPC_ERROR_MALFORMED;

@@ -86,6 +86,8 @@ uint32_t aacp_mic_call_read(int16_t *pcm, uint32_t frames);
 // START is remembered and fired once it is. START also arms the per-second
 // RX statistics report; STOP stops it.
 void aacp_mic_start(void);
+// Core 0 under Bluetooth lock, DONGLE_MIC_TIMING_SIZE bytes.
+void aacp_mic_timing_snapshot(uint8_t *out);
 void aacp_mic_stop(void);
 
 // True through uplink drain and confirmed playback repair after an attempted START.
@@ -99,6 +101,9 @@ void aacp_mic_recovery_failed(void);
 
 // Bounded host controls; readback is separate from command acceptance.
 uint32_t aacp_control_session(void);
+// Read under the Bluetooth context lock. Zero means no identified primary.
+// The revision includes explicit swap boundaries even if the same bud returns.
+void aacp_primary_snapshot(uint8_t *primary, uint32_t *revision);
 bool aacp_other_host_audio_active(void);
 bool aacp_control_ready(void);
 const dongle_readback_t *aacp_control_readback(void);
@@ -128,6 +133,9 @@ bool aacp_pair_irk(uint8_t address[6], uint8_t key[16]);
 bool aacp_pair_case_key(uint8_t address[6], uint8_t key[16]);
 
 // Bounded settings transport; completion means sent locally, not device readback.
+// USB-only timed charge request. Completion reports packets sent, not charge acceptance.
+uint8_t aacp_charge_start(uint32_t session, const uint8_t clock_body[35]);
+int aacp_charge_take(uint8_t *sent);
 bool aacp_research_send(const uint8_t *packet, uint16_t length);
 int aacp_research_take(void); // 0 waiting/idle, 1 sent, 2 failed
 void aacp_research_cancel(void);

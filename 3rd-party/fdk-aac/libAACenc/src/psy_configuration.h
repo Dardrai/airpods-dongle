@@ -92,6 +92,10 @@ www.iis.fraunhofer.de/amm
 amm-info@iis.fraunhofer.de
 ----------------------------------------------------------------------------- */
 
+/* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for
+   Android. AirPods Dongle, 2026-12-14: preserve faint channels in sparse
+   stereo AAC-ELD. */
+
 /**************************** AAC encoder library ******************************
 
    Author(s):   M.Werner
@@ -129,6 +133,9 @@ typedef struct {
 
   INT maxAllowedIncreaseFactor; /* preecho control */
   FIXP_SGL minRemainingThresholdFactor;
+#if defined(FDK_AIRPODS_PROFILE) && defined(FDK_DONGLE_PCM32)
+  bool sparseStereo;
+#endif
 
   INT lowpassLine;
   INT lowpassLineLFE;

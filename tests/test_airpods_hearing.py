@@ -4,6 +4,8 @@ import math
 import pathlib
 import struct
 import sys
+import tempfile
+import zlib
 import unittest
 from unittest.mock import patch
 
@@ -216,6 +218,41 @@ class HearingSchemaTests(unittest.TestCase):
 
 
 class HearingWorkflowTests(unittest.TestCase):
+    def test_transparency_balance_cannot_silently_clip_either_ear(self):
+        for amplitude in (0., 1.5, 2.):
+            for sign in (-1, 1):
+                with self.subTest(amplitude=amplitude, sign=sign), fixture() as (fake, client):
+                    data = changed(changed(profile(), 9, amplitude), 21, amplitude)
+                    fake.profiles[hearing.TRANSPARENCY] = data
+                    with self.assertRaisesRegex(RuntimeError, 'balance must be between'):
+                        client.set('transparency-balance', sign * 3.)
+                    self.assertFalse(fake.writes or fake.requests)
+                    limit = sign * (2 - amplitude)
+                    self.assertEqual(client.set('transparency-balance', limit), limit != 0)
+                    self.assertEqual(client.get('transparency-balance'), limit)
+                    self.assertEqual(client.get('transparency-amplification'), amplitude)
+
+    def test_transparency_balance_uses_float32_at_decimal_boundary(self):
+        for sign in (-1, 1):
+            with fixture() as (fake, client):
+                fake.profiles[hearing.TRANSPARENCY] = changed(changed(profile(), 9, .1), 21, .1)
+                self.assertTrue(client.set('transparency-balance', sign * 1.9))
+                self.assertAlmostEqual(client.get('transparency-balance'), sign * 1.9)
+                with self.assertRaisesRegex(RuntimeError, 'balance must be between'):
+                    client.set('transparency-balance', sign * 1.901)
+                self.assertEqual(len(fake.writes), 1)
+
+    def test_transparency_amplification_preserves_existing_balance(self):
+        for sign in (-1, 1):
+            with fixture() as (fake, client):
+                self.assertTrue(client.set('transparency-balance', sign * 1.25))
+                with self.assertRaisesRegex(RuntimeError, 'amplification must be between -1 and 0.75'):
+                    client.set('transparency-amplification', 1.)
+                self.assertEqual(len(fake.writes), 1)
+                self.assertTrue(client.set('transparency-amplification', .75))
+                self.assertEqual(client.get('transparency-balance'), sign * 1.25)
+                self.assertEqual(client.get('transparency-amplification'), .75)
+
     def test_opening_and_getting_all_supported_settings_sends_nothing(self):
         with fixture() as (fake, client):
             for name in hearing.PARAMETERS:
@@ -449,6 +486,114 @@ class HearingWorkflowTests(unittest.TestCase):
                 self.assertEqual(1, len(fake.requests))
                 self.assertEqual(preset, client.get('accommodations-preset'))
                 self.assertFalse(client.set('accommodations-preset', preset))
+
+
+class ProfileBackupTests(unittest.TestCase):
+    def setUp(self):
+        self.att = FakeAtt()
+        self.att.peer = bytes.fromhex('0123456789ab')
+        self.fields = ['Buds', 'A3064', '', 'PAIR', '9B47', '', '', '', 'LEFT', 'RIGHT', '']
+        self.att.model_fields = lambda: self.fields.copy()
+        self.att.reports[9] = (0, 3, bytes.fromhex('0400040009003d01020304'))
+        self.gain = (10, 4, 2)
+        self.status = dict(control_session=3, generation=4, primary=2)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = pathlib.Path(folder.name) / 'original.bin'
+
+    def backup(self, compare=False):
+        return hearing.hearing_backup(self.att, lambda: self.status, lambda: self.gain,
+                                      self.path, compare=compare)
+
+    def tearDown(self):
+        self.assertFalse(self.att.writes or self.att.requests)
+        self.assertEqual(self.att.entered, self.att.exited)
+
+    def test_exact_librepods_format_and_reconnect(self):
+        self.assertTrue(self.backup())
+        expected = b'\x01' + hashlib.sha256(b'01:23:45:67:89:AB|PAIR|LEFT|RIGHT').digest()
+        expected += profile(True) + profile() + b''.join(v[2] for v in records().values())
+        expected += bytes((2, 1, 1, 2, 3, 4))
+        expected += struct.pack('>I', zlib.crc32(expected))
+        self.assertEqual(self.path.read_bytes(), expected)
+        with self.assertRaises(RuntimeError):
+            self.backup()
+        self.status.update(control_session=5, generation=7, primary=1)
+        self.fields[1] = 'A3063'
+        self.att.profiles[hearing.FITTING] = b'\x02\x02\x60\0' + profile(True)[4:]
+        self.assertTrue(self.backup(compare=True))
+        self.att.profiles[hearing.FITTING] = changed(profile(True), 1, 6.)
+        self.assertFalse(self.backup(compare=True))
+        self.fields[9] = 'OTHER'
+        with self.assertRaisesRegex(RuntimeError, 'different'):
+            self.backup(compare=True)
+        self.assertEqual(self.path.read_bytes(), expected)
+
+    def test_optional_reports_missing_corrupt_and_wrong_build(self):
+        self.gain = None
+        self.att.reports.pop(9)
+        self.fields[4] = '9B48'
+        with self.assertRaises(Unsupported):
+            self.backup()
+        self.fields[4] = '9B47'
+        self.assertTrue(self.backup())
+        data = self.path.read_bytes()
+        self.assertEqual(data[-10:-4], bytes(6))
+        self.path.write_bytes(data[:-1])
+        with self.assertRaisesRegex(RuntimeError, 'checksum'):
+            self.backup(compare=True)
+
+    def test_failed_or_interrupted_export_does_not_claim_the_destination(self):
+        for error in (OSError('disk error'), KeyboardInterrupt()):
+            with patch.object(hearing.os, 'fsync', side_effect=error), self.assertRaises(type(error)):
+                self.backup()
+            self.assertEqual(list(self.path.parent.iterdir()), [])
+        self.assertTrue(self.backup())
+        self.assertTrue(self.backup(compare=True))
+
+    def test_short_write_and_failed_readback_allow_retry(self):
+        factory = tempfile.NamedTemporaryFile
+        for failure in ('short', 'readback'):
+            def faulty(*args, **kwargs):
+                f = factory(*args, **kwargs)
+                if failure == 'short':
+                    write = f.write
+                    f.write = lambda data: write(data[:70])
+                else:
+                    f.read = lambda count: b'corrupt'
+                return f
+            with patch.object(tempfile, 'NamedTemporaryFile', side_effect=faulty), self.assertRaises(OSError):
+                self.backup()
+            self.assertEqual(list(self.path.parent.iterdir()), [])
+        self.assertTrue(self.backup())
+
+    def test_export_never_replaces_a_concurrent_backup(self):
+        with patch.object(hearing.os, 'fsync', side_effect=lambda fd: self.path.write_bytes(b'original')):
+            with self.assertRaises(FileExistsError):
+                self.backup()
+        self.assertEqual(self.path.read_bytes(), b'original')
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_no_file_on_incomplete_or_mixed_read(self):
+        for fault in ('role', 'reports', 'gain', 'values', 'ids'):
+            with self.subTest(fault=fault):
+                def change(identifier, count):
+                    if identifier != hearing.FITTING:
+                        return
+                    if fault == 'role':
+                        self.status['generation'] += 1
+                    if fault == 'reports':
+                        self.att.reports[9] = (0, 4, self.att.reports[9][2])
+                    if fault == 'gain':
+                        self.gain = (0, 5, 1)
+                    if fault == 'values':
+                        self.att.profiles[hearing.FITTING] = changed(profile(True), 1, 10.)
+                    if fault == 'ids':
+                        self.fields[8] = self.fields[9]
+                self.att.after_read = change
+                with self.assertRaises(RuntimeError):
+                    self.backup()
+                self.assertFalse(self.path.exists())
 
 
 if __name__ == '__main__':

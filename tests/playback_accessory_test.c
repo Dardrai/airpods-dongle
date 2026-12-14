@@ -36,7 +36,12 @@ static bool aacp_audio_owned(void) {return owned;}
 static bool usb_mic_requested(void) {return mic;}
 static bool aacp_mic_requested(void) {return mic;}
 static bool aacp_mic_active(void) {return mic;}
-static uint32_t btstack_run_loop_get_time_ms(void) {return now;}
+static void (*after_clock_sample)(void);
+static uint32_t btstack_run_loop_get_time_ms(void) {
+    uint32_t sampled=now;
+    if(after_clock_sample)after_clock_sample();
+    return sampled;
+}
 static uint16_t aacp_research_cached(uint8_t slot,uint8_t *out,uint16_t capacity) {
     assert(slot==5);
     if(!ready || cached_session!=session || capacity<cached_length)return 0;
@@ -61,7 +66,7 @@ static void ear(uint8_t a,uint8_t b) {
     dongle_playback_accessory_event(packet,sizeof(packet));
 }
 static void stage(uint8_t n) {
-    const uint8_t packet[]={4,0,4,0,0x4b,0,0,0,0,n};
+    const uint8_t packet[]={4,0,4,0,0x4b,0,2,0,1,n};
     dongle_playback_accessory_event(packet,sizeof(packet));
 }
 static void choice(uint8_t id,uint8_t value) {
@@ -155,9 +160,55 @@ static void test_owner_and_manual_fences(void) {
     ear(0,0);assert(playback_accessory.state.resume_pending && !plays);
     now+=200;choice(0x0a,1);assert(!plays); // The newest Off must beat a pending resume.
 }
+static void signal_next_tick(void) {
+    after_clock_sample=NULL;
+    ++now;
+    signal();
+}
+static void test_wear_at_usb_irq(void) {
+    for(unsigned wrap=0;wrap<2;++wrap) {
+        fixture();ear(0,0);
+        if(wrap)now=UINT32_MAX;
+        signal();
+        const uint8_t remove[]={4,0,4,0,6,0,0,1};
+        accessory_automation_packet(&playback_accessory.state,remove,sizeof(remove),now);
+        after_clock_sample=signal_next_tick;
+        playback_accessory_poll();
+        assert(!after_clock_sample && pauses==1);
+        playback_accessory_poll();assert(pauses==1);
+    }
+}
+static void test_duck_ends_with_admission(void) {
+    for(unsigned cause=0;cause<4;++cause) {
+        fixture();stage(1);
+        uint32_t epoch=playback_accessory.epoch;
+        playback_duck_target(&sbc_duck,playback_accessory_duck(),48000);
+        for(unsigned n=0;n<7200;++n)playback_duck_next(&sbc_duck);
+        assert(sbc_duck.gain==PLAYBACK_DUCK_ATTENUATED);
+        if(cause==0) {
+            stage(4);
+            playback_duck_target(&sbc_duck,playback_accessory_duck(),48000);
+            assert(epoch==playback_accessory.epoch && sbc_duck.remaining==24000);
+            assert(sbc_duck.gain==PLAYBACK_DUCK_ATTENUATED);
+            continue;
+        }
+        if(cause==1)mic=true;
+        if(cause==2)owned=false;
+        if(cause==3)call_opened=true;
+        playback_accessory_poll();
+        assert(!playback_accessory.admitted && epoch!=playback_accessory.epoch);
+        assert(!sbc_duck.remaining && sbc_duck.gain==PLAYBACK_DUCK_UNITY);
+        mic=call_opened=false;owned=true;playback_accessory_poll();
+        assert(playback_accessory.admitted && !playback_accessory_duck());
+    }
+}
 static void test_conversation_scope(void) {
     fixture();stage(2);assert(!playback_accessory_duck());
-    stage(1);assert(playback_accessory_duck());
+    stage(1);assert(playback_accessory_duck()==ACCESSORY_DUCK_FIRST);
+    stage(2);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
+    stage(1);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
+    stage(3);assert(playback_accessory_duck()==ACCESSORY_DUCK_FIRST);
+    stage(2);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
     choice(0x28,2);assert(!playback_accessory_duck());
     stage(1);assert(!playback_accessory_duck());
     choice(0x28,1);stage(1);now+=30000;assert(!playback_accessory_duck());
@@ -280,6 +331,7 @@ static void test_program_excludes_dither_and_nonfinite_pcm(void) {
     ++now;playback_accessory_signal((const int16_t[]){0,8},1,false);assert(atomic_load(&usb_program_stamp)==now+1);
 }
 int main(void) {
+    test_wear_at_usb_irq();test_duck_ends_with_admission();
     test_program_excludes_dither_and_nonfinite_pcm();
     test_priority_scope();
     test_wear_and_signal();test_cached_startup_presence();test_owner_and_manual_fences();test_conversation_scope();

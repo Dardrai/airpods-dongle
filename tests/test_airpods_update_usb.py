@@ -98,6 +98,29 @@ class UpdateUsbTest(unittest.TestCase):
     def actions(self):
         return [call.args[1] for call in self.rpc.call_args_list]
 
+    def test_route_hints_are_optional_validated_and_token_bound(self):
+        def hints(a, b):
+            return struct.pack('<BHH', 1, a, b)
+
+        self.rpc.side_effect = [self.opened, hints(0, 0), hints(0, 0x1234), hints(9, 17),
+                                usb.RequestRejected(1), usb.Unsupported(), usb.RequestRejected(3),
+                                b'', hints(1, 0) + b'x', bytes(5), hints(2, 2), hints(0xffff, 0), b'']
+        t = self.transport.open()
+        self.assertEqual(t.route_hints(), ())
+        self.assertEqual(t.route_hints(), (0x1234,))
+        self.assertEqual(t.route_hints(), (9, 17))
+        self.assertEqual(t.route_hints(), ())
+        self.assertEqual(t.route_hints(), ())
+        with self.assertRaises(usb.RequestRejected):
+            t.route_hints()
+        for _ in range(5):
+            with self.assertRaisesRegex(RuntimeError, 'route hints'):
+                t.route_hints()
+        t.close()
+        self.assertEqual(self.actions()[1:-1], [struct.pack('<BBI', 26, 8, TOKEN)] * 11)
+        with self.assertRaises(RuntimeError):
+            t.route_hints()
+
     def test_bulk_pins_com_and_uses_hid_only_for_open_arm_close(self):
         tx, rx = bytes(range(251)) * 3, bytes(range(201)) * 3
         port = CdcPort(self.clock, b'console tail\r\n' + cdc_reply(status()), cdc_reply(), cdc_reply(),
@@ -306,8 +329,23 @@ class UpdateUsbTest(unittest.TestCase):
         self.assertEqual(self.device.close.call_count, 2)
         self.probe.assert_called_once_with(self.device, 43)
 
+    def test_close_after_bulk_interruption_allows_retired_token_errors_only(self):
+        for code in (1, 2, 5, 6):
+            port = CdcPort(self.clock, cdc_reply(status()), cdc_reply(error=code))
+            with self.subTest(code=code), patch.object(usb, '_open_cdc', return_value=port):
+                self.rpc.side_effect = [self.opened, b'', usb.RequestRejected(code)]
+                t = usb.UpdateTransport(self.device, self.target, bulk=True).open()
+                with self.assertRaises(usb.RequestRejected):
+                    t.receive(1)
+                if code == 1:
+                    with self.assertRaises(usb.RequestRejected):
+                        t.close()
+                else:
+                    t.close()
+                self.assertTrue(port.closed)
+
     def test_close_only_ignores_stale_or_disconnected_session(self):
-        for code in (2, 3, 4, 6):
+        for code in (2, 3, 4, 5, 6):
             with self.subTest(code=code):
                 self.rpc.side_effect = [self.opened, usb.RequestRejected(code)]
                 t = usb.UpdateTransport(self.device, self.target).open()

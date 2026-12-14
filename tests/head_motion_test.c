@@ -231,11 +231,18 @@ static void test_mailbox_idle_and_publish_during_send(void) {
     assert(readiness_checks == 2 && !usb_motion_lease(&rate));
 }
 
-static void test_late_primary(void) {
+static unsigned role_attempts;
+static bool refresh_role(void) {
+    ++role_attempts;
+    return tx_ready;
+}
+
+static void test_late_primary(bool busy) {
     uint8_t frame[160];
     static const uint8_t left[] = {1, 0, 1, 0};
     hid_ready = hid_accepts = tx_ready = true;
-    now = writes = reports = 0;
+    writes = reports = role_attempts = 0;
+    now = busy ? UINT32_MAX-2100u : 0;
     usb_motion_reset();
     head_motion_reset();
     usb_motion_set_rate(100);
@@ -250,17 +257,31 @@ static void test_late_primary(void) {
     assert(!start.primary && start.service == 16 && start.rate_hz == HEAD_MOTION_GAME_MAX_HZ);
 
     size_t size = make_report(frame, 5, 16, 1);
+    unsigned refreshes = 0;
     for (unsigned i = 1; i <= 20; ++i) {
         now += 1000;
         usb_motion_set_rate(100);
         head_motion_poll(now, HEAD_MOTION_GAME_MAX_HZ, send);
         frame[21] = i;
         head_motion_receive(frame, size, now);
+        // Refuse the first send in each slot locally. Even across wrap,
+        // neither refusal can consume the two actual subscription writes.
+        tx_ready = !(busy && (i == 2 || i == 7));
+        bool refresh = head_motion_retry_role(now, refresh_role);
+        assert(refresh == (busy ? (i == 3 || i == 8) : (i == 2 || i == 6)));
+        if (refresh) ++refreshes;
+        unsigned attempts = role_attempts;
+        tx_ready = true;
+        assert(!head_motion_retry_role(now, refresh_role));
+        assert(!head_motion_retry_role(now+249u, refresh_role));
+        assert(role_attempts == attempts);
         usb_motion_task();
     }
     head_motion_status_t waiting = head_motion_status();
     assert(writes == 3 && !reports && usb_motion_counts().queued == counts.queued);
     assert(waiting.envelopes == start.envelopes + 20 && waiting.poses == start.poses + 20);
+    assert(waiting.withheld == start.withheld + 20 && refreshes == 2);
+    assert(role_attempts == (busy ? 4u : 2u));
     head_motion_role(left);
     head_motion_poll(++now, HEAD_MOTION_GAME_MAX_HZ, send);
     head_motion_receive(frame, size, now); // Duplicate from before the primary was known.
@@ -278,9 +299,33 @@ static void test_late_primary(void) {
     assert(usb_motion_counts().submitted == counts.submitted + 1 && usb_motion_counts().completed == counts.completed);
     usb_motion_completed();
     assert(usb_motion_counts().completed == counts.completed + 1);
+    uint32_t generation = head_motion_status().generation;
+    head_motion_role((const uint8_t[]){0,0,0,0});
+    head_motion_role((const uint8_t[]){3,0,1,1});
+    assert(head_motion_status().primary == 1 && head_motion_status().generation == generation);
+    frame[21]++;
+    head_motion_receive(frame, size, now);
+    usb_motion_task();
+    assert(reports == 2 && output[2] == 1 && head_motion_status().withheld == waiting.withheld);
+
+    // The advertised value is independent of the requested and applied rate.
+    uint8_t body[] = {1,1,0,25,0};
+    assert(!head_motion_status().advertised_valid);
+    head_motion_advertised(body, 4);
+    assert(head_motion_status().advertised_valid && head_motion_status().advertised == 25);
+    body[3] = 50;
+    head_motion_advertised(body, 5);
+    head_motion_advertised(body, 3);
+    head_motion_advertised((const uint8_t[]){2,1,0,50}, 4);
+    head_motion_advertised((const uint8_t[]){1,1,1,50}, 4);
+    assert(head_motion_status().advertised == 25);
+    head_motion_advertised(body, 4);
+    assert(head_motion_status().advertised == 50 && head_motion_status().generation == generation);
+    assert(head_motion_status().rate_hz == HEAD_MOTION_GAME_MAX_HZ && writes == 3);
 
     // Interleaving the first role with the fragmented descriptor also needs only one discovery.
     head_motion_reset();
+    assert(!head_motion_status().advertised_valid && !head_motion_status().primary);
     head_motion_poll(++now, 100, send);
     assert(writes == 4);
     head_motion_receive(motion_announcement, 25, now);
@@ -446,7 +491,8 @@ static void test_owned_motion_return(void) {
 
 int main(void) {
     test_mailbox_idle_and_publish_during_send();
-    test_late_primary();
+    test_late_primary(false);
+    test_late_primary(true);
     test_rejected_motion_shapes();
     test_long_report_without_device_time();
     test_packed_motion_validation();

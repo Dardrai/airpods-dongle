@@ -220,7 +220,8 @@ class AttSettings:
 
     def cached(self, slot):
         """Read a versioned raw AACP cache slot; an absent report stays unknown."""
-        if type(slot) is not int or slot not in (1, 2, 3, 4, 5, 7, CACHED_REPORTS['case_information']):
+        if type(slot) is not int or slot not in (1, 2, 3, 4, 5, 7, CACHED_REPORTS['case_information'],
+                                              CACHED_REPORTS['hearing_support']):
             raise ValueError('Expected a raw AACP cache slot')
         result = self._request(bytes((slot,)), 3)
         if not result:
@@ -236,7 +237,7 @@ class AttSettings:
             raise ValueError('AACP packet must contain 1..512 bytes')
         return self._request(packet, 2)
 
-    def _model_fields(self):
+    def model_fields(self):
         cached = self.cached(CACHED_REPORTS['model_metadata'])
         if cached is None:
             raise Unsupported('Current AirPods model report is unavailable')
@@ -261,14 +262,12 @@ class AttSettings:
         return fields
 
     def model(self):
-        return self._model_fields()[1]
+        return self.model_fields()[1]
 
-    def pro3_firmware_fields(self):
+    def firmware_fields(self):
         """Return only model and version fields from this connection's report."""
         with self.workflow():
-            fields = self._model_fields()
-            if fields[1] not in PRO3_MODELS:
-                raise Unsupported('Firmware update checks currently support AirPods Pro 3')
+            fields = self.model_fields()
             return fields[1], fields[4], fields[10]
 
     def _lsr_characteristic(self):

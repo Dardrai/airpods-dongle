@@ -30,6 +30,7 @@ def plist(*assets):
 def archive(build=(8, 1, 41, 0), model='A3064', image_tag=0x46544142):
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w') as bundle:
+        bundle.writestr('Info.plist', plistlib.dumps(dict(CFBundleIdentifier='com.apple.MobileAsset.UARP.' + model)))
         info = dict(CFBundleIdentifier='com.apple.accessory.updater.payload.' + model, FirmwareImageFile='firmware.uarp')
         bundle.writestr('AssetData/Firmware.acsw/Info.plist', plistlib.dumps(info))
         head = struct.pack('>11I', 3, 44, 85, *build, 0, 0, 44, 40)
@@ -39,6 +40,27 @@ def archive(build=(8, 1, 41, 0), model='A3064', image_tag=0x46544142):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_catalog_binding_covers_each_peer_and_retail_model(self):
+        for family in catalog.FAMILIES:
+            with self.subTest(family=family.name):
+                for model in (*family.buds, family.pair_model):
+                    self.assertEqual(family, catalog.family_for_model(model))
+                with self.assertRaises(RuntimeError):
+                    catalog.family_for_model(family.case)
+                raw = archive(model=family.catalog)
+                product = plist(asset()).replace(b'A3064', family.catalog.encode())
+                selected = replace(catalog.latest_asset(product, family), size=len(raw),
+                                   sha256=hashlib.sha256(raw).digest())
+                with patch.object(catalog, '_download', side_effect=lambda *a: a[-1].write(raw)):
+                    with catalog.verified_firmware(selected) as stream:
+                        self.assertEqual(family, stream.family)
+                if family != catalog.PRO3:
+                    with self.assertRaises(RuntimeError):
+                        catalog.latest_asset(product)
+        # A2618 is a catalog alias only. A2698 and A2699 are the physical peers.
+        with self.assertRaises(RuntimeError):
+            catalog.family_for_model('A2618')
+
     def test_select_latest_numeric_and_allow_identical_duplicate(self):
         latest = catalog.latest_asset(plist(asset('8C2'), asset('10A11'), asset('10A9'), asset('10A11')))
         self.assertEqual('10A11', latest.build)
@@ -75,7 +97,7 @@ class CatalogTests(unittest.TestCase):
         with patch.object(airpods, 'Hid'), patch.object(airpods, 'SettingsClient'), \
                 patch.object(airpods, 'AttSettings') as att, patch.object(catalog, 'fetch_catalog') as fetch, \
                 patch.object(catalog, 'verify_download') as download:
-            att.return_value.pro3_firmware_fields.return_value = (model, '', current)
+            att.return_value.firmware_fields.return_value = (model, '', current)
             if isinstance(case, Exception):
                 att.return_value.case_firmware.side_effect = case
             else:
@@ -92,7 +114,7 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(0, code, output)
             self.assertIn(desc, output)
             self.assertIn('8A22 (reported separately)', output)
-            self.assertEqual([()], [entry.args for entry in requests])
+            self.assertEqual([(catalog.PRO3,)], [entry.args for entry in requests])
             self.assertEqual(int(installed == '10A2'), downloads)
         self.assertIn('matches the latest', self.check_cli('10A2', case=Unsupported('older dongle'))[1])
         code, output, requests, downloads = self.check_cli('10A2b', verify=True)

@@ -16,6 +16,7 @@ typedef struct {
     const setting_profile_t *profile;
     uint8_t firmware_major;
     int8_t allow_off_requested;
+    bool supports_charge_window;
 } dongle_settings_t;
 
 static inline int setting_index(uint8_t id) {
@@ -67,7 +68,7 @@ static inline uint8_t setting_packed_major(const uint8_t *p, unsigned n) {
 static inline void settings_metadata(dongle_settings_t *s, const uint8_t *p, unsigned n) {
     const setting_profile_t *previous=s->profile;
     int8_t requested=s->allow_off_requested;
-    s->profile=NULL; s->firmware_major=0; s->allow_off_requested=-1;
+    s->profile=NULL; s->firmware_major=0; s->supports_charge_window=false; s->allow_off_requested=-1;
     if (n<11 || n>384 || p[AACP_OFFSET_OPCODE]!=AACP_OPCODE_DEVICE_METADATA || p[5]) return;
     const uint8_t *fields[11]; unsigned lengths[11], offset=11;
     for (unsigned i=0;i<11;++i) {
@@ -88,9 +89,16 @@ static inline void settings_metadata(dongle_settings_t *s, const uint8_t *p, uns
         for (unsigned j=0;j<3;++j)
             if (model && setting_profiles[i].models[j]==model) s->profile=&setting_profiles[i];
     if (s->profile && s->profile==previous) s->allow_off_requested=requested;
-    s->firmware_major=setting_firmware_major(fields[10],lengths[10]);
-    if (!s->firmware_major) s->firmware_major=setting_firmware_major(fields[4],lengths[4]);
-    if (!s->firmware_major) s->firmware_major=setting_packed_major(fields[10],lengths[10]);
+    unsigned build=setting_firmware_major(fields[10],lengths[10]) ? 10 : 4;
+    s->firmware_major=setting_firmware_major(fields[build],lengths[build]);
+    // The temporary charging policy is verified only for this exact public build.
+    bool known_build=lengths[build]==4 && !memcmp(fields[build],"9B47",4);
+    if (!s->firmware_major) {
+        s->firmware_major=setting_packed_major(fields[10],lengths[10]);
+        // Decimal representation of (9 << 20) | (1 << 16) | (47 << 4).
+        known_build=lengths[10]==7 && !memcmp(fields[10],"9503472",7);
+    }
+    s->supports_charge_window=known_build && s->profile && s->profile->models[0]==DONGLE_CASE_BATTERY_PROFILE_MODEL;
 }
 static inline void settings_packet(dongle_settings_t *s, const uint8_t *p, unsigned n, uint32_t now) {
     if (!p || n<6 || memcmp(p,AACP_HEADER,AACP_HEADER_SIZE) || p[5]) return;

@@ -24,9 +24,14 @@ FIRMWARE = {"airpods_dongle.uf2", "airpods_dongle.bin", "airpods_dongle.elf", "a
 PAYLOADS = FIRMWARE | {"COMMIT.txt", "COMPILER.txt", "BUILD.json", "SOURCES.json", "source.tar.gz", "airpods-cli.zip", "THIRD-PARTY-NOTICES.txt"}
 # The CLI ZIP: airpods.py and every module it imports, plus its documentation and licences.
 CLI_FILES = ("tools/airpods.py", "tools/audio_diagnostics.py", "tools/airpods_att.py", "tools/airpods_hearing.py",
-             "tools/airpods_battery.py",
-             "tools/airpods_catalog.py", "tools/airpods_update.py", "tools/airpods_update_usb.py", "tools/airpods_uarp.py",
-             "tools/dongle_protocol.py", "docs/CLI.md", "docs/USB-CONTROL.md", "LICENSE", "LICENSE.Apache-2.0")
+             "tools/airpods_battery.py", "tools/airpods_export.py", "tools/airpods_mtic.py",
+             "tools/airpods_catalog.py", "tools/airpods_case.py", "tools/airpods_update.py", "tools/airpods_update_usb.py", "tools/airpods_uarp.py",
+             "tools/dongle_protocol.py", "docs/CLI.md", "docs/USB-CONTROL.md", "LICENSE", "LICENSE.Apache-2.0",
+             "docs/CONTROL-EXTENSIONS.md", "docs/HOST-VOLUME.md", "docs/VOLUME-EVIDENCE.md",
+             "docs/AUDIO-CONTINUITY.md", "protocol/dongle-protocol.json", "docs/releases/0.1.66.md",
+             "docs/releases/0.1.65.md", "docs/GAME-TRANSITION.md", "docs/SETTINGS-PARITY.md",
+             "docs/archive/2026-12-10-low-latency-continuity.md", "docs/archive/2026-12-10-game-recovery.md",
+             "docs/archive/2026-10-usb-audio.md", "aac-eld-apple.md")
 SDK_NOTICES = ("LICENSE.TXT", "src/rp2_common/cmsis/stub/CMSIS/LICENSE.txt", "src/rp2_common/pico_printf/LICENSE",
                "src/rp2_common/pico_btstack/LICENSE.RP", "lib/btstack/LICENSE", "lib/tinyusb/LICENSE",
                "lib/cyw43-driver/LICENSE", "lib/cyw43-driver/LICENSE.RP")
@@ -125,6 +130,14 @@ def notices(root, sdk):
     return "Third-party notices; original terms are retained below. Source and dependency revisions are in SOURCES.json.\n\n" + "\n\n".join(f"===== {name} =====\n{text}" for name, text in sections)
 
 
+def write_cli(root, destination, commit):
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name in CLI_FILES:
+            archive.writestr(zipfile.ZipInfo("airpods-cli/" + name), (root / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+        archive.writestr(zipfile.ZipInfo("airpods-cli/README.md"), "# AirPods command line\n\nRequires Python 3.10+. From this directory run `python tools/airpods.py help`. AirPods firmware installation also needs pyserial. See docs/CLI.md.\n")
+        archive.writestr(zipfile.ZipInfo("airpods-cli/COMMIT.txt"), commit + "\n")
+
+
 def package(root, build, sdk):
     require(not git(root, "status", "--porcelain", "--untracked-files=all"), "Package only a clean committed checkout")
     commit, release_version = git(root, "rev-parse", "HEAD"), version(root)
@@ -150,11 +163,7 @@ def package(root, build, sdk):
     (output / "THIRD-PARTY-NOTICES.txt").write_text(notices(root, sdk), encoding="utf-8")
     with (output / "source.tar.gz").open("wb") as archive:
         subprocess.run(["git", "-C", str(root), "archive", "--format=tar.gz", "--prefix=airpods-dongle/", commit], stdout=archive, check=True)
-    with zipfile.ZipFile(output / "airpods-cli.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name in CLI_FILES:
-            archive.writestr(zipfile.ZipInfo("airpods-cli/" + name), (root / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-        archive.writestr(zipfile.ZipInfo("airpods-cli/README.md"), "# AirPods command line\n\nRequires Python 3.10+. From this directory run `python tools/airpods.py help`. AirPods firmware installation also needs pyserial. See docs/CLI.md.\n")
-        archive.writestr(zipfile.ZipInfo("airpods-cli/COMMIT.txt"), commit + "\n")
+    write_cli(root, output / "airpods-cli.zip", commit)
     frozen = json.loads((root / "src/radio0076/frozen.json").read_text())
     require(all(digest(root / "src/radio0076" / name) == value for name, value in frozen.items()), "Frozen radio inputs changed")
     receipt = dict(commit=commit, version=release_version, configuration=configuration,
@@ -338,21 +347,29 @@ def self_test():
         archived = subprocess.check_output(["git", "-C", str(source), "archive", "HEAD"])
         with tarfile.open(fileobj=io.BytesIO(archived)) as archive:
             assert set(archive.getnames()) == {"tracked.c", ".gitignore"}
-        with zipfile.ZipFile(root / "cli.zip", "w") as archive:
-            for name in CLI_FILES:
-                if name.endswith(".py"):
-                    archive.write(ROOT / name, "airpods-cli/" + name)
+        write_cli(ROOT, root / "cli.zip", "test")
         with zipfile.ZipFile(root / "cli.zip") as archive:
             archive.extractall(root / "extracted")
-        cli = str(root / "extracted/airpods-cli/tools/airpods.py")
+        extracted = (root / "extracted/airpods-cli").resolve()
+        for doc in extracted.rglob("*.md"):
+            for link in re.findall(r"\]\(([^ )]+)", doc.read_text(encoding="utf-8")):
+                path = link.split("#", 1)[0]
+                if not path or ":" in path:
+                    continue
+                target = (doc.parent / path).resolve()
+                require(target.is_relative_to(extracted) and target.is_file(),
+                        f"Missing packaged link in {doc.name}: {link}")
+        cli = str(extracted / "tools/airpods.py")
         help_text = subprocess.check_output([sys.executable, cli, "help"], text=True)
         require("settings" in help_text, "Packaged CLI help failed")
         for setting in ("en352-protection", "gain-swipe", "loud-sound-reduction", "game-mode", "eq-low", "hearing-aid", "accommodations-preset", "transparency-tone"):
             require(setting in help_text, f"Packaged CLI is missing {setting}")
-        for command in ("pair", "connect", "disconnect", "reconnect-policy", "battery"):
+        for command in ("pair", "connect", "disconnect", "reconnect-policy", "battery", "motion-status", "mic-timing", "collect-mtic"):
             require(command in help_text, f"Packaged CLI is missing {command}")
             command_help = subprocess.check_output([sys.executable, cli, "help", command], text=True)
             require(f" {command}" in command_help, f"Packaged CLI help failed for {command}")
+            if command == "collect-mtic":
+                require("--finish" in command_help and "consume" in command_help, "Missing MTIC completion warning")
     print("Firmware packaging checks passed")
 
 

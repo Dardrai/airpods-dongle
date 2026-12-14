@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
 import airpods_att as att
+import airpods_hearing as hearing
 from audio_diagnostics import RequestRejected, Unsupported
 
 
@@ -104,11 +105,46 @@ class AirPodsAttTests(unittest.TestCase):
             fields = ('private name', 'A3064', 'Apple', 'private serial', '8B41', 'internal',
                       '', 'updater', 'private left', 'private right', '9442752')
             dongle.metadata = dongle.metadata[:19] + b'\0'.join(field.encode() for field in fields) + b'\0'
-            self.assertEqual(('A3064', '8B41', '9442752'), client.pro3_firmware_fields())
+            self.assertEqual(('A3064', '8B41', '9442752'), client.firmware_fields())
             self.assertEqual([(3, b'\x01')], dongle.requests)
             dongle.metadata = dongle.metadata.replace(b'A3064', b'A3048')
-            with self.assertRaisesRegex(Unsupported, 'AirPods Pro 3'):
-                client.pro3_firmware_fields()
+            self.assertEqual(('A3048', '8B41', '9442752'), client.firmware_fields())
+
+    def test_saved_records_are_read_only_and_model_specific(self):
+        for model in ('A3047', 'A2931', 'A3064', 'A3056', 'A3057'):
+            with self.subTest(model=model), connected() as (dongle, client):
+                dongle.metadata = dongle.metadata.replace(b'A3063', model.encode()).replace(b'9A1', b'9B47')
+                dongle.pages = [bytes([9, 21])+declaration(uuid=hearing.SAVED_RESULTS)]
+                data = bytearray(71)
+                struct.pack_into('<BQQII', data, 0, 8, 100, 0, 1 << 14, 0)
+                data[27:33] = bytes([1, 2, 3, 4, 5, 6])
+                dongle.value = bytes(data)
+                result = hearing.saved_diagnostics(client, lambda: dict(primary=2, generation=15, control_session=4))
+                self.assertFalse(result['right']['completed'])
+                self.assertNotIn('anc_raw', result['right'])
+                self.assertNotIn('component_flags', result['right'])
+                left = result['left']
+                if model in hearing.AIRPODS_4_ANC:
+                    self.assertEqual(left['anc_raw'], [1, 3, 5])
+                    self.assertNotIn('component_flags', left)
+                else:
+                    self.assertTrue(left['component_flags']['inner_mic'])
+                    self.assertNotIn('anc_raw', left)
+                self.assertFalse(dongle.writes)
+                self.assertNotIn(2, [op for op, _ in dongle.requests])
+
+    def test_saved_results_reject_unknown_firmware_bad_records_and_role_changes(self):
+        for model, build, size, next_gen, reason in (
+                ('A3063', '9A1', 71, 1, '9B47'), ('A3053', '9B47', 71, 1, 'layout'),
+                ('A3064', '9B47', 70, 1, 'record'), ('A3048', '9B47', 71, 2, 'changed')):
+            with self.subTest(model=model), connected() as (dongle, client):
+                dongle.metadata = dongle.metadata.replace(b'A3063', model.encode()).replace(b'9A1', build.encode())
+                dongle.pages = [bytes([9, 21])+declaration(uuid=hearing.SAVED_RESULTS)]
+                dongle.value = bytes([8])+bytes(size-1)
+                generations = iter((1, next_gen))
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    hearing.saved_diagnostics(client, lambda: dict(primary=1, generation=next(generations), control_session=4))
+                self.assertFalse(dongle.writes)
 
     def test_case_build_decodes_independent_case_reports(self):
         prefix = '040004002300034c0002320c00010000'

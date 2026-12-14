@@ -92,6 +92,10 @@ www.iis.fraunhofer.de/amm
 amm-info@iis.fraunhofer.de
 ----------------------------------------------------------------------------- */
 
+/* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for
+   Android. AirPods Dongle, 2026-12-14: preserve faint channels in sparse
+   stereo AAC-ELD. */
+
 /**************************** AAC encoder library ******************************
 
    Author(s):   M.Werner
@@ -337,6 +341,13 @@ AAC_ENCODER_ERROR FDKaacEnc_psyMainInit(
       bitRate / channelsEff, sampleRate, bandwidth, LONG_WINDOW,
       hPsy->granuleLength, useIS, useMS, &(hPsy->psyConf[0]), filterBank);
   if (ErrorStatus != AAC_ENC_OK) return ErrorStatus;
+#if defined(FDK_AIRPODS_PROFILE) && defined(FDK_DONGLE_PCM32)
+  // The dongle reserves one alignment byte per 10 ms when adapting CBR
+  // under a 256 kb/s wire ceiling. Re-evaluate on every live rate change.
+  hPsy->psyConf[0].sparseStereo =
+      filterBank == FB_ELD && channelsEff == 2 && sampleRate == 48000 &&
+      granuleLength == 480 && (bitRate == 255200 || bitRate == 256000);
+#endif
 
   ErrorStatus = FDKaacEnc_InitTnsConfiguration(
       (bitRate * tnsChannels) / channelsEff, sampleRate, tnsChannels,
@@ -394,6 +405,34 @@ AAC_ENCODER_ERROR FDKaacEnc_psyMainInit(
 
   return ErrorStatus;
 }
+
+#if defined(FDK_AIRPODS_PROFILE) && defined(FDK_DONGLE_PCM32)
+/* LibrePods Pixel229 stereo allocation. A common scale can round all linear
+   masking thresholds to zero in just one channel. Spend extra bits only on
+   a surviving narrow spectrum with a strong, narrow partner. Log energies
+   are log2(energy)/64. Keep the usual floor for silence and broadband input. */
+static bool preserveQuietBands(const PSY_DATA *channel,
+                               const PSY_DATA *partner) {
+  const INT bands = channel->sfbActive;
+  if (bands != partner->sfbActive) return false;
+  FIXP_DBL peak = FL2FXCONST_DBL(-1.0f);
+  INT loudBands = 0;
+  for (INT i = 0; i < bands; ++i) {
+    if (channel->sfbThreshold.Long[i]) return false;
+    peak = fixMax(peak, channel->sfbEnergyLdData.Long[i]);
+    loudBands += partner->sfbEnergyLdData.Long[i] > FL2FXCONST_DBL(-24.0f / 64);
+  }
+  if (!loudBands || 2 * loudBands >= bands || peak <= FL2FXCONST_DBL(-45.0f / 64))
+    return false;
+
+  // Count quiet bands within about 30 dB of the peak.
+  const FIXP_DBL cutoff = peak - FL2FXCONST_DBL(10.0f / 64);
+  INT quietBands = 0;
+  for (INT i = 0; i < bands; ++i)
+    quietBands += channel->sfbEnergyLdData.Long[i] > cutoff;
+  return 2 * quietBands < bands;
+}
+#endif
 
 /*****************************************************************************
 
@@ -1117,14 +1156,18 @@ AAC_ENCODER_ERROR FDKaacEnc_psyMain(INT channels, PSY_ELEMENT *psyElement,
       /* sfbEnergyMSLdData ist already calculated in FDKaacEnc_CalcBandNrgMSOpt;
        * only in long case */
 
-      /* calc sfbThrld and set Values smaller 2^-31 to 2^-33*/
       LdDataVector(psyData[ch]->sfbThreshold.Long,
                    psyOutChannel[ch]->sfbThresholdLdData,
                    psyData[ch]->sfbActive);
+      FIXP_DBL floorLd = FL2FXCONST_DBL(-33.0f / 64);
+#if defined(FDK_AIRPODS_PROFILE) && defined(FDK_DONGLE_PCM32)
+      if (channels == 2 && hPsyConfLong->sparseStereo &&
+          preserveQuietBands(psyData[ch], psyData[1 - ch]))
+        floorLd = FL2FXCONST_DBL(-45.0f / 64);
+#endif
       for (i = 0; i < psyData[ch]->sfbActive; i++) {
         psyOutChannel[ch]->sfbThresholdLdData[i] =
-            fixMax(psyOutChannel[ch]->sfbThresholdLdData[i],
-                   FL2FXCONST_DBL(-0.515625f));
+            fixMax(psyOutChannel[ch]->sfbThresholdLdData[i], floorLd);
       }
     }
   }

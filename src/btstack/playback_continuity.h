@@ -7,7 +7,7 @@
 typedef struct {
     uint32_t last_us, deficit_us, over_budget_since_us;
     uint32_t generation, session; // Source epoch and control connection that own this clock.
-    bool armed, over_budget;
+    bool armed, over_budget, unrepaid;
 } playback_continuity_t;
 
 static inline void playback_continuity_reset(playback_continuity_t *state) {
@@ -18,6 +18,7 @@ static inline void playback_continuity_reset(playback_continuity_t *state) {
 // Extra packets repay the deficit; timely steady playback cannot repay lost time.
 static inline bool playback_continuity_sent_guarded(playback_continuity_t *state,
     uint32_t now_us, uint32_t packet_us, uint32_t reserve_us, uint32_t catchup_us) {
+    state->unrepaid = false;
     if (!state->armed) {
         state->armed = true;
         state->last_us = now_us;
@@ -42,7 +43,8 @@ static inline bool playback_continuity_sent_guarded(playback_continuity_t *state
     if (over_us < catchup_us) return false;
     // Only a sender already repaying lost time gets one packet interval
     // past the original deadline. Never move the deadline on each send.
-    return !catchup_us || state->deficit_us >= previous_us || over_us - catchup_us >= packet_us;
+    state->unrepaid = !catchup_us || state->deficit_us >= previous_us || over_us - catchup_us >= packet_us;
+    return state->unrepaid;
 }
 
 static inline bool playback_continuity_sent(playback_continuity_t *state,

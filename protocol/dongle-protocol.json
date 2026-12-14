@@ -208,7 +208,12 @@
     {"name": "airpods_update_transport", "value": 26, "clients": ["usb"]},
     {"name": "restart_audio", "value": 27, "request_size": 6, "clients": ["usb"]},
     {"name": "read_battery_state", "value": 28, "request_size": 1},
-    {"name": "game_buffer", "value": 29, "request_size": [1, 2], "clients": ["usb"]}
+    {"name": "game_buffer", "value": 29, "request_size": [1, 2], "clients": ["usb"]},
+    {"name": "motion_status", "value": 30, "request_size": 1, "clients": ["usb"]},
+    {"name": "mtic_read", "value": 31, "request_size": [6, 10, 13], "clients": ["usb"]},
+    {"name": "mic_timing", "value": 32, "request_size": 1, "clients": ["usb"]},
+    {"name": "charge_to_full", "value": 33, "request_size": 40, "clients": ["usb"]},
+    {"name": "primary_status", "value": 34, "request_size": 1, "clients": ["usb"]}
   ],
   "settings_snapshot_selectors": [{"name": "legacy", "request": [2]}, {"name": "extended", "request": [2, 1], "selector": 1}],
   "reconnect_policies": [{"name": "manual", "value": 0}, {"name": "automatic", "value": 1}],
@@ -221,7 +226,8 @@
     {"name": "ear_state", "value": 5},
     {"name": "settings_snapshot", "value": 6, "age_revision_envelope": false},
     {"name": "equalizer", "value": 7},
-    {"name": "case_information", "value": 8}
+    {"name": "case_information", "value": 8},
+    {"name": "hearing_support", "value": 9}
   ],
   "settings_snapshot": {
     "version": 1,
@@ -330,7 +336,8 @@
     "controls": [
       {"name": "receive_buffer", "value": 11, "comment": "AirPods receive buffer target in milliseconds; 15 or 60 for Game Mode and 150 for normal playback"},
       {"name": "hearing_aid", "value": 44},
-      {"name": "hearing_assistance_gate", "value": 51}
+      {"name": "hearing_assistance_gate", "value": 51},
+      {"name": "hearing_support", "value": 61}
     ],
     "battery": {
       "count_offset": 6,
@@ -654,6 +661,114 @@
       "groups": [
         {"name": "target", "values": [
           {"name": "ms_15", "value": 15}, {"name": "ms_30", "value": 30}, {"name": "ms_60", "value": 60}]}
+      ]
+    },
+    {
+      "name": "primary_status",
+      "comment": "Feature 34 identifies the current primary without the motion interface. Zero means unknown. Generation changes at role boundaries even if the same bud returns.",
+      "version": 1,
+      "size": 12,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "primary", "offset": 1, "size": 1},
+        {"name": "reserved", "offset": 2, "size": 2},
+        {"name": "generation", "offset": 4, "size": 4},
+        {"name": "control_session", "offset": 8, "size": 4}
+      ]
+    },
+    {
+      "name": "motion_status",
+      "comment": "Feature 30 returns a read-only snapshot. Counters wrap per boot. Advertised is the raw AACP 0x55 value, not measured Hz. Published counts poses accepted into the USB mailbox.",
+      "version": 1,
+      "size": 32,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "primary", "offset": 1, "size": 1},
+        {"name": "service", "offset": 2, "size": 1},
+        {"name": "stage", "offset": 3, "size": 1},
+        {"name": "applied_hz", "offset": 4, "size": 1},
+        {"name": "advertised_valid", "offset": 5, "size": 1},
+        {"name": "advertised", "offset": 6, "size": 1},
+        {"name": "reserved", "offset": 7, "size": 1},
+        {"name": "generation", "offset": 8, "size": 4},
+        {"name": "envelopes", "offset": 12, "size": 4},
+        {"name": "accepted", "offset": 16, "size": 4},
+        {"name": "published", "offset": 20, "size": 4},
+        {"name": "withheld_no_role", "offset": 24, "size": 4},
+        {"name": "control_session", "offset": 28, "size": 4}
+      ]
+    },
+    {
+      "name": "mic_timing",
+      "comment": "Feature 32, read only. Current or last 0x58 session, cleared on control retirement. Owner 0 none, 1 USB, 2 call. Millisecond intervals, unsigned 32-bit unit steps, 180 tick reference. First event packet numbers are one-based, slots zero-based. See docs/USB-CONTROL.md.",
+      "version": 1,
+      "size": 144,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "running", "offset": 1, "size": 1},
+        {"name": "owner", "offset": 2, "size": 1},
+        {"name": "reserved", "offset": 3, "size": 1},
+        {"name": "control_session", "offset": 4, "size": 4},
+        {"name": "mic_session", "offset": 8, "size": 4},
+        {"name": "elapsed_ms", "offset": 12, "size": 4},
+        {"name": "packets", "offset": 16, "size": 4},
+        {"name": "units", "offset": 20, "size": 4},
+        {"name": "malformed", "offset": 24, "size": 4},
+        {"name": "irregular_batches", "offset": 28, "size": 4},
+        {"name": "role_changes", "offset": 32, "size": 4},
+        {"name": "packet_pairs", "offset": 36, "size": 4},
+        {"name": "arrival_last_ms", "offset": 40, "size": 4},
+        {"name": "arrival_max_ms", "offset": 44, "size": 4},
+        {"name": "header_last_ms", "offset": 48, "size": 4},
+        {"name": "header_max_ms", "offset": 52, "size": 4},
+        {"name": "header_repeats", "offset": 56, "size": 4},
+        {"name": "header_backwards", "offset": 60, "size": 4},
+        {"name": "max_spacing_difference_ms", "offset": 64, "size": 4},
+        {"name": "within_uneven", "offset": 68, "size": 4},
+        {"name": "across_uneven", "offset": 72, "size": 4},
+        {"name": "repeated_units", "offset": 76, "size": 4},
+        {"name": "backward_units", "offset": 80, "size": 4},
+        {"name": "within_max_ticks", "offset": 84, "size": 4},
+        {"name": "across_max_ticks", "offset": 88, "size": 4},
+        {"name": "submit_rejected", "offset": 92, "size": 4},
+        {"name": "decoded", "offset": 96, "size": 4},
+        {"name": "published", "offset": 100, "size": 4},
+        {"name": "usb_zero_frames", "offset": 104, "size": 4},
+        {"name": "first_uneven_packet", "offset": 108, "size": 4},
+        {"name": "first_uneven_slot", "offset": 112, "size": 4},
+        {"name": "first_uneven_ticks", "offset": 116, "size": 4},
+        {"name": "first_uneven_arrival_ms", "offset": 120, "size": 4},
+        {"name": "first_uneven_header_ms", "offset": 124, "size": 4},
+        {"name": "first_reject_packet", "offset": 128, "size": 4},
+        {"name": "first_reject_elapsed_ms", "offset": 132, "size": 4},
+        {"name": "first_reject_arrival_ms", "offset": 136, "size": 4},
+        {"name": "first_reject_header_ms", "offset": 140, "size": 4}
+      ]
+    },
+    {
+      "name": "mtic_status",
+      "comment": "Feature 31 polls one direct primary MTIC asset on a short USB-only idle-audio lease. Version and announcement bytes are big-endian UARP bodies. Finish only after validating the collected asset.",
+      "version": 1,
+      "size": 55,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "state", "offset": 1, "size": 1},
+        {"name": "protocol", "offset": 2, "size": 1},
+        {"name": "reserved", "offset": 3, "size": 1},
+        {"name": "model", "offset": 4, "size": 5},
+        {"name": "active_version", "offset": 9, "size": 16},
+        {"name": "announcement", "offset": 25, "size": 30}
+      ],
+      "groups": [
+        {"name": "operation", "values": [
+          {"name": "open", "value": 1}, {"name": "poll", "value": 2}, {"name": "read", "value": 3},
+          {"name": "finish", "value": 4}, {"name": "close", "value": 5}]},
+        {"name": "state", "values": [
+          {"name": "waiting", "value": 0}, {"name": "ready", "value": 1}, {"name": "done", "value": 2}]}
+      ],
+      "constants": [
+        {"name": "max_bytes", "value": 131072}, {"name": "max_parts", "value": 64},
+        {"name": "max_chunk", "value": 448}, {"name": "session_ms", "value": 120000}
       ]
     },
     {

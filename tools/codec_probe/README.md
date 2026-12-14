@@ -108,6 +108,21 @@ memory probe and production firmware; it is not an audible codec quality claim.
 The focused native frontend test also widens every possible S16 value through
 the actual FDK function, checking exact multiplication and planar stride guards.
 
+The same host test decodes sparse stereo after a live drop to 128 kb/s and
+return to 255.2 or 256 kb/s CBR. A 256 kb/s peer that permits variable rates
+leaves 255.2 kb/s for local CBR after reserving one alignment byte per frame.
+At both budgets the profiled 48 kHz, 480-sample Q31 encoder uses the
+[LibrePods stereo rule](https://github.com/Ripthulhu/librepods/blob/36bd93db73230db9a80fe48bd24f0927693e5b34/android/app/src/main/cpp/eld/owned_fdk_stereo.inc)
+when every linear masking threshold in one channel rounds to zero. That
+channel can use a 2⁻⁴⁵ floor if it retains measurable energy and both spectra
+are sparse. Silence, broadband input and lower adaptive budgets keep 2⁻³³.
+
+Each budget covers both channel orders, three quiet tones at −90 to −110
+dBFS opposite a strong 1,370 Hz tone, a same-frequency pair and two broadband
+controls. See `sparse_stereo` in the adaptive test’s `result.json` for waveform
+signal-to-error ratios, coherent gain and residual power between pulses.
+These measurements cover digital codec output only.
+
 Stack markers start 128 bytes below the helper's stack pointer. Tested decoder
 and stereo encoder depths are 7,420 and 7,332 bytes below the marker. The artificial
 LHDC-to-ELD callback reaches 11,244 bytes; production splits decoding and encoding

@@ -2,15 +2,24 @@
 
 Layouts and mode plans mirror LibrePods core HearingModes, Accommodations and ATT types.
 """
+import hashlib
 import math
+import os
+import zlib
 import struct
 import time
 import uuid
 
-from airpods_att import AttSettings, Unconfirmed
+from airpods_att import AttSettings, Unconfirmed, PRO3_MODELS
+from airpods_catalog import public_build
+from airpods_export import save_new
+from dongle_protocol import CACHED_REPORTS
 from audio_diagnostics import Unsupported, RequestRejected
 
 
+SAVED_RESULTS = uuid.UUID('a4120002-95c5-4d6f-9098-0f0b41457e0a')
+AIRPODS_4_ANC = {'A3055', 'A3056', 'A3057'}
+COMPONENTS = ('thd', 'frequency', 'speaker', 'rear_vent', 'front_vent', 'bottom_mic', 'top_mic', 'inner_mic')
 FITTING = uuid.UUID('a4120005-95c5-4d6f-9098-0f0b41457e0a')
 TRANSPARENCY = uuid.UUID('d5621cc1-f7ab-45db-9403-9eaf744d5390')
 HEARING_MODELS = {'A2931', 'A2699', 'A2698', 'A3047', 'A3048', 'A3049', 'A3063', 'A3064', 'A3065'}
@@ -121,8 +130,18 @@ def patch_record(data, field, value, hearing=False):
             patch(9, amplitude - balance / 2)
             patch(21, amplitude + balance / 2)
         else:
-            patch(9, max(-1, min(2, amplitude - min(balance, 0))))
-            patch(21, max(-1, min(2, amplitude + max(balance, 0))))
+            # The quieter ear sets the base. Clipping the other ear would
+            # change the balance and confirm a setting the user didn't ask for.
+            # Compare at the precision the buds use, including decimal limits
+            # such as a stored float32 0.1 plus a requested balance of 1.9.
+            peak, = struct.unpack('<f', struct.pack('<f', amplitude + abs(balance)))
+            if peak > 2:
+                if field == 'balance':
+                    room = 2 - amplitude
+                    raise RuntimeError(f'At amplification {amplitude:g}, balance must be between {-room:g} and {room:g}')
+                raise RuntimeError(f'At balance {balance:g}, amplification must be between -1 and {2 - abs(balance):g}')
+            patch(9, amplitude - min(balance, 0))
+            patch(21, amplitude + max(balance, 0))
     else:
         index = {'tone': 10, 'conversation-boost': 11, 'noise-reduction': 12, 'own-voice': 25}[field]
         if index >= len(values):
@@ -423,3 +442,112 @@ STOCK_CURVES = tuple(bytes.fromhex(value) for value in (
     "17d9af4114aeba4191edd2410ad70b4210d82f425e3a6542c10a8b42c10a8b4217d9af4114aeba4191edd2410ad70b4210d82f425e3a6542c10a8b42c10a8b4217d9af4114aeba4191edd2410ad70b4210d82f425e3a6542c10a8b42c10a8b4217d9af4114aeba4191edd2410ad70b4210d82f425e3a6542c10a8b42c10a8b42",
     "10d825424ee22a421f8535425c8f4f42c9766742b8de8742b21d9442b21d944210d825424ee22a421f8535425c8f4f42c9766742b8de8742b21d9442b21d944210d825424ee22a421f8535425c8f4f42c9766742b8de8742b21d9442b21d944210d825424ee22a421f8535425c8f4f42c9766742b8de8742b21d9442b21d9442",
 ))
+
+
+def _source(snapshot):
+    status = snapshot()
+    if status['primary'] not in (1, 2) or not status['control_session']:
+        raise RuntimeError('Waiting for primary earbud identification')
+    return status['control_session'], status['generation'], status['primary']
+
+
+def saved_diagnostics(att, snapshot):
+    """Read the stored A4120002 record, with the same model gates as LibrePods."""
+
+    with att.workflow():
+        before = _source(snapshot)
+        fields = att.model_fields()
+        model = fields[1]
+        if model not in HEARING_MODELS | AIRPODS_4_ANC:
+            raise Unsupported('No saved diagnostic layout for this model')
+        if model in PRO3_MODELS and public_build(fields[4], fields[10]) != '9B47':
+            raise Unsupported('Saved Pro 3 results require firmware 9B47')
+        data = att.read(att.discover(SAVED_RESULTS))
+        if before != _source(snapshot) or fields != att.model_fields():
+            raise RuntimeError('AirPods or active bud changed during the diagnostic read')
+        if len(data) != 71 or data[0] != 8:
+            raise RuntimeError('Unsupported saved diagnostic record')
+
+    def ear(index):
+        timestamp, = struct.unpack_from('<Q', data, 1 + index * 8)
+        result, = struct.unpack_from('<I', data, 17 + index * 4)
+        measurement = (result >> 3) & 7
+        complete = timestamp != 0 and measurement <= 1
+        reading = dict(timestamp_raw=timestamp, completed=complete, general_status=result & 7,
+                       measurement_status=measurement, result_raw=result)
+        if complete and model in AIRPODS_4_ANC:
+            reading['anc_raw'] = [data[i + index] for i in (27, 29, 31)]
+        elif complete:
+            reading['component_flags'] = {name: bool(result & (1 << bit))
+                                          for bit, name in enumerate(COMPONENTS, 7)}
+        return reading
+
+    return dict(model=model, left=ear(0), right=ear(1))
+
+
+def _backup_record(att, snapshot, read_gain):
+    """LibrePods HearingBackup v1 and HearingBackupStore CRC. No writes or profile synthesis."""
+    def capture():
+        records = [att.cached(slot) for slot in (2, 3, 4)]
+        if any(record is None for record in records):
+            raise RuntimeError('Wait for the current hearing and media settings to arrive')
+        active, shared, _, _ = modes(records)
+        if records[0][2][7] != 1 or (active and not shared):
+            raise RuntimeError('An enrolled, consistent hearing profile is required')
+        support = att.cached(CACHED_REPORTS['hearing_support'])
+        if support is not None:
+            raw = support[2]
+            if not 8 <= len(raw) <= 11 or raw[:7] != bytes.fromhex('0400040009003d'):
+                raise RuntimeError('Invalid hearing support report')
+        gain = read_gain()
+        if gain is not None and gain[2] not in (1, 2):
+            raise RuntimeError('Invalid gain-swipe report')
+        reports = b''.join(record[2] for record in records)
+        reports += bytes((gain[2] if gain else 0, int(support is not None)))
+        reports += support[2][7:].ljust(4, b'\0') if support else bytes(4)
+        revisions = tuple(record[1] if record else None for record in (*records, support, gain))
+        return reports, revisions
+
+    with att.workflow():
+        before = _source(snapshot)
+        fields = att.model_fields()
+        if fields[1] not in PRO3_MODELS or public_build(fields[4], fields[10]) != '9B47':
+            raise Unsupported('Hearing backups require AirPods Pro 3 running 9B47')
+        identifiers = [att.peer.hex(':').upper(), fields[3], fields[8], fields[9]]
+        if fields[8] == fields[9] or any(not part.strip() or '|' in part for part in identifiers):
+            raise RuntimeError('Wait for complete and distinct earbud identifiers')
+        key = hashlib.sha256('|'.join(identifiers).encode('utf-8')).digest()
+        reports, revisions = capture()
+        fit, transparency = att.discover(FITTING), att.discover(TRANSPARENCY)
+        fitting, custom = att.read(fit), att.read(transparency)
+        values = validate_record(fitting, True)
+        validate_record(custom)
+        if fitting[1] != 2 or values[11] != values[23] or len(custom) != 104:
+            raise RuntimeError('Unsupported profile or inconsistent Conversation Boost settings')
+        if (fitting != att.read(fit) or custom != att.read(transparency) or
+                (reports, revisions) != capture() or fields != att.model_fields() or before != _source(snapshot)):
+            raise RuntimeError('The pair, active bud or hearing settings changed during backup')
+        payload = b'\x01' + key + fitting + custom + reports
+        return payload + struct.pack('>I', zlib.crc32(payload))
+
+
+def hearing_backup(att, snapshot, read_gain, path, *, compare=False):
+    """Export a new file or compare the live profile without displaying personal values."""
+    if not compare and os.path.lexists(path):
+        raise RuntimeError('Choose a new file. Existing backups are never overwritten.')
+    if compare:
+        with open(path, 'rb') as source:
+            saved = source.read(414)
+        if (len(saved) != 413 or saved[0] != 1 or
+                saved[-4:] != struct.pack('>I', zlib.crc32(saved[:-4]))):
+            raise RuntimeError('Invalid hearing backup format or checksum')
+    live = _backup_record(att, snapshot, read_gain)
+    if compare:
+        if live[1:33] != saved[1:33]:
+            raise RuntimeError('Backup belongs to a different AirPods pair')
+        # The buds can return either accepted fitting payload length for identical data.
+        if saved[35] not in (0x60, 0x64):
+            raise RuntimeError('Invalid fitting header in backup')
+        return saved[:35] == live[:35] and saved[36:-4] == live[36:-4]
+    save_new(path, live)
+    return True

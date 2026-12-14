@@ -5,9 +5,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "playback_pcm.h"
+#include "accessory_automation.h"
 
 #define PLAYBACK_DUCK_UNITY (INT32_C(1) << 30)
 #define PLAYBACK_DUCK_ATTENUATED (PLAYBACK_DUCK_UNITY / 4)
+#define PLAYBACK_DUCK_SECOND (PLAYBACK_DUCK_ATTENUATED * 3 / 5)
 
 typedef struct {
     int32_t gain, target, step;
@@ -18,8 +20,9 @@ static inline void playback_duck_reset(playback_duck_t *s) {
     *s = (playback_duck_t){.gain=PLAYBACK_DUCK_UNITY, .target=PLAYBACK_DUCK_UNITY};
 }
 
-static inline void playback_duck_target(playback_duck_t *s, bool duck, uint32_t rate) {
-    int32_t target = duck ? PLAYBACK_DUCK_ATTENUATED : PLAYBACK_DUCK_UNITY;
+static inline void playback_duck_target(playback_duck_t *s, uint8_t duck, uint32_t rate) {
+    int32_t target = duck == ACCESSORY_DUCK_SECOND ? PLAYBACK_DUCK_SECOND :
+                     duck == ACCESSORY_DUCK_FIRST ? PLAYBACK_DUCK_ATTENUATED : PLAYBACK_DUCK_UNITY;
     if (target == s->target && (!s->remaining || rate == s->rate)) return;
     uint32_t duration = (uint32_t)((uint64_t)rate * (target < s->gain ? 150u : 500u) / 1000u);
     if (!duration) duration = 1;
@@ -53,7 +56,7 @@ static inline int32_t playback_duck_sample(int32_t value, int32_t gain) {
 }
 
 static inline void playback_duck_q31(playback_duck_t *s, playback_q31_t *samples,
-                                      uint32_t frames, uint32_t rate, bool duck) {
+                                      uint32_t frames, uint32_t rate, uint8_t duck) {
     if (!samples || !frames || !rate) return;
     playback_duck_target(s, duck, rate);
     if (s->gain == PLAYBACK_DUCK_UNITY && !s->remaining) return;
@@ -65,7 +68,7 @@ static inline void playback_duck_q31(playback_duck_t *s, playback_q31_t *samples
 }
 
 static inline void playback_duck_s16(playback_duck_t *s, int16_t *samples,
-                                      uint32_t frames, uint32_t rate, bool duck) {
+                                      uint32_t frames, uint32_t rate, uint8_t duck) {
     if (!samples || !frames || !rate) return;
     playback_duck_target(s, duck, rate);
     if (s->gain == PLAYBACK_DUCK_UNITY && !s->remaining) return;

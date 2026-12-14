@@ -121,6 +121,13 @@ def main():
             decoded = run([executables["decoder"], path], log)
             cases.append({"mode": mode, "requested_ceiling": requested, "ceiling": ceiling,
                           "encode": encoded.strip(), "decode": decoded.strip()})
+    # A variable-capable peer requires a one-byte CBR alignment reserve.
+    # Exercise both budgets after a real adaptive drop to 128 kb/s and return.
+    stereo = {}
+    for rate in (255200, 256000):
+        path = output / f"stereo-{rate}.aus"
+        run([executables["encoder"], 0, rate, path, "stereo"], log)
+        stereo[rate] = run([executables["decoder"], path, "stereo"], log).splitlines()
     lc_cases = []
     for bitrate in (96000, 128000, 174000, 192000, 220000):
         encoded = run([executables["encoder"], "lc", bitrate], log)
@@ -144,6 +151,7 @@ def main():
               "sanitizers": sanitizer,
               "cases": cases, "history_reset_rejected": True,
               "cbr_only_wire_retune_rejected": True,
+              "sparse_stereo": stereo,
               "aac_lc_allocator_cases": lc_cases,
               "steady_encode_allocator_calls": 0,
               "allocator_scope": "malloc/calloc/realloc/free linker-wrapped in profiled static FDK; "
@@ -152,7 +160,8 @@ def main():
                                  "initialization/configuration/close remain outside guard",
               "scope": "host semantics only; ARM memory, board timing and radio delivery are separate checks"}
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"Real FDK live ELD transitions passed: {len(cases)} CBR/VBR cases; deliberate history reset rejected.")
+    print(f"Real FDK live ELD transitions passed: {len(cases)} CBR/VBR cases, "
+          f"{len(stereo)} sparse stereo budgets; deliberate history reset rejected.")
 
 
 if __name__ == "__main__":

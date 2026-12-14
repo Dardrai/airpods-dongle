@@ -98,7 +98,33 @@ static void block_sizes_and_mid_ramp_reversal(void) {
     assert(!memcmp(&whole,&split,sizeof(whole)));
 }
 
+static void second_stage_stereo_ramps(void) {
+    playback_duck_t wide,narrow;
+    playback_duck_reset(&wide); playback_duck_reset(&narrow);
+    const uint8_t stage[]={ACCESSORY_DUCK_FIRST,ACCESSORY_DUCK_SECOND,ACCESSORY_DUCK_FIRST,ACCESSORY_DUCK_OFF};
+    const int32_t target[]={PLAYBACK_DUCK_ATTENUATED,PLAYBACK_DUCK_SECOND,PLAYBACK_DUCK_ATTENUATED,PLAYBACK_DUCK_UNITY};
+    const int16_t output[]={5000,3000,5000,20000};
+    for (unsigned i=0;i<4;i++) {
+        unsigned frames=i<2 ? 7200 : 24000;
+        while(frames--) {
+            int32_t q[]={1000000000,-1000000000};
+            int16_t s[]={20000,-20000};
+            int32_t previous=wide.gain;
+            playback_duck_q31(&wide,q,1,48000,stage[i]);
+            playback_duck_s16(&narrow,s,1,48000,stage[i]);
+            assert(wide.gain==narrow.gain && wide.remaining==frames && narrow.remaining==frames);
+            assert(i<2 ? wide.gain<previous : wide.gain>previous);
+            assert(q[0]==-q[1] && s[0]==-s[1]);
+            if(!frames) {
+                assert(wide.gain==target[i] && s[0]==output[i]);
+                assert(abs(q[0]-output[i]*50000)<=1);
+            }
+        }
+    }
+}
+
 int main(void) {
+    second_stage_stereo_ramps();
     unity_is_bit_exact();
     check_ramps(48000);check_ramps(44100);check_ramps(8000);check_ramps(96000);
     attenuation_is_bounded_and_rounded();
