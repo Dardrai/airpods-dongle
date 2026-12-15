@@ -24,8 +24,12 @@ static uint32_t program_stamp;
 static bool standby_watch;
 static bool scan_observing=true;
 static bool cold_scan;
+static bool tick_in_routing;
 bool ble_scan_observing(void) {return scan_observing;}
-void ble_scan_cold_window(bool wanted) {cold_scan=wanted;}
+void ble_scan_cold_window(bool wanted) {
+    cold_scan=wanted;
+    if (tick_in_routing) {tick_in_routing=false; ++now;}
+}
 bool dongle_playback_auto_standby(const uint8_t peer[6]) {return peer && standby_watch;}
 uint32_t dongle_playback_return_signal(const uint8_t peer[6],uint32_t time) {
     assert(peer);
@@ -49,6 +53,7 @@ static bool decoder_reset_done = true, complete_on_submit = true;
 static uint32_t valid_frames, completed;
 static bool pcm_queue_full;
 static bool usb_capture_wanted;
+static uint32_t usb_capture_epoch;
 static bool usb_playback_wanted, usb_native_stream;
 static bool call_capture_wanted, pcm_irq, pcm_switch_owner;
 static unsigned pcm_available, pcm_reads, mic_request_changes;
@@ -150,6 +155,7 @@ uint8_t l2cap_send(uint16_t cid, uint8_t *data, uint16_t len) {
 }
 bool aacp_mic_dec_ready(void) { return decoder_ready; }
 bool usb_mic_requested(void) { return usb_capture_wanted; }
+uint32_t usb_mic_request_generation(void) { return usb_capture_epoch | (uint32_t)usb_capture_wanted; }
 #ifndef AACP_RPC_INTEGRATION_TEST
 bool dongle_rpc_transport_current(void) { return transport_current; }
 #endif
@@ -1590,6 +1596,52 @@ static void keys_report(uint8_t packet[48]) {
     packet[27]=4; packet[29]=16;
     for (unsigned i=0;i<16;++i) packet[31+i]=(uint8_t)(i+33);
 }
+static void test_lid_edges_survive_only_the_same_pair(void) {
+    fixture(); ready();
+    const uint16_t idle=DONGLE_CAPABILITY_CASE_LID_EVENTS;
+    const uint16_t open=idle|DONGLE_CAPABILITY_CASE_LID_OPEN;
+    const uint16_t closed=idle|DONGLE_CAPABILITY_CASE_LID_CLOSED;
+    uint8_t packet[48], other[6]={7,8,9,10,11,12};
+    uint64_t t=UINT32_MAX-10u;
+    keys_report(packet); audio(packet,aacp_cid,47);
+    assert(!aacp_pair_lid_status(peer,t));
+    model_report_for("A3063","9B47");
+    assert(aacp_pair_lid_status(peer,t)==idle);
+    aacp_disconnect();
+    aacp_pair_lid_observe(0x87,t);
+    assert(aacp_pair_lid_status(peer,t)==open && !aacp_pair_lid_status(other,t));
+    aacp_pair_lid_observe(7,t+1100);
+    aacp_pair_lid_observe(15,t+1000); // Delayed close cannot replace a newer opening.
+    assert(aacp_pair_lid_status(peer,t+1499)==open && aacp_pair_lid_status(peer,t+1500)==idle);
+    aacp_pair_lid_observe(0,t+1600); // Missed close, wrapped opening count.
+    assert(aacp_pair_lid_status(peer,t+1600)==(open|DONGLE_CAPABILITY_CASE_LID_OPEN_TOGGLE));
+    aacp_pair_lid_observe(0,t+1601);
+    assert(aacp_pair_lid_status(peer,t+1601)==(open|DONGLE_CAPABILITY_CASE_LID_OPEN_TOGGLE));
+    aacp_pair_lid_observe(1,t+1602); // A second distinct opening while the last pulse is high.
+    assert(aacp_pair_lid_status(peer,t+1602)==open);
+    ready(); audio(packet,aacp_cid,47);
+    assert(aacp_pair_lid_status(peer,t+1603)==open);
+    aacp_pair_lid_observe(8,t+1700);
+    aacp_pair_lid_observe(9,t+2100);
+    assert(aacp_pair_lid_status(peer,t+2100)==closed && aacp_pair_lid_status(peer,t+3200)==idle);
+    aacp_pair_lid_observe(1,t+3201);
+    aacp_pair_lid_observe(1,t+33201);
+    assert(aacp_pair_lid_status(peer,t+33201)==open);
+    packet[11]^=1; audio(packet,aacp_cid,47);
+    assert(aacp_pair_lid_status(peer,t+33201)==idle);
+    aacp_pair_lid_observe(9,t+33202);
+    audio(packet,aacp_cid,46);
+    assert(!aacp_pair_lid_status(peer,t+33203));
+    audio(packet,aacp_cid,47);
+    assert(aacp_pair_lid_status(peer,t+33203)==idle);
+    aacp_pair_lid_observe(2,t+33204);
+    model_report_for("A2084","6A326");
+    assert(!aacp_pair_lid_status(peer,t+33205));
+    model_report_for("A3064","9B47");
+    assert(aacp_pair_lid_status(peer,t+33205)==idle);
+    aacp_connect(other);
+    assert(!aacp_pair_lid_status(peer,t+33206) && !aacp_pair_lid_status(other,t+33206));
+}
 static void test_pair_keys_and_receive_buffer_policy(void) {
     fixture(); ready();
     uint8_t address[6], key[16], packet[48];
@@ -1755,6 +1807,12 @@ static void test_usb_duplex_native_cadence(void) {
         assert(pcm_available<4*480 && usb_playback_wanted && !phone_call_mic_requested());
     }
     assert(decoded==34*4 && usb_mic_frames==1000 && atomic_load(&mic_owner)==AACP_MIC_USB);
+    // Close and reopen the mic before the main loop consumes either request.
+    usb_capture_epoch+=4;
+    aacp_mic_pcm_reset();
+    audio(packet,aacp_cid,sizeof(packet)); // Late audio from the previous capture.
+    assert(tud_audio_tx_done_pre_load_cb(0,2,0x82,1));
+    for(unsigned i=0;i<64;++i)assert(!usb_host_pcm[i]);
     usb_capture_wanted=false;assert(aacp_mic_update_owner(false));drain();quiet_after_stop();
     assert(usb_playback_wanted && !aacp_mic_active() && playback_repairs==1);
     assert(!aacp_mic_call_read((int16_t[64]){0},64));
@@ -1778,6 +1836,8 @@ static void test_usb_duplex_headroom_scope(void) {
     audio(packet,aacp_cid,sizeof(packet));assert(aacp_mic_usb_receiving());
     atomic_store(&audio_authority,false);assert(!aacp_mic_usb_receiving());
     atomic_store(&audio_authority,true);
+    usb_capture_epoch+=4;
+    assert(!aacp_mic_usb_receiving());
     assert(aacp_mic_update_owner(true) && !aacp_mic_usb_receiving());
     usb_capture_wanted=false;
     assert(!aacp_mic_usb_receiving());
@@ -2072,6 +2132,36 @@ static void test_phone_takeover_after_media_keeps_release_evidence(void) {
     }
 }
 
+static void test_short_phone_sound_return_crosses_tick(void) {
+    const uint8_t phone[]={20,21,22,23,24,25};
+    for (unsigned replay=0;replay<2;++replay) {
+        fixture();ready();route_devices(true);
+        if (replay) now=1872344u;
+        else now=UINT32_MAX-100u-AUTO_IDLE_SETTLE_MS+5u;
+        route_source(phone,2);
+        if (replay) {
+            // Same phone twice, then the global release in the missed PC return.
+            now=1872431u;route_source(phone,2);
+            now=1875946u;
+        } else now+=100;
+        route_source(NULL,0);
+        assert(routing.remote==REMOTE_IDLE);
+        now+=AUTO_IDLE_SETTLE_MS;
+        program_stamp=now+1;
+        // The AACP poll samples its clock first. A tick inside admission must not
+        // turn a new return into a ten-second timeout, including across wrap.
+        const uint32_t poll_at=now;
+        tick_in_routing=true;
+        aacp_poll(); // CAN_SEND deferred past the outer channel timeout check.
+        assert(now==poll_at+1 && aacp_control_ready() && aacp_tx_count==1);
+        assert(routing.since==poll_at && routing.automatic_returns==1 && routing.pending && routing.queued);
+        drain();
+        assert(route_claims==1 && routing.stage==1);
+        route_owned(true);route_steps();
+        assert(!routing.pending && aacp_audio_owned() && handoff_completions==1);
+    }
+}
+
 static void test_pause_soon_after_same_phone_media_snapshot(void) {
     const uint8_t phone[]={20,21,22,23,24,25}, other[]={30,31,32,33,34,35};
     for (unsigned interrupt=0;interrupt<4;++interrupt) {
@@ -2089,6 +2179,20 @@ static void test_pause_soon_after_same_phone_media_snapshot(void) {
         else assert(!route_claims && !routing.pending && !aacp_audio_owned());
         if(interrupt==1 || interrupt==3)assert(foreign_call);
     }
+    // A second source event could be a newer phone stream. Ignore an ambiguous
+    // late NONE, then accept the next confirmed release from that phone.
+    standby_subscription_fixture();route_devices(true);route_source(phone,2);
+    pc_play_for(SOURCE_REPLY_MS);
+    now+=62;route_source(phone,2);
+    now+=83;route_source(phone,2);
+    now+=55;route_source(NULL,0);
+    pc_play_for(AUTO_IDLE_SETTLE_MS);
+    assert(!route_claims && routing.remote==REMOTE_ACTIVE && !routing.pending);
+    pc_play_for(SOURCE_REFRESH_MS);
+    assert(source_read.count==2 && source_read.awaiting);
+    now+=60;route_source(phone,0);
+    pc_play_for(AUTO_IDLE_SETTLE_MS);
+    assert(route_claims==1 && routing.automatic_returns==1);
 }
 
 static void test_cold_link_attaches_without_claiming_the_only_listed_phone(void) {
@@ -2736,6 +2840,7 @@ int main(void) {
 #endif
     test_case_information_is_current_and_read_only();
     test_phone_takeover_after_media_keeps_release_evidence();
+    test_short_phone_sound_return_crosses_tick();
     test_pause_soon_after_same_phone_media_snapshot();
     test_solicited_source_snapshot_and_topology();
     test_cold_bud_idle();
@@ -2802,6 +2907,7 @@ int main(void) {
     test_host_writes_recheck_owner_and_microphone();
     test_typed_setting_timeout_reset_and_retry();
     test_settings_invalid_replacement_and_stale_ear_events();
+    test_lid_edges_survive_only_the_same_pair();
     test_pair_keys_and_receive_buffer_policy();
     test_game_buffer_rechecks_route_before_send();
     puts("AACP startup, lifecycle and packet validation passed");

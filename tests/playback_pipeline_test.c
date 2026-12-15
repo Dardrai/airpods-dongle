@@ -498,6 +498,7 @@ static void compare_eld_waits(void) {
             late_packet.state = LATE_PACKET_ARMED;
             while (eld_packets < 20 && now < 300) step();
             assert(eld_packets == 20 && late_packet.previous_valid && !send_requested);
+            uint32_t pressure = bitrate_pressure;
             while (now < media_tracker.audio_timer.timeout) advance(1);
             assert(!playback_encoder_busy() && !media_tracker.codec_storage_count);
             if (after) {
@@ -515,6 +516,7 @@ static void compare_eld_waits(void) {
             gaps[after] = late_packet.submitted_us - late_packet.previous_us;
             assert(after ? (before_prepare < 10000u && after_ready == 40000u)
                          : (before_prepare >= 40000u && after_ready < 2000u));
+            assert(bitrate_pressure - pressure == after); // Only the wait for a send grant counts.
             assert(late_packet.encode_end_us - late_packet.encode_start_us == 4000u);
             assert(late_packet.rtp - late_packet.previous_rtp == 480);
             if (!after) {

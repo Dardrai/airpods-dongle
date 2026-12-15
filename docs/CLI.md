@@ -296,6 +296,17 @@ the returned ticket against the case and firmware. The case checks
 the signature. A Pro 3 case update may also consume a pending case
 diagnostic asset. `collect-mtic` only saves reports from the primary bud.
 
+The CLI checks reachability before downloading a signed case update. Only
+the connection to `gs.apple.com` uses the bundled, fingerprint-checked
+[Apple Root CA](https://support.apple.com/en-us/121672). This leaves the
+system trust store unchanged. Temporary network failures allow up to three
+attempts. A refused ticket or certificate error stops the operation.
+
+If the case announces itself again after an offer and before asking for
+data, the CLI waits five seconds for progress. It checks the case model,
+route and active and staged builds before making another offer. Up to two
+such checks are allowed. A new announcement alone never resends Apply.
+
 ```powershell
 python tools/airpods.py update-firmware --case-only --install
 ```

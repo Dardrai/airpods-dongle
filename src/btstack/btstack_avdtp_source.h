@@ -68,6 +68,7 @@ uint8_t dongle_playback_game_buffer(bool set, uint8_t milliseconds, uint8_t *cur
 uint8_t dongle_playback_restart_audio(bool start, uint32_t request_id, uint8_t out[8]);
 uint8_t dongle_playback_game_toggle(void);
 bool dongle_playback_defer_scan(void);
+bool dongle_playback_conversation_duck(uint32_t now);
 // Returns eligibility and separately reports the current local media CID, even before Game Mode starts.
 bool dongle_playback_priority_scope(uint16_t *media_cid);
 bool dongle_playback_game_timing(void);

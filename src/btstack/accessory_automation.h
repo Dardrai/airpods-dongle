@@ -51,8 +51,12 @@ static inline void accessory_automation_choice(accessory_automation_t *s, uint8_
     }
 }
 
+static inline bool accessory_automation_duck_active(const accessory_automation_t *s, uint32_t now) {
+    return s->duck && (uint32_t)(now-s->speech_since)<30000u;
+}
+
 static inline uint8_t accessory_automation_duck(accessory_automation_t *s, uint32_t now) {
-    if(s->duck && (uint32_t)(now-s->speech_since)>=30000u)s->duck=ACCESSORY_DUCK_OFF;
+    if(!accessory_automation_duck_active(s,now))s->duck=ACCESSORY_DUCK_OFF;
     return s->duck;
 }
 

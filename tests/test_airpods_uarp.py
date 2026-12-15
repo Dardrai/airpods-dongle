@@ -462,7 +462,9 @@ class FamilyTests(unittest.TestCase):
                 else:
                     with self.assertRaises(RuntimeError):
                         case._post(b'<plist/>')
-                connect.assert_called_once_with('gs.apple.com', timeout=12)
+                context = connect.call_args.kwargs['context']
+                self.assertTrue(context.check_hostname)
+                connect.assert_called_once_with('gs.apple.com', timeout=12, context=context)
                 self.assertEqual(('POST', '/TSS/controller?action=2'), conn.request.call_args.args)
                 conn.close.assert_called_once()
 
@@ -488,6 +490,49 @@ class FamilyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 u.UarpSession(f, case_only=True, previous=inventory).install(f.source, '9B47')
             self.assertFalse(f.writes(5) or f.writes(10))
+
+    def test_stalled_case_is_reidentified_once_before_any_payload(self):
+        family = c.FAMILIES[3]
+        f = CaseFixture(family, case_image(family))
+        send_range = f.range_after_offer
+        def reannounce(route, handle):
+            if len(f.writes(5)) == 1:
+                f.queue.extend([frame(0, 0x17, struct.pack('>H', route))] * 2)
+            else:
+                send_range(route, handle)
+        f.range_after_offer = reannounce
+        with f.clock():
+            result = u.UarpSession(f, case_only=True).install(f.source, '9B47')
+        self.assertEqual('accepted', result[family.case].phase)
+        self.assertEqual(5, f.now)
+        self.assertEqual(2, sum(r == 17 for r, _ in f.writes(0)))
+        self.assertEqual(2, len({body[6:8] for _, body in f.writes(5)}))
+        self.assertEqual([(17, b'')], f.writes(10))
+
+    def test_case_reprobe_bounded_and_cancelled_by_progress_or_identity_change(self):
+        family = c.FAMILIES[3]
+        for reason in ('silent', 'replaced', 'ack', 'paused', 'data', 'changed-version'):
+            f = CaseFixture(family, case_image(family))
+            def stall(route, handle):
+                f.queue.append(frame(0, 0x17, struct.pack('>H', route)))
+                if reason == 'replaced':
+                    f.routes[route] = c.PRO3.case
+                elif reason == 'changed-version':
+                    f.state[family.case] = OLD, TARGET
+                elif reason == 'ack':
+                    f.queue.append(frame(route, 0x0d, f.writes(5)[-1][1]))
+                elif reason == 'paused':
+                    f.queue.append(frame(route, 8, b'\0\1'))
+                elif reason == 'data':
+                    f.queue.append(frame(route, 6, struct.pack('>HIH', handle, 1536, 1024)))
+            f.on_range = lambda *_: None
+            f.range_after_offer = stall
+            with self.subTest(reason=reason), f.clock():
+                failure = u._LinkChanged if reason in ('replaced', 'changed-version') else TimeoutError
+                with self.assertRaises(failure):
+                    u.UarpSession(f, case_only=True).install(f.source, '9B47')
+                self.assertEqual(3 if reason == 'silent' else 1, len(f.writes(5)))
+                self.assertFalse(f.writes(10))
 
     def test_repeated_case_announcement_while_ticket_is_pending(self):
         for handle in (77, 78):

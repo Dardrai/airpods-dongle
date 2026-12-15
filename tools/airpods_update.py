@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 import airpods_catalog
+import airpods_case
 from airpods_uarp import RECONNECT_HINT, UarpSession
 from airpods_update_usb import UpdateTransport, identify, wait_reconnect
 
@@ -213,6 +214,7 @@ def _install_case(device, target, components, family, asset):
     print('Keep the case powered with both buds inside. Leave the lid open until prompted.', flush=True)
     if family.signing:
         print('If requested by the case, Apple will receive its signing IDs, nonce hash and image measurements.')
+        airpods_case.preflight()
     with airpods_catalog.verified_firmware(asset) as image:
         with _session(device, target, bulk=True, family=family, case_only=True, previous=components) as session:
             transfer = session.install(image, build,

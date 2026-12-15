@@ -75,8 +75,8 @@ def release_notes(version, commit):
     return (changes + "\n\n---\n\n"
             "One **airpods_dongle.uf2** for both PC and phone Pico 2 W dongles. "
             "Release build with the .0076 radio, PCM32/float32/S16 USB input, and Bluetooth calls off.\n\n"
-            "CI passed the codec, memory, transport and regression gates; "
-            "this is not a hardware listening or latency qualification. "
+            "The codec, memory, transport and regression checks passed in CI. "
+            "This is not a hardware listening or latency qualification. "
             "Matching tracked source, dependency revisions, notices, CLI and SHA256SUMS are attached.\n\n"
             f"Source: https://github.com/{REPOSITORY}/commit/{commit}\n\n"
             f"<!-- airpods-dongle-ci:{commit} -->\n")
@@ -175,7 +175,7 @@ def self_test():
         return ""
 
     env = dict(GITHUB_REPOSITORY=REPOSITORY, RELEASE_COMMIT=commit, RELEASE_TAG=tag, FIRMWARE_VERSION="0.1.62")
-    with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, env), patch(__name__+".gh_git_commit", return_value=commit), \
+    with tempfile.TemporaryDirectory() as temp, patch.object(os, "environ", dict(os.environ, **env)), patch(__name__+".gh_git_commit", return_value=commit), \
          patch(__name__+".validate_package", return_value=expected), patch(__name__+".gh", side_effect=fake_gh), \
          patch(__name__+".api", side_effect=fake_api), patch(__name__+".release_by_tag", side_effect=lambda _:state["release"]), \
          patch(__name__+".ROOT", Path(temp)), \

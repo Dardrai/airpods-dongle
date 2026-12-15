@@ -8,12 +8,16 @@
 static uint8_t selected_peer[6]={1,2,3,4,5,6};
 static uint8_t key_fixture[16]={0x79,4,0x65,0x1e,0xe2,0xcc,0xd9,0x26,0xf2,0x6e,0x20,0xee,0x3e,0xcc,0xde,0x79};
 static bool identity=true;
-static bool standby=true;
-static unsigned activities;
+static bool standby=true,secure=true;
+static unsigned activities,lid_reports;
 bool aacp_bud_activity_wanted(void) {return standby;}
-bool aacp_secure_control_peer(const uint8_t addr[6]) {return !memcmp(addr,selected_peer,6);}
+bool aacp_secure_control_peer(const uint8_t addr[6]) {return secure && !memcmp(addr,selected_peer,6);}
 void aacp_bud_activity(uint8_t state,uint8_t wear) {assert(state==4 && wear==0x2a);++activities;}
 static uint64_t now=100;
+void aacp_pair_lid_observe(uint8_t lid,uint64_t received_ms) {
+    assert(lid==0x89 && received_ms==now);
+    ++lid_reports;
+}
 static ble_scan_stats_t scan={.controller_ready=true,.le_supported=true,.scan_requested=true};
 static ble_scan_report_t records[8];static unsigned record_count;
 uint32_t btstack_run_loop_get_time_ms(void){return (uint32_t)now;}
@@ -44,6 +48,23 @@ static void report(unsigned slot,uint8_t prand,int8_t rssi){
     if(record_count<=slot)record_count=slot+1;
 }
 static uint32_t field(const uint8_t *p,unsigned at){return dongle_u32(p+at);}
+static void check_paired_lid_before_control(void) {
+    report(0,0x5a,-60);
+    ble_scan_report_t bud=records[0];
+    bud.data[7]=0x27;bud.data[8]=0x20;bud.data[12]=0x89;
+    standby=secure=false;
+    dongle_bud_proximity_report(&bud);assert(!lid_reports); // Both buds out.
+    bud.data[9]=0x04;dongle_bud_proximity_report(&bud);
+    bud.data[9]=0x40;dongle_bud_proximity_report(&bud);
+    assert(lid_reports==2 && !activities && !dongle_finder_active());
+    identity=false;dongle_bud_proximity_report(&bud);identity=true;
+    bud.address[5]^=1;dongle_bud_proximity_report(&bud);bud.address[5]^=1;
+    bud.data[7]=0x24;dongle_bud_proximity_report(&bud);bud.data[7]=0x27;
+    bud.data[6]=6;dongle_bud_proximity_report(&bud);bud.data[6]=1;
+    bud.data_length--;dongle_bud_proximity_report(&bud);
+    assert(lid_reports==2 && !activities);
+    standby=secure=true;
+}
 static void check_reads_before_poll(void) {
     uint8_t out[24];
     for(unsigned change=0;change<4;++change) {
@@ -71,6 +92,7 @@ static void check_reads_before_poll(void) {
     assert(dongle_finder_stop(1)==DONGLE_ACCEPTED);
 }
 int main(void){
+    check_paired_lid_before_control();
     uint8_t out[24];assert(dongle_finder_snapshot(0,out,24)==24 && out[1]==0x80 && out[2]==127);
     identity=false;assert(dongle_finder_start(0)==DONGLE_UNSUPPORTED);identity=true;
     assert(dongle_finder_start(0)==DONGLE_ACCEPTED);assert(dongle_finder_start(1)==DONGLE_BUSY);

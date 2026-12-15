@@ -17,6 +17,13 @@ static unsigned takeover_requests;
 static dongle_readback_t readback;
 static bool case_fallback;
 static bool reconnect_during_status;
+static uint16_t lid_status;
+static bool conversation;
+uint16_t aacp_pair_lid_status(const uint8_t selected_address[6],uint64_t time) {
+    assert(time==now);
+    return !memcmp(selected_address,test_address,6) ? lid_status : 0;
+}
+bool dongle_playback_conversation_duck(uint32_t time) {assert(time==(uint32_t)now);return conversation;}
 void dongle_case_battery_poll(void) {}
 void dongle_case_battery_merge(dongle_readback_t *out, bool healthy, uint8_t *present, uint8_t *source) {
     (void)healthy;
@@ -143,6 +150,16 @@ int main(void) {
     dongle_control_client_available(1,true);dongle_control_poll();
     uint8_t phone_report[64];assert(dongle_control_client_get(1,phone_report));
     assert(phone_report[43]==3);
+    lid_status=DONGLE_CAPABILITY_CASE_LID_EVENTS|DONGLE_CAPABILITY_CASE_LID_OPEN;
+    conversation=true;dongle_control_poll();
+    assert(controls[0].status[43]==0x5f && controls[1].status[43]==3);
+    lid_status|=DONGLE_CAPABILITY_CASE_LID_OPEN_TOGGLE;dongle_control_poll();
+    assert(controls[0].status[43]==0xdf && controls[1].status[43]==3);
+    lid_status=DONGLE_CAPABILITY_CASE_LID_EVENTS|DONGLE_CAPABILITY_CASE_LID_CLOSED;
+    conversation=false;dongle_control_poll();
+    assert(controls[0].status[43]==0x2f && controls[1].status[43]==3);
+    lid_status=0;dongle_control_poll();
+    assert(controls[0].status[43]==7 && controls[1].status[43]==3);
     request(r,1,1);dongle_put32(r+8,dongle_control_client_generation(1));
     assert(dongle_control_client_set(1,r));dongle_control_poll();assert(reconnects==3);
     assert(controls[1].last_sequence==1 && controls[0].last_sequence==16);

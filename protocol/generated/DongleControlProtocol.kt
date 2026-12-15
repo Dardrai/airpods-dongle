@@ -96,6 +96,11 @@ internal object DongleControlProtocol {
             const val ACTIVE_AUDIO_RUNTIME_UPDATE = 256
             const val EXPLICIT_ROUTING_HANDOVER = 512
             const val AIRPODS_UPDATE_TRANSPORT = 1024
+            const val CASE_LID_EVENTS = 2048
+            const val CASE_LID_OPEN = 4096
+            const val CASE_LID_CLOSED = 8192
+            const val CONVERSATION_DUCK = 16384
+            const val CASE_LID_OPEN_TOGGLE = 32768
         }
 
         const val BATTERY_UNKNOWN = 255

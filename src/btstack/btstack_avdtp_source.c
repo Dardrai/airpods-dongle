@@ -395,8 +395,9 @@ static void playback_adjust_cancel_stream(a2dp_media_sending_context_t *,uint32_
 static bool playback_usb_duplex_headroom(void);
 
 static void a2dp_demo_send_media_packet(void) {
+    enum { SUBMITTING = 3 };
     a2dp_media_sending_context_t *context = &media_tracker;
-    if (playback_encoder_busy() || playback_restart_blocks_send()) return;
+    if (context->codec_ready_to_send == SUBMITTING || playback_encoder_busy() || playback_restart_blocks_send()) return;
     bool warm = false;
     if (!playback_encoder_packet_current(&warm)) return;
     if (!context->streaming || !context->codec_ready_to_send ||
@@ -424,9 +425,12 @@ static void a2dp_demo_send_media_packet(void) {
     // Every prepared AU already represents source time, including padded PCM
     // shortages. A late timer can leave samples_ready stale while PCM is queued;
     // elapsed wall time must not also manufacture missing RTP packet positions.
+    // A synchronous stack callback can retire this packet and reuse the endpoint.
+    context->codec_ready_to_send = SUBMITTING;
     uint8_t status = a2dp_source_stream_send_media_payload_rtp(
         context->avdtp_cid, context->local_seid, 0, context->rtp_timestamp,
         context->codec_storage, payload_size);
+    if (context->codec_ready_to_send != SUBMITTING) return;
     if (status != ERROR_CODE_SUCCESS) {
         ++playback_metrics.send_failures;
         context->codec_ready_to_send = 2; // Retry from the main loop, not a synchronous can-send callback.
@@ -472,7 +476,8 @@ static void a2dp_demo_send_media_packet(void) {
             late_packet.previous_usb_revision = encoder_job.usb_revision;
         }
     } else if (late_packet.state == LATE_PACKET_ARMED) late_packet.previous_valid = false;
-    if (cur_codec == 4 && (wait_us > 20000u || gap_us > 40000u)) ++bitrate_pressure;
+    // A long gap before encoding is visible in the trace but says nothing about send credits.
+    if (cur_codec == 4 && wait_us > 20000u) ++bitrate_pressure;
     if (cur_codec == 4) playback_bitrate_game_packet(wait_us, gap_us);
     uint32_t receiver_ms=playback_game_transport_budget_ms(&playback_game);
     if (cur_codec == 4 && wait_us > receiver_ms * 1000u) playback_bitrate_transport_stalled();
@@ -726,7 +731,7 @@ static bool playback_usb_finish_pending_grant(void) {
     // Let the already-prepared unit wait one more 10 ms deadline on confirmed normal buffering.
     uint32_t now = time_us_32();
     return playback_usb_normal_scope() && playback_usb_grant_has_receiver_margin() && !usb_recovery_drops &&
-        media_tracker.codec_ready_to_send == 1 && media_tracker.codec_storage_count && packet_oldest_us &&
+        media_tracker.codec_ready_to_send && media_tracker.codec_storage_count && packet_oldest_us &&
         now - media_last_sent_us < 90000u && now - packet_oldest_us < 90000u;
 }
 
@@ -1136,7 +1141,7 @@ static void playback_accessory_update(bool dispatch) {
     uint32_t age=now-(stamp-1u);
     uint32_t receipt=usb_media_pause_sent();
     uint8_t action=accessory_automation_poll(&playback_accessory.state,now,
-        input==1 && stamp && age<1000u,input==1 && stamp && age<150u,receipt);
+        input==1 && stamp && age<1000u,is_usb_streaming && stamp && age<150u,receipt);
     if(action&ACCESSORY_AUTOMATION_CANCEL)usb_media_cancel_automatic();
     if(input!=1)return;
     if(action&ACCESSORY_AUTOMATION_PAUSE)
@@ -1165,6 +1170,12 @@ void playback_accessory_cancel_automatic_media(void) {
 static uint8_t playback_accessory_duck(void) {
     if (!playback_accessory.admitted) return ACCESSORY_DUCK_OFF;
     return accessory_automation_duck(&playback_accessory.state,btstack_run_loop_get_time_ms());
+}
+
+bool dongle_playback_conversation_duck(uint32_t now) {
+    return playback_accessory.admitted && accessory_automation_duck_active(&playback_accessory.state,now) &&
+        playback_accessory.session==aacp_control_session() && playback_accessory.host==usb_media_generation() &&
+        playback_accessory.cid==media_tracker.avdtp_cid && aacp_control_ready() && aacp_audio_owned();
 }
 
 static void playback_accessory_signal(const void *src,uint16_t frames,bool floating) {

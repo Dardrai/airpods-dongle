@@ -97,6 +97,15 @@ static void test_wear_and_signal(void) {
     ++pause_receipt;now+=200;is_usb_streaming=false;playback_accessory_poll();
     ear(0,0);assert(plays==1);ear(0,0);assert(plays==1);
     fixture();ear(0,0);ear(1,0);assert(!pauses); // An idle player is never resumed.
+    // The host can close OUT while the previous sample still looks recent.
+    fixture();ear(0,0);signal();is_usb_streaming=false;now+=10;ear(1,0);
+    assert(!pauses);now+=200;ear(0,0);assert(!plays);
+    fixture();ear(0,0);signal();ear(1,0);assert(pauses==1);
+    is_usb_streaming=false;now+=10;playback_accessory_poll();
+    assert(playback_accessory.state.phase==ACCESSORY_AUTO_IDLE);
+    ++pause_receipt;now+=200;ear(0,0);assert(!plays);
+    fixture();ear(0,0);signal();ear(1,0);++pause_receipt;
+    is_usb_streaming=false;now+=10;ear(0,0);assert(plays==1);
     fixture();ear(0,0);signal();now+=500;ear(1,0); // Windows still sends silence after Pause.
     assert(!pauses && is_usb_streaming);
     now+=2000;ear(0,0);assert(!plays);
@@ -204,12 +213,20 @@ static void test_duck_ends_with_admission(void) {
 }
 static void test_conversation_scope(void) {
     fixture();stage(2);assert(!playback_accessory_duck());
+    assert(!dongle_playback_conversation_duck(now));
     stage(1);assert(playback_accessory_duck()==ACCESSORY_DUCK_FIRST);
+    assert(dongle_playback_conversation_duck(now));
+    assert(!dongle_playback_conversation_duck(now+30000));
+    assert(playback_accessory.state.duck==ACCESSORY_DUCK_FIRST); // A status read cannot release attenuation.
+    owned=false;assert(!dongle_playback_conversation_duck(now));owned=true;
+    session++;assert(!dongle_playback_conversation_duck(now));session--;
     stage(2);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
+    assert(dongle_playback_conversation_duck(now));
     stage(1);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
     stage(3);assert(playback_accessory_duck()==ACCESSORY_DUCK_FIRST);
     stage(2);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
     choice(0x28,2);assert(!playback_accessory_duck());
+    assert(!dongle_playback_conversation_duck(now));
     stage(1);assert(!playback_accessory_duck());
     choice(0x28,1);stage(1);now+=30000;assert(!playback_accessory_duck());
     stage(1);call_opened=true;playback_accessory_poll();assert(!playback_accessory_duck());

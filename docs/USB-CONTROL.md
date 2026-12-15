@@ -255,7 +255,7 @@ command. Bluetooth work runs on core 0, outside the USB interrupt.
 | 36–39 | Last command sequence |
 | 40 | Result: 0 none, 1 accepted, 2 busy, 3 stale target, 4 unsupported, 5 disconnected, 6 malformed |
 | 41 | Last command opcode; 0 for an invalid opcode |
-| 42–43 | Capabilities: pair/reconnect (1), confirmed noise-control support (2), phone pairing (4), settings transport (8), typed feature RPC (16), settings workflow lease (32), battery observation flags (64), USB host volume authority (128), active-audio runtime update (256), explicit routing handover (512), USB AirPods update transport (1024) |
+| 42–43 | Capabilities: pair/reconnect (1), confirmed noise-control support (2), phone pairing (4), settings transport (8), typed feature RPC (16), settings workflow lease (32), battery observation flags (64), USB host volume authority (128), active-audio runtime update (256), explicit routing handover (512), USB AirPods update transport (1024), [USB presentation bits](#usb-presentation-bits) (2048–32768) |
 | 44 | With capability 64: component present mask, left 1, right 2, case 4 |
 | 45 | With capability 64: components observed through case BLE association, same bit order |
 | 46–63 | Reserved zero |
@@ -273,6 +273,35 @@ and charging cleared. Older firmware keeps the original interpretation. Case
 provenance means keyed layout association, not IRK-resolved or authenticated
 identity. It must never authorize audio, pairing, ear actions or finder results.
 See [case BLE observations](CONTROL-EXTENSIONS.md#case-ble-battery-observations).
+
+### USB presentation bits
+
+Read these bits on each USB status poll. Ignore unknown bits. Neither the HID
+report size nor the settings format changes.
+
+| Bit | Meaning |
+| --- | --- |
+| `0x0800` | Case lid events supported for the selected AirPods Pro 3 pair, with its identity key in RAM |
+| `0x1000` | A fresh lid opening was observed |
+| `0x2000` | A fresh lid closure was observed |
+| `0x4000` | Conversation Awareness requests lower volume on the current audio route, reported over USB |
+| `0x8000` | Alternates on successive openings of the selected case, only valid with `0x0800` and `0x1000` |
+
+With `0x0800` set, at most one lid event bit stays set for up to 1,500 ms.
+Show the event once. Neither bit means no recent event, so an expired open
+must not be treated as a close. The first valid observation counts. Repeated
+opens count again after an intervening close, a new opening counter or at
+least 30 seconds without a valid lid observation. Battery changes alone do
+not extend an event. From 0.2.0, a change in `0x8000` while open means a new
+opening even if the close was missed. Compare consecutive open reports for
+the same pair only. Older firmware always leaves this bit clear.
+
+The dongle checks a Pro 3 bud proximity advertisement against the selected
+pair's identity key and requires at least one bud reported in the case. The
+separate case battery advertisement and byte 45 carry no usable lid event.
+The key survives a control disconnect for the same pair, but must be learned
+again after reboot. Passive scanning can miss events, especially when paused
+for Game Mode playback or microphone use. These bits are for display only.
 
 ## Command report
 

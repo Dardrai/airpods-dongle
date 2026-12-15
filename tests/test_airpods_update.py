@@ -27,7 +27,7 @@ class WindowsUpdateTest(unittest.TestCase):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
         directory = contexts.enter_context(TemporaryDirectory())
-        contexts.enter_context(patch.dict(update.os.environ, LOCALAPPDATA=directory))
+        contexts.enter_context(patch.object(update.os, 'environ', dict(update.os.environ, LOCALAPPDATA=directory)))
         contexts.enter_context(patch.object(update, 'identify', return_value=self.target))
         contexts.enter_context(patch.object(update.airpods_catalog, 'fetch_catalog'))
         contexts.enter_context(patch.object(update.airpods_catalog, 'latest_asset', return_value=SimpleNamespace(build='9B47')))
@@ -269,6 +269,16 @@ class WindowsUpdateTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     update.install(self.device)
         download.assert_not_called()
+
+    def test_signed_case_checks_service_before_download_or_transfer(self):
+        with patch.object(update.airpods_case, 'preflight', side_effect=RuntimeError('offline')), \
+                patch.object(update.airpods_catalog, 'verified_firmware') as download, \
+                patch.object(update, '_session') as connect:
+            with self.assertRaisesRegex(RuntimeError, 'offline'):
+                update._install_case(self.device, self.target, {}, update.airpods_catalog.PRO3,
+                                     SimpleNamespace(build='9B47'))
+            download.assert_not_called()
+            connect.assert_not_called()
 
     def test_case_only_verifies_new_active_build_after_reconnect_without_reapplying(self):
         family = update.airpods_catalog.FAMILIES[3]

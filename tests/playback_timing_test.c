@@ -330,9 +330,12 @@ static unsigned test_submit_rtp(unsigned a, unsigned b, unsigned c, unsigned tim
 #endif
     return 0;
 }
+static void (*submit_hook)(void);
 static unsigned a2dp_source_stream_send_media_payload_rtp(unsigned a, unsigned b, unsigned marker,
     unsigned timestamp, uint8_t *packet, unsigned length) {
-    return test_submit_rtp(a,b,marker,timestamp,packet,length,false,0);
+    unsigned status = test_submit_rtp(a,b,marker,timestamp,packet,length,false,0);
+    if (submit_hook) submit_hook();
+    return status;
 }
 #ifdef PLAYBACK_PIPELINE
 static atomic_uint usb_signal_stamp,usb_program_stamp;

@@ -131,6 +131,9 @@ void dongle_playback_receive_buffer_sent(uint32_t now);
 bool aacp_pair_irk(uint8_t address[6], uint8_t key[16]);
 // Pro 3 only; private advertising key, retained across same-peer AACP loss.
 bool aacp_pair_case_key(uint8_t address[6], uint8_t key[16]);
+// Only the selected pair's IRK-resolved bud advertisements can signal the lid.
+void aacp_pair_lid_observe(uint8_t lid, uint64_t received_ms);
+uint16_t aacp_pair_lid_status(const uint8_t selected[6], uint64_t now);
 
 // Bounded settings transport; completion means sent locally, not device readback.
 // USB-only timed charge request. Completion reports packets sent, not charge acceptance.

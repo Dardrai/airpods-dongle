@@ -148,6 +148,11 @@ void dongle_control_poll(void) {
             DONGLE_CAPABILITY_ACTIVE_AUDIO_RUNTIME_UPDATE | DONGLE_CAPABILITY_EXPLICIT_ROUTING_HANDOVER |
             (client==DONGLE_CLIENT_USB ? DONGLE_CAPABILITY_AIRPODS_UPDATE_TRANSPORT : 0) |
             (readback->anc ? DONGLE_CAPABILITY_CONFIRMED_NOISE_CONTROL : 0);
+        if (client==DONGLE_CLIENT_USB) {
+            capabilities |= aacp_pair_lid_status(selected,now);
+            if (dongle_playback_conversation_duck((uint32_t)now))
+                capabilities |= DONGLE_CAPABILITY_CONVERSATION_DUCK;
+        }
         next[DONGLE_STATUS_OFFSET_CAPABILITIES] = (uint8_t)capabilities;
         next[DONGLE_STATUS_OFFSET_CAPABILITIES + 1] = (uint8_t)(capabilities >> 8);
         next[DONGLE_STATUS_OFFSET_PRESENT_COMPONENTS] = present;

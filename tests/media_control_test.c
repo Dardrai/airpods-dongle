@@ -26,6 +26,10 @@ static uint32_t test_time_us;
 static bool transfer_pending;
 static uint8_t transfer_report[3];
 static bool audio_available;
+static bool streaming = true, owned = true, mic;
+bool get_usb_streaming(void) { return streaming; }
+bool usb_mic_requested(void) { return mic; }
+bool aacp_audio_owned(void) { return owned; }
 static uint8_t motion_rate;
 static unsigned motion_reports;
 static unsigned motion_completions;
@@ -296,6 +300,22 @@ static void test_automatic_pause_is_not_a_toggle(void) {
 }
 
 static void test_automatic_media_completion(void) {
+    // The USB service can process interface changes before draining queued media keys.
+    fresh_host();
+    assert(usb_media_enqueue(USB_MEDIA_AUTO_PAUSE));
+    streaming=false;tick();assert(!count);
+    assert(usb_media_enqueue(USB_MEDIA_AUTO_PLAY));
+    tick();tick();assert(count==2 && reports[0]==0xb0);
+    streaming=true;
+    for (unsigned i=0;i<2;++i) {
+        fresh_host();
+        assert(usb_media_enqueue(USB_MEDIA_AUTO_PAUSE));
+        assert(usb_media_enqueue(USB_MEDIA_AUTO_PLAY));
+        assert(usb_media_enqueue(USB_MEDIA_PAUSE_ONLY));
+        mic=i==0;owned=i==0;
+        tick();tick();tick();assert(count==2 && reports[0]==0xb1);
+        mic=false;owned=true;
+    }
     const enum usb_media_command commands[]={USB_MEDIA_AUTO_PAUSE,USB_MEDIA_AUTO_PLAY};
     const uint16_t usages[]={0xb1,0xb0};
     for(unsigned i=0;i<2;++i) {

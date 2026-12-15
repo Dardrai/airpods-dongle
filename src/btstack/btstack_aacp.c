@@ -52,6 +52,7 @@ bool aacp_audio_owned(void) { return (atomic_load_explicit(&audio_authority, mem
 uint32_t aacp_audio_ownership_epoch(void) { return atomic_load_explicit(&audio_authority, memory_order_acquire)>>1; }
 
 static _Atomic aacp_mic_owner_t mic_owner;
+static _Atomic uint32_t mic_usb_request;
 static atomic_flag mic_reader = ATOMIC_FLAG_INIT;
 
 static aacp_mic_owner_t requested_mic_owner(void) {
@@ -75,20 +76,25 @@ bool aacp_mic_update_owner(bool fresh_usb_request) {
     dongle_playback_mic_request_changed();
     aacp_mic_stop();
     aacp_mic_pcm_reset();
+    atomic_store_explicit(&mic_usb_request, usb_mic_request_generation(), memory_order_relaxed);
     atomic_store_explicit(&mic_owner, requested, memory_order_release);
     return true;
+}
+
+static bool mic_owner_current(aacp_mic_owner_t owner) {
+    if (owner != atomic_load_explicit(&mic_owner, memory_order_acquire) || !aacp_audio_owned()) return false;
+    // Close/reopen can keep USB selected while the old uplink is still feeding the decoder.
+    if (owner == AACP_MIC_USB)
+        return usb_mic_requested() && usb_mic_request_generation() == atomic_load_explicit(&mic_usb_request, memory_order_relaxed);
+    return phone_call_mic_requested() && !usb_mic_requested();
 }
 
 static uint32_t mic_read(aacp_mic_owner_t owner, int16_t *pcm, uint32_t frames) {
     if (atomic_flag_test_and_set_explicit(&mic_reader, memory_order_acquire)) return 0;
     uint32_t copied = 0;
-    bool allowed = aacp_audio_owned() &&
-        (owner == AACP_MIC_USB ? usb_mic_requested() : phone_call_mic_requested() && !usb_mic_requested());
-    if (owner == atomic_load_explicit(&mic_owner, memory_order_acquire) && allowed) {
+    if (mic_owner_current(owner)) {
         copied = aacp_mic_pcm_read(pcm, frames);
-        allowed = aacp_audio_owned() &&
-            (owner == AACP_MIC_USB ? usb_mic_requested() : phone_call_mic_requested() && !usb_mic_requested());
-        if (owner != atomic_load_explicit(&mic_owner, memory_order_acquire) || !allowed) copied = 0;
+        if (!mic_owner_current(owner)) copied = 0;
     }
     atomic_flag_clear_explicit(&mic_reader, memory_order_release);
     return copied;
@@ -218,6 +224,11 @@ static uint32_t receive_buffer_serial;
 static uint16_t receive_buffer_last;
 static uint8_t pair_irk[16], pair_advertising_key[16], pair_key_address[6];
 static bool pair_irk_known, pair_case_supported;
+static struct {
+    uint64_t seen_ms, edge_ms;
+    uint8_t value;
+    bool known, open_toggle;
+} paired_lid;
 static uint32_t control_session, primary_revision = 1;
 static uint8_t update_primary;
 static bool primary_swap_pending;
@@ -449,6 +460,7 @@ void aacp_init(void) {
     routing_revision=1; routing_nonce=0; routing_action=0;
     pair_irk_known=false;
     pair_case_supported=false;
+    paired_lid.known=false;
     memset(pair_irk,0,sizeof(pair_irk));
     memset(pair_advertising_key,0,sizeof(pair_advertising_key));
     memset(pair_key_address,0,sizeof(pair_key_address));
@@ -495,6 +507,7 @@ void aacp_connect(bd_addr_t addr) {
     if (memcmp(pair_key_address,addr,sizeof(pair_key_address))) {
         pair_irk_known=false;
         pair_case_supported=false;
+        paired_lid.known=false;
         memset(pair_irk,0,sizeof(pair_irk));
         memset(pair_advertising_key,0,sizeof(pair_advertising_key));
         memcpy(pair_key_address,addr,sizeof(pair_key_address));
@@ -512,7 +525,7 @@ bool aacp_mic_active(void) { return aacp_mic_remote_active || aacp_mic_restore_r
 bool aacp_mic_uplink_active(void) { return aacp_mic_remote_active || aacp_mic_stopping; }
 bool aacp_mic_usb_receiving(void) {
     uint32_t stamp = atomic_load_explicit(&mic_usb_progress_ms, memory_order_acquire);
-    return stamp && usb_mic_requested() && aacp_audio_owned() &&
+    return stamp && mic_owner_current(AACP_MIC_USB) &&
         (uint32_t)(btstack_run_loop_get_time_ms() - (stamp - 1u)) < 150u;
 }
 void aacp_mic_recovery_failed(void) {
@@ -587,7 +600,7 @@ static void routing_authority(bool allowed) {
 #endif
 }
 
-static bool routing_request_takeover(const uint8_t peer[6],bool automatic) {
+static bool routing_request_takeover(const uint8_t peer[6],bool automatic,uint32_t now) {
     if (!peer || !peer_address_valid(peer) || usb_mic_requested() ||
         phone_call_mic_requested() || aacp_mic_active() ||
         (foreign_call && !memcmp(peer,aacp_addr,6))) return false;
@@ -609,11 +622,13 @@ static bool routing_request_takeover(const uint8_t peer[6],bool automatic) {
     routing.pending = true;
     routing.confirmed = false;
     routing.stage = 0;
-    routing.since = btstack_run_loop_get_time_ms();
+    // Admission and the timeout check below must use the same tick. A newer
+    // start time would make this poll see an unsigned age near UINT32_MAX.
+    routing.since = now;
     return true;
 }
 bool aacp_takeover_request(const uint8_t peer[6]) {
-    if (!routing_request_takeover(peer,false)) return false;
+    if (!routing_request_takeover(peer,false,btstack_run_loop_get_time_ms())) return false;
     // Only an explicit Connect gives a retained stereo session another retry budget.
     // Repeated establishes and automatic returns must not keep the timer alive.
     if (aacp_session && !memcmp(peer,aacp_addr,6) && aacp_attempts>=AACP_MAX_ATTEMPTS &&
@@ -730,7 +745,7 @@ static void routing_poll(uint32_t now) {
         bud_activity.collecting=bud_activity.local_none=false;
     ble_scan_cold_window(playing && bud_activity.collecting && !bud_activity.claiming);
     if (bud_activity.claiming && !aacp_takeover_pending(aacp_addr)) routing_cancel();
-    if (!routing.pending && cold_proven(now) && routing_request_takeover(aacp_addr,true)) {
+    if (!routing.pending && cold_proven(now) && routing_request_takeover(aacp_addr,true,now)) {
         ble_scan_cold_window(false);
         bud_activity.claiming=bud_activity.attempted=true;
         routing.relinquished=true; // A late grant after this short-lived request is not an acquisition.
@@ -741,7 +756,7 @@ static void routing_poll(uint32_t now) {
         uint32_t signal = dongle_playback_return_signal(aacp_addr, now);
         // Require sound after the remote stopped, even when Windows kept sending USB silence.
         if (signal && now-routing.idle_since>=AUTO_IDLE_SETTLE_MS &&
-            now - (signal - 1u) < now - routing.idle_since && routing_request_takeover(aacp_addr,true)) {
+            now - (signal - 1u) < now - routing.idle_since && routing_request_takeover(aacp_addr,true,now)) {
             ++routing.automatic_returns;
         }
     } else if (routing.remote == REMOTE_RETURNING && !dongle_playback_return_signal(aacp_addr, now)) {
@@ -1069,29 +1084,62 @@ bool aacp_pair_case_key(uint8_t address[6], uint8_t key[16]) {
     memcpy(key,pair_advertising_key,16);
     return true;
 }
-static void pair_keys_report(const uint8_t *p, uint16_t n) {
-    if (bud_activity.claiming) routing_cancel();
-    bud_activity.seen=bud_activity.collecting=bud_activity.local_none=false;
-    pair_irk_known=false;
-    memset(pair_irk,0,sizeof(pair_irk));
-    memset(pair_advertising_key,0,sizeof(pair_advertising_key));
-    if (n!=47 || p[5] || p[6]!=2) return;
+void aacp_pair_lid_observe(uint8_t lid, uint64_t received_ms) {
+    if (!pair_irk_known || !pair_case_supported ||
+        (paired_lid.known && received_ms<=paired_lid.seen_ms)) return;
+    // The low three bits can identify another opening even if we missed the close.
+    lid&=15;
+    if (!paired_lid.known || ((lid^paired_lid.value)&8) ||
+        (!(lid&8) && (lid!=paired_lid.value || received_ms-paired_lid.seen_ms>=30000u))) {
+        // A second open can arrive before the first pulse expires, with the close missed.
+        if (!paired_lid.known) paired_lid.open_toggle=false;
+        else if (!(lid&8)) paired_lid.open_toggle=!paired_lid.open_toggle;
+        paired_lid.edge_ms=received_ms;
+    }
+    paired_lid.value=lid;
+    paired_lid.seen_ms=received_ms;
+    paired_lid.known=true;
+}
+
+uint16_t aacp_pair_lid_status(const uint8_t selected[6], uint64_t now) {
+    if (!pair_irk_known || !pair_case_supported || memcmp(selected,pair_key_address,6)) return 0;
+    uint16_t flags=DONGLE_CAPABILITY_CASE_LID_EVENTS;
+    if (paired_lid.known && now-paired_lid.edge_ms<1500u) {
+        flags|=(paired_lid.value&8) ? DONGLE_CAPABILITY_CASE_LID_CLOSED : DONGLE_CAPABILITY_CASE_LID_OPEN;
+        if (!(paired_lid.value&8) && paired_lid.open_toggle) flags|=DONGLE_CAPABILITY_CASE_LID_OPEN_TOGGLE;
+    }
+    return flags;
+}
+
+static bool accept_pair_keys(const uint8_t *p, uint16_t n) {
+    if (n!=47 || p[5] || p[6]!=2) return false;
     const uint8_t *identity=NULL, *advertising=NULL;
     unsigned kinds=0;
     for (unsigned off=7;off<n;off+=20) {
         uint8_t id=p[off];
-        if ((id!=1 && id!=4) || (kinds&(1u<<id)) || p[off+1] || p[off+2]!=16 || p[off+3]) return;
+        if ((id!=1 && id!=4) || (kinds&(1u<<id)) || p[off+1] || p[off+2]!=16 || p[off+3]) return false;
         bool nonzero=false;
         for (unsigned i=0;i<16;++i) nonzero|=p[off+4+i]!=0;
-        if (!nonzero) return;
+        if (!nonzero) return false;
         kinds|=1u<<id;
         if (id==1) identity=p+off+4;
         else advertising=p+off+4;
     }
-    if (!identity || kinds!=((1u<<1)|(1u<<4))) return;
+    if (!identity || !advertising || kinds!=((1u<<1)|(1u<<4))) return false;
+    if (memcmp(pair_irk,identity,16) || memcmp(pair_advertising_key,advertising,16) ||
+        memcmp(pair_key_address,aacp_addr,6)) paired_lid.known=false;
     memcpy(pair_irk,identity,16);
     memcpy(pair_advertising_key,advertising,16);
     memcpy(pair_key_address,aacp_addr,6); pair_irk_known=true;
+    return true;
+}
+static void pair_keys_report(const uint8_t *p, uint16_t n) {
+    if (bud_activity.claiming) routing_cancel();
+    bud_activity.seen=bud_activity.collecting=bud_activity.local_none=false;
+    if (accept_pair_keys(p,n)) return;
+    pair_irk_known=paired_lid.known=false;
+    memset(pair_irk,0,sizeof(pair_irk));
+    memset(pair_advertising_key,0,sizeof(pair_advertising_key));
 }
 uint8_t aacp_setting_write(uint8_t id, uint32_t value) {
     if (setting_index(id)<0) return DONGLE_UNSUPPORTED;
@@ -1638,8 +1686,10 @@ void aacp_poll(void) {
         if (aacp_cid != 0 && aacp_tx_count != 0)
             l2cap_request_can_send_now_event(aacp_cid);
     }
+    routing_poll(btstack_run_loop_get_time_ms());
+    // Routing can enqueue a packet on the next tick. Check deadlines against
+    // a sample taken after enqueue, including when CAN_SEND is deferred.
     uint32_t now = btstack_run_loop_get_time_ms();
-    routing_poll(now);
     if (research_pending && (uint32_t)(now - research_since) >= 3000u) {
         aacp_research_cancel();
         research_result = 2;
@@ -1925,9 +1975,11 @@ static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet,
             routing_packet(packet, size);
             settings_packet(&settings,packet,size,btstack_run_loop_get_time_ms());
             uint8_t opcode=packet[AACP_OFFSET_OPCODE];
-            if (opcode==AACP_OPCODE_DEVICE_METADATA)
+            if (opcode==AACP_OPCODE_DEVICE_METADATA) {
                 pair_case_supported=!packet[5] && settings.profile &&
                     settings.profile->models[0]==DONGLE_CASE_BATTERY_PROFILE_MODEL && settings.firmware_major;
+                if (!pair_case_supported) paired_lid.known=false;
+            }
             if (opcode==AACP_OPCODE_KEY_REPORT) pair_keys_report(packet,size);
             if (size>=7 && opcode==AACP_OPCODE_CONTROL_COMMAND && packet[5]==0 &&
                 packet[AACP_CONTROL_COMMAND_OFFSET_IDENTIFIER]==DONGLE_SETTING_LISTENING_MODE) {

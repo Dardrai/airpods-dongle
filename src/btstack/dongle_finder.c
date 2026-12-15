@@ -98,12 +98,16 @@ static bool resolves(const ble_scan_report_t *r,const uint8_t identity[16]) {
     return !memcmp(output+13,r->address+3,3);
 }
 void dongle_bud_proximity_report(const ble_scan_report_t *report) {
-    if (!aacp_bud_activity_wanted()) return;
     const uint8_t *p=proximity(report);
     if (!p || p[3]!=0x27 || p[4]!=0x20) return; // Pro 3 bud layout, excluding the separate case advertisement.
+    bool activity=aacp_bud_activity_wanted(), lid=(p[5]&0x44)!=0;
+    if (!activity && !lid) return;
     uint8_t address[6],key[16];
-    if (selected_key(address,key) && aacp_secure_control_peer(address) && resolves(report,key))
-        aacp_bud_activity(p[10],p[5]);
+    if (selected_key(address,key) && resolves(report,key)) {
+        // The lid can be visible before the control socket reconnects. Only routing needs that socket.
+        if (lid) aacp_pair_lid_observe(p[8],report->received_ms);
+        if (activity && aacp_secure_control_peer(address)) aacp_bud_activity(p[10],p[5]);
+    }
     memset(key,0,sizeof(key));
 }
 static void observe(const ble_scan_report_t *r,unsigned slot,void *context) {

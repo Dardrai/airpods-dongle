@@ -73,7 +73,12 @@
         {"name": "usb_host_volume_authority", "value": 128},
         {"name": "active_audio_runtime_update", "value": 256},
         {"name": "explicit_routing_handover", "value": 512},
-        {"name": "airpods_update_transport", "value": 1024}
+        {"name": "airpods_update_transport", "value": 1024},
+        {"name": "case_lid_events", "value": 2048, "conditional": "USB with a selected pair and a supported lid-report identity"},
+        {"name": "case_lid_open", "value": 4096, "conditional": "USB only, fresh opening for less than 1500 ms with case_lid_events"},
+        {"name": "case_lid_closed", "value": 8192, "conditional": "USB only, fresh closure for less than 1500 ms with case_lid_events"},
+        {"name": "conversation_duck", "value": 16384, "conditional": "USB only, while Conversation Awareness requests playback attenuation on the current route"},
+        {"name": "case_lid_open_toggle", "value": 32768, "conditional": "USB only, alternates between successive case_lid_open events for this pair"}
       ],
       "battery_unknown": 255,
       "age_unknown": 4294967295,

@@ -215,6 +215,40 @@ static void delayed_send(unsigned spacing_ms) {
     a2dp_demo_send_media_packet();
 }
 
+static void replace_channel_during_submit(void) {
+    submit_hook = NULL;
+    a2dp_demo_timer_stop(&media_tracker);
+    pause_fixture(); // The new channel reuses the endpoint and identifiers.
+    defer_submission = true;
+    pause_run_until(10);
+    assert(send_requested && media_tracker.codec_ready_to_send == 1);
+}
+
+static void close_usb_during_submit(void) {
+    submit_hook = NULL;
+    set_usb_streaming(false);
+}
+
+static void submit_result_belongs_to_the_original_packet(void) {
+    for (unsigned refused = 0; refused <= 1; ++refused) {
+        pause_fixture();
+        send_failures = refused;
+        submit_hook = replace_channel_during_submit;
+        delayed_send(10);
+        assert(!submit_hook && !media_tracker.rtp_timestamp && aaceld_frame_sequence == 4095);
+        assert(media_tracker.codec_ready_to_send == 1 && media_tracker.codec_num_frames == 1);
+        assert(!media_last_sent_us && !playback_metrics.send_failures);
+        defer_submission = false;
+        pause_run_until(11);
+        assert(packet_count == 1 && media_tracker.rtp_timestamp == 480 && !aaceld_frame_sequence);
+    }
+    // Closing just USB still commits the accepted packet on this same media channel.
+    pause_fixture();
+    submit_hook = close_usb_during_submit;
+    delayed_send(10);
+    assert(!is_usb_streaming && media_tracker.rtp_timestamp == 480 && !aaceld_frame_sequence);
+}
+
 static void usb_generation_change_starts_a_fresh_continuity_measurement(void) {
     if (!PLAYBACK_GAME_STEADY_PACING) return;
     pause_fixture();
@@ -269,6 +303,7 @@ static void guarded_continuity_handles_microsecond_wrap(void) {
 }
 
 int main(void) {
+    submit_result_belongs_to_the_original_packet();
     guarded_continuity_handles_microsecond_wrap();
     resume_discards_unsent_idle_audio_without_rewinding_wire_counters();
     low_target_receipts_keep_usb_idle_and_relay_packet_cadence();

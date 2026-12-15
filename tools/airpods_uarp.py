@@ -7,6 +7,7 @@ raises on disconnect. The caller opens a fresh transport for verification.
 """
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Event
 import math
 import secrets
 import struct
@@ -64,6 +65,8 @@ class _Peer:
     phase: str = 'discovering'
     asset_id: int = 0
     served: bool = False
+    offer_acknowledged: bool = False
+    recheck_at: float | None = None
     paused: bool = False
     firmware_processed: bool = False
     inbound: '_Inbound | None' = None
@@ -234,6 +237,7 @@ class UarpSession:
         self.attempted = set()
         self.before_apply = None
         self._last_progress = 0
+        self._case_recoveries = 0
 
     def _send(self, peer, kind, body=b''):
         message = peer.message(kind, body)
@@ -281,6 +285,8 @@ class UarpSession:
             return
         if known:
             known.hinted = False
+            if known.recheck_at is None and self._can_reprobe(known):
+                known.recheck_at = time.monotonic() + 5
         elif len(self.peers) >= 3:
             # A stale hint must never occupy a live announcement's slot.
             stale = min((p for p in self.peers.values() if p.hinted),
@@ -292,6 +298,35 @@ class UarpSession:
         if not full and known is None:
             self.peers[route] = _Peer(route)
             self._read_missing(self.peers[route])
+
+    def _can_reprobe(self, peer):
+        # A reannouncement is just a hint. Do not disturb payload, ticket or
+        # Apply work, even if the case repeats its reachability notification.
+        return (self.case_only and self.image and self._case_recoveries < 2 and
+                peer.model == self.family.case and peer.phase == 'offered' and
+                not peer.paused and not peer.inbound and not peer.ticket_id and
+                not self._signing and not self.attempted and self.peers.get(peer.route) is peer)
+
+    def _reprobe_case(self, old, deadline):
+        self._case_recoveries += 1
+        child = _Peer(old.route)
+        self.peers[old.route] = child
+        self._read_missing(child)
+        while child.phase == 'discovering' and self.peers.get(old.route) is child:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Charging case did not return')
+            packet = self._receive(remaining)
+            if packet is not None:
+                self._feed(packet)
+                if child.model and child.model != old.model:
+                    raise _LinkChanged('Charging case identity changed')
+        if (self.peers.get(old.route) is not child or child.phase != 'discovered' or
+                not child.supported or child.paused or child.inbound or child.model != old.model or
+                child.active != old.active or child.staged != old.staged):
+            raise _LinkChanged('Charging case changed during discovery')
+        self._offer(child, old.asset_id % 65534 + 1)
+        return child
 
     def _identify(self, peer, kind, body):
         if kind == 0 and not body:
@@ -440,7 +475,9 @@ class UarpSession:
             # Signing may take longer than the Pico's 5 s lease. The main thread
             # continues receiving UARP and discards results on route loss.
             self._worker = ThreadPoolExecutor(max_workers=1)
-            self._signing = peer, self._worker.submit(airpods_case.personalize, challenge, request)
+            self._retire_signing = Event()
+            self._signing = peer, self._worker.submit(
+                airpods_case.personalize, challenge, request, self._retire_signing)
 
     def _publish_ticket(self):
         peer, job = self._signing
@@ -506,10 +543,15 @@ class UarpSession:
             self._apply(peer)
 
     def _transfer(self, peer, kind, body):
-        if kind == 6 and len(body) == 8 and peer.phase in SERVING:
+        if (kind == 0x0d and peer.phase == 'offered' and not peer.offer_acknowledged and
+                body == self.image.offer(peer.asset_id)):
+            peer.offer_acknowledged = True
+            peer.recheck_at = None
+        elif kind == 6 and len(body) == 8 and peer.phase in SERVING:
             self._range(peer, body)
         elif kind == 8 and body in (b'\x00\x01', b'\x00\x02'):
             peer.paused = body[1] == 1
+            peer.recheck_at = None
             self._send(peer, 0x0e, body)
             self._read_case_asset(peer)
         elif kind == 9 and len(body) == 4:
@@ -627,6 +669,11 @@ class UarpSession:
                 peer.phase = 'verified' if _build(peer.active) == catalog_build else 'not-active'
         return self._results()
 
+    def _offer(self, peer, asset_id):
+        peer.asset_id = asset_id
+        peer.phase = 'offered'
+        self._send(peer, 5, self.image.offer(asset_id))
+
     def install(self, verified_stream, catalog_build, *, before_apply=None, attempted_models=(),
                 discovery_timeout=15, timeout_s=3600, idle_timeout=120):
         if not all(math.isfinite(t) and t > 0 for t in (timeout_s, idle_timeout)):
@@ -666,14 +713,23 @@ class UarpSession:
                 elif peer.staged == image.version:
                     self._apply(peer)
                 else:
-                    peer.asset_id = (first_id - 1 + index) % 65534 + 1
-                    peer.phase = 'offered'
-                    self._send(peer, 5, image.offer(peer.asset_id))
+                    self._offer(peer, (first_id - 1 + index) % 65534 + 1)
             self._last_progress = time.monotonic()
             while any(p.phase not in TERMINAL for p in selected):
                 remaining = min(deadline, self._last_progress + idle_timeout) - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError('Timed out waiting for AirPods firmware update progress')
+                if self.case_only and selected[0].recheck_at is not None:
+                    child = selected[0]
+                    wait = child.recheck_at - time.monotonic()
+                    if not self._can_reprobe(child):
+                        child.recheck_at = None
+                    elif wait <= 0:
+                        selected[0] = self._reprobe_case(child, min(deadline, self._last_progress + idle_timeout,
+                                                                   time.monotonic() + 15))
+                        continue
+                    else:
+                        remaining = min(remaining, wait)
                 packet = self._receive(min(.1, remaining) if self._signing else remaining)
                 if packet is not None:
                     self._feed(packet)
@@ -689,5 +745,6 @@ class UarpSession:
                     peer.phase = 'interrupted'
         finally:
             if self._worker:
+                self._retire_signing.set()
                 self._worker.shutdown(wait=False, cancel_futures=True)
         return self._results()

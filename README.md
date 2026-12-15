@@ -10,6 +10,10 @@ app on supported AirPods.
 · [NTPods for Windows](https://github.com/Ripthulhu/ntpods/releases/tag/dongle-nightly)
 · [Release notes and checksums](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
 
+[What's in 0.2.0](docs/releases/0.2.0.md) covers the higher-precision stereo
+encoder, AirPods firmware updates through the Pico, microphone restarts
+and new case events for Windows.
+
 ## What do I need?
 
 | What you want to do | What you need |
@@ -60,7 +64,7 @@ three seconds of darkness before the LED returns to its connection indication.
 
 ## Feature availability
 
-The following covers the **0.1.79 source tree**. Check the version on the
+The following covers the **0.2.0 source tree**. Check the version on the
 [release page](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
 and use the CLI from the same release as the UF2. A model can support settings
 without supporting head tracking or updates.

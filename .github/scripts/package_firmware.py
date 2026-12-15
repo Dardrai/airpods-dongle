@@ -26,7 +26,7 @@ PAYLOADS = FIRMWARE | {"COMMIT.txt", "COMPILER.txt", "BUILD.json", "SOURCES.json
 CLI_FILES = ("tools/airpods.py", "tools/audio_diagnostics.py", "tools/airpods_att.py", "tools/airpods_hearing.py",
              "tools/airpods_battery.py", "tools/airpods_export.py", "tools/airpods_mtic.py",
              "tools/airpods_catalog.py", "tools/airpods_case.py", "tools/airpods_update.py", "tools/airpods_update_usb.py", "tools/airpods_uarp.py",
-             "tools/dongle_protocol.py", "docs/CLI.md", "docs/USB-CONTROL.md", "LICENSE", "LICENSE.Apache-2.0",
+             "tools/dongle_protocol.py", "tools/apple-root-ca.pem", "docs/CLI.md", "docs/USB-CONTROL.md", "LICENSE", "LICENSE.Apache-2.0",
              "docs/CONTROL-EXTENSIONS.md", "docs/HOST-VOLUME.md", "docs/VOLUME-EVIDENCE.md",
              "docs/AUDIO-CONTINUITY.md", "protocol/dongle-protocol.json", "docs/releases/0.1.66.md",
              "docs/releases/0.1.65.md", "docs/GAME-TRANSITION.md", "docs/SETTINGS-PARITY.md",
@@ -360,6 +360,8 @@ def self_test():
                 require(target.is_relative_to(extracted) and target.is_file(),
                         f"Missing packaged link in {doc.name}: {link}")
         cli = str(extracted / "tools/airpods.py")
+        subprocess.run([sys.executable, "-B", "-c", "import airpods_case; airpods_case._signing_context()"],
+                       cwd=extracted / "tools", check=True)
         help_text = subprocess.check_output([sys.executable, cli, "help"], text=True)
         require("settings" in help_text, "Packaged CLI help failed")
         for setting in ("en352-protection", "gain-swipe", "loud-sound-reduction", "game-mode", "eq-low", "hearing-aid", "accommodations-preset", "transparency-tone"):

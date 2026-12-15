@@ -2,6 +2,9 @@
 #include "media_control.h"
 #include "dongle_control.h"
 #include "dongle_rpc.h"
+#include "uac.h"
+#include "../btstack/btstack_aacp.h"
+#include "../btstack/btstack_avdtp_source.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -10,7 +13,6 @@
 #if AIRPODS_HEAD_TRACKING
 #include "dongle_protocol_spec.h"
 #include "motion_usb.h"
-#include "uac.h"
 #endif
 
 #define MEDIA_QUEUE_LENGTH 8u
@@ -176,7 +178,10 @@ void usb_media_task(void) {
         media_event_t event = queue[r % MEDIA_QUEUE_LENGTH];
         bool volume = event.usage==0x00e9 || event.usage==0x00ea;
         bool takeover_pause = event.usage==0x00b1 && !event.automatic;
-        if (event.generation != state || ((volume || event.automatic || takeover_pause) &&
+        // A USB close or mic open can beat the next Bluetooth poll. Play still needs to work with OUT closed.
+        bool stale_wear = event.automatic && (!aacp_audio_owned() || usb_mic_requested() ||
+                                              (event.usage == 0x00b1 && !get_usb_streaming()));
+        if (event.generation != state || stale_wear || ((volume || event.automatic || takeover_pause) &&
             (event.intent_epoch != atomic_load_explicit(event.automatic ? &automatic_epoch : takeover_pause ? &pause_epoch : &volume_epoch,
                                                        memory_order_acquire) ||
              (int32_t)(time_us_32()-event.deadline)>=0))) {

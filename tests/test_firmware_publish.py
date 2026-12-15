@@ -21,7 +21,7 @@ class ReleaseNotesTests(unittest.TestCase):
         commit = "a" * 40
         environment = dict(GITHUB_REPOSITORY=release.REPOSITORY, RELEASE_COMMIT=commit,
                            RELEASE_TAG="v0.1.65-aaaaaaaaaaaa", FIRMWARE_VERSION="0.1.65")
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, environment), \
+        with tempfile.TemporaryDirectory() as temporary, patch.object(os, "environ", dict(os.environ, **environment)), \
                 patch.object(release, "ROOT", Path(temporary)), \
                 patch.object(release, "gh_git_commit", return_value=commit), \
                 patch.object(release, "validate_package", return_value={}), \

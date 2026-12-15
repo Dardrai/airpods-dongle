@@ -7,7 +7,10 @@ signs the measurements. The case checks Apple's signature before installation.
 import base64
 import hashlib
 import http.client
+from pathlib import Path
 import plistlib
+import ssl
+from threading import Event
 import struct
 import time
 import xml.etree.ElementTree as ET
@@ -165,16 +168,34 @@ def _check_ticket(ticket, req):
             _check(_der_value(part, b'DGST', 4) == req[key]['Digest'])
 
 
-def _post(xml):
-    conn = http.client.HTTPSConnection('gs.apple.com', timeout=12)
+def _signing_context():
+    # gs.apple.com uses Apple's own CA, absent from some Windows trust stores.
+    # Scope the published Apple root to TSS. Keep normal hostname and chain checks.
+    pem = Path(__file__).with_name('apple-root-ca.pem').read_text(encoding='ascii')
+    root = ssl.PEM_cert_to_DER_cert(pem)
+    if hashlib.sha256(root).hexdigest() != 'b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024':
+        raise ssl.SSLError('Apple signing root does not match the published certificate')
+    return ssl.create_default_context(cadata=root)
+
+
+def _request(xml):
+    conn = http.client.HTTPSConnection('gs.apple.com', timeout=12, context=_signing_context())
     deadline = time.monotonic() + 30
     try:
-        conn.request('POST', '/TSS/controller?action=2', body=xml,
-                     headers={'Content-Type': 'text/xml; charset=utf-8', 'Accept-Encoding': 'identity'})
+        headers = {'Accept-Encoding': 'identity'}
+        if xml is not None:
+            headers['Content-Type'] = 'text/xml; charset=utf-8'
+        conn.request('HEAD' if xml is None else 'POST', '/TSS/controller?action=2', body=xml, headers=headers)
         sock = conn.sock
         with conn.getresponse() as response:
-            if response.status != 200:
-                raise RuntimeError(f'Apple case signing returned HTTP {response.status}')
+            status = response.status
+            # A server requiring authentication or rejecting HEAD is reachable.
+            if xml is None and (200 <= status < 300 or status in (401, 405)):
+                return
+            if status in (408, 429, 500, 502, 503, 504):
+                raise ConnectionError(f'Apple case signing returned HTTP {status}')
+            if status != 200:
+                raise RuntimeError(f'Apple case signing returned HTTP {status}')
             data = bytearray()
             while not response.isclosed():
                 left = deadline - time.monotonic()
@@ -187,16 +208,47 @@ def _post(xml):
                 data.extend(chunk)
                 if len(data) > MAX_REPLY:
                     raise RuntimeError('Apple case signing reply too large')
+            if isinstance(response.length, int) and response.length > 0:
+                raise ConnectionError('Apple case signing reply was truncated')
             return bytes(data)
+    except (http.client.IncompleteRead, http.client.RemoteDisconnected) as error:
+        raise ConnectionError('Apple case signing connection closed early') from error
     except http.client.HTTPException as error:
         raise RuntimeError('Could not read the Apple case signing reply') from error
     finally:
         conn.close()
 
 
-def personalize(challenge, req):
-    """Only immutable inputs enter the network worker. USB stays on its owner thread."""
-    response = _post(plistlib.dumps(req, sort_keys=False))
+def _exchange(xml=None, retired=None):
+    # Retry only network failures, never a rejected ticket or a failed TLS check.
+    retired = retired if retired is not None else Event()
+    for attempt in range(1, 4):
+        if retired.is_set():
+            break
+        try:
+            return _request(xml)
+        except ssl.SSLError:
+            raise
+        except OSError:
+            if attempt == 3:
+                raise
+            if retired.wait(attempt):
+                break
+    raise RuntimeError('Case signing challenge retired')
+
+
+def preflight():
+    """Check reachability without sending any case data."""
+    _exchange()
+
+
+def _post(xml, retired=None):
+    return _exchange(xml, retired)
+
+
+def personalize(challenge, req, retired=None):
+    """USB stays on its owner thread. The worker only observes the cancellation event."""
+    response = _post(plistlib.dumps(req, sort_keys=False), retired)
     prefix = b'STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING='
     if not response.startswith(prefix):
         raise RuntimeError('Apple did not issue a case signing ticket')

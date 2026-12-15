@@ -121,7 +121,7 @@ static void game_ready(void) {
     ready();
 }
 static void game_packet(uint32_t wait_us,uint32_t gap_us) {
-    if (wait_us>20000u || gap_us>40000u) ++bitrate_pressure;
+    if (wait_us>20000u) ++bitrate_pressure;
     playback_bitrate_game_packet(wait_us,gap_us);
 }
 static void test_game_transport_episodes(void) {
@@ -173,7 +173,10 @@ static void test_game_transport_episodes(void) {
     assert(playback_bitrate.target==220000);
     // Without a can-send wait, a delayed source alone is insufficient.
     game_ready();
-    for(unsigned sec=0;sec<4;++sec) {game_packet(0,10000);game_packet(0,54695);window(0,0);}
+    for(unsigned sec=0;sec<4;++sec) {
+        game_packet(0,10000);game_packet(0,54695);
+        game_packet(0,10000);game_packet(1000,54695);window(0,0);
+    }
     assert(playback_bitrate.target==255200 && !playback_bitrate.bad_windows);
     // A corroborated late send still counts when its gap exceeds the target. Restart drops its evidence.
     game_ready();game_packet(52000,63000);
