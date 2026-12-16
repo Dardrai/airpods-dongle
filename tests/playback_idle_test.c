@@ -11,8 +11,10 @@ void bt_hci_priority_transition(enum priority_reason reason) {
 #include <stdio.h>
 #include <string.h>
 #include "../src/tinyusb/dongle_protocol.h"
+#define AVDTP_SI_SUSPEND 2
 #include "playback_restart_state.inc"
 static bool playback_restart_poll(uint32_t time);
+static bool playback_restart_transport_current(void);
 static bool playback_restart_current(void);
 static bool playback_restart_automatic(void);
 #include "../src/btstack/playback_pcm.h"
@@ -35,7 +37,6 @@ static playback_adjust_t playback_adjust;
 #define PLAYBACK_TRANSITION_MS 3000u
 #define SUSPEND_RECOVERY_TIMEOUT_MS 3000u
 #define AVDTP_SI_START 1
-#define AVDTP_SI_SUSPEND 2
 #define AVDTP_SI_ACCEPT_START 3
 #define AVDTP_SI_OPEN 4
 #define AVDTP_SI_SET_CONFIGURATION 5
@@ -146,6 +147,7 @@ static uint32_t usb_mic_generation;
 static uint32_t usb_mic_request_generation(void) {return usb_mic_generation;}
 static uint32_t aacp_audio_ownership_epoch(void) {return ownership_epoch;}
 static uint32_t aaceld_bitrate = 256000;
+static uint32_t actual_bitrate = 220000;
 static uint16_t pcm_frame_samples = 480, active_slot_count = 16;
 static unsigned audio_timer_interval = 10;
 static playback_pcm_t playback_pcm;
@@ -200,9 +202,9 @@ static void btstack_run_loop_add_timer(btstack_timer_source_t *t) { t->active = 
 static void btstack_run_loop_set_timer_context(btstack_timer_source_t *t, void *context) { t->context = context; }
 static void btstack_run_loop_set_timer_handler(btstack_timer_source_t *t, void (*handler)(btstack_timer_source_t *)) { (void)t; (void)handler; }
 static void avdtp_audio_timeout_handler(btstack_timer_source_t *t) { (void)t; }
-static int media_mtu=986, sbc_frame_bytes=118;
+static int media_mtu=986, sbc_frame_bytes=118, sdk_sbc_frame_bytes;
 static int avdtp_max_media_payload_size(unsigned cid, unsigned seid) { assert(cid == 10 && seid == 5); return media_mtu; }
-static int btstack_sbc_encoder_sbc_buffer_length(void) {return sbc_frame_bytes;}
+static int btstack_sbc_encoder_sbc_buffer_length(void) {return sdk_sbc_frame_bytes;}
 static void aacp_disconnect(void) { }
 static unsigned a2dp_source_disconnect(unsigned cid) { assert(cid == 10); ++closes; return 0; }
 static unsigned avdtp_source_suspend(unsigned cid, unsigned seid) { assert(cid == 10 && seid == 5); ++suspends; return suspend_error; }
@@ -227,7 +229,6 @@ static bool aaceld_encoder_init(void) {
     return encoder_ready;
 }
 static bool usb_mic_requested(void) { return mic_requested; }
-static void usb_media_cancel_volume(void) {}
 static unsigned volume_ownership_losses;
 static void bluetooth_volume_ownership_lost(void) { ++volume_ownership_losses; }
 static bool aacp_mic_requested(void) { return mic_requested || call_capture; }
@@ -297,7 +298,7 @@ static void fixture(void) {
     reconnect_automatic=false;atomic_store(&usb_program_stamp,0);
     claim_since=0;claim_stage=0;claim_cancels=0;
     cur_codec = 4;
-    media_mtu=986;sbc_frame_bytes=118;
+    media_mtu=986;sbc_frame_bytes=118;sdk_sbc_frame_bytes=0;
     game_eligible=false; playback_game=(playback_game_t){0};
 }
 static void suspend_idle(void) {
@@ -693,6 +694,29 @@ static void automatic_usb_restart_confirms_fresh_program(void) {
         assert(manual_restart.phase==RESTART_SUBMITTED);
     }
 }
+static void automatic_suspend_is_not_queued_twice(void) {
+    manual_restart_fixture(false);
+    playback_game=(playback_game_t){.target=150};
+    playback_transport_recover(&media_tracker);
+    assert(suspends==1 && manual_restart.awaiting==AVDTP_SI_SUSPEND);
+    audio_owned=false;
+    dongle_playback_ownership_changed(false);
+    assert(suspends==1 && manual_restart.phase==RESTART_CANCELLED &&
+           manual_restart.awaiting==AVDTP_SI_SUSPEND);
+    playback_idle_poll(++now);
+    assert(suspends==1 && !closes);
+    accept(AVDTP_SI_SUSPEND,5);
+    assert(suspends==1 && !closes && !manual_restart.awaiting);
+
+    manual_restart_fixture(false);
+    playback_transport_recover(&media_tracker);
+    ++usb_playback_revision; // Cancel after submission but before its ACK.
+    assert(playback_restart_poll(++now));
+    playback_idle_poll(++now);
+    assert(suspends==1 && !closes && manual_restart.awaiting==AVDTP_SI_SUSPEND);
+    accept(AVDTP_SI_SUSPEND,5);
+    assert(suspends==1 && !closes && !manual_restart.awaiting);
+}
 
 static void cancelled_restart_keeps_its_local_suspend_boundary(void) {
     uint8_t out[8];
@@ -705,7 +729,11 @@ static void cancelled_restart_keeps_its_local_suspend_boundary(void) {
         assert(manual_restart.phase==RESTART_SUSPEND && suspends==1);
         if(timed_out) {
             now+=PLAYBACK_TRANSITION_MS;
-            assert(!playback_restart_poll(now) && manual_restart.phase==RESTART_UNCONFIRMED);
+            // The physical Suspend outcome is unknown. Close this transport
+            // rather than queuing another command or starting over it.
+            assert(playback_restart_poll(now) && closes==1 &&
+                   manual_restart.phase==RESTART_CANCELLED && !manual_restart.awaiting);
+            continue;
         }
         if(change==0) {
             // Both USB edges can arrive while our recovery SUSPEND is still in flight.
@@ -713,7 +741,7 @@ static void cancelled_restart_keeps_its_local_suspend_boundary(void) {
             set_usb_streaming(true);
         } else ++control_session; // Control can reopen without replacing the media channel.
         playback_idle_poll(++now);
-        assert(manual_restart.phase==(timed_out ? RESTART_UNCONFIRMED : RESTART_CANCELLED) && !starts);
+        assert(manual_restart.phase==RESTART_CANCELLED && !starts);
         accept(AVDTP_SI_SUSPEND,5);
         assert(!media_tracker.streaming && !manual_restart.awaiting);
         // This was our own stop: the already resumed USB input needs no third edge.
@@ -734,6 +762,63 @@ static void cancelled_restart_keeps_its_local_suspend_boundary(void) {
     set_usb_streaming(true);
     playback_idle_poll(++now);
     assert(starts==1); // A cancelled restart cannot manufacture input demand.
+}
+
+static void cancelled_restart_returns_its_accepted_stop_to_idle(void) {
+    uint8_t out[8];
+    for(unsigned kind=0;kind<3;++kind) for(unsigned change=0;change<5;++change) {
+        if(!kind && change==4) continue; // Only a manual request can retry a rejected Start.
+        manual_restart_fixture(kind==2);
+        if(!kind) playback_transport_recover(&media_tracker);
+        else assert(dongle_playback_restart_audio(true,72,out)==DONGLE_ACCEPTED);
+        accept(AVDTP_SI_SUSPEND,5);
+        if(change>=3) {
+            playback_idle_poll(++now);
+            assert(starts==1 && manual_restart.awaiting==AVDTP_SI_START);
+            if(change==3) {
+                ++usb_mic_generation;
+                playback_idle_poll(++now);
+                assert(starts==1 && manual_restart.phase==RESTART_CANCELLED);
+            }
+            uint8_t reject[8]={0,0,0,10,0,5,1,AVDTP_SI_START};
+            signaling_command_rejected(reject,sizeof reject);
+            if(change==4) {
+                assert(dongle_playback_restart_audio(true,73,out)==DONGLE_ACCEPTED);
+                ++usb_mic_generation;
+            }
+        } else if(change==0) ++usb_mic_generation; // Capture opened and closed between polls.
+        else if(change==1) ++control_session;
+        else playback_encoder_invalidate();
+        unsigned sent=starts;
+        restart_worker_busy=true;
+        playback_idle_poll(++now);
+        assert(starts==sent && !media_tracker.streaming);
+        restart_worker_busy=false;
+        playback_idle_poll(++now);
+        playback_idle_poll(++now);
+        assert(manual_restart.phase==RESTART_CANCELLED && !manual_restart.stopped);
+        assert(starts==sent+1 && playback_idle_phase==PLAYBACK_STARTING && !media_tracker.streaming);
+        accept(AVDTP_SI_START,5);
+        assert(media_tracker.streaming && manual_restart.phase==RESTART_CANCELLED && !closes);
+    }
+
+    for(unsigned fence=0;fence<6;++fence) {
+        manual_restart_fixture(false);
+        playback_transport_recover(&media_tracker);
+        accept(AVDTP_SI_SUSPEND,5);
+        ++control_session;
+        switch(fence) {
+            case 0: local_accept=false;accept(AVDTP_SI_SUSPEND,5);local_accept=true;break;
+            case 1: ++endpoint.l2cap_media_cid;break;
+            case 2: playback_restart_channel_changed();break;
+            case 3: set_usb_streaming(false);break;
+            case 4: audio_owned=false;++ownership_epoch;break;
+            case 5: playback_released=true;break;
+        }
+        for(unsigned i=0;i<5;++i)playback_idle_poll(++now);
+        assert(!starts && !media_tracker.streaming && !closes);
+        if(fence==0) assert(playback_peer_suspended);
+    }
 }
 
 static void cancelled_restart_keeps_peer_and_transport_fences(void) {
@@ -796,6 +881,10 @@ static void cancelled_start_fixture(unsigned kind) {
 static void cancelled_restart_reconciles_its_accepted_start(void) {
     for(unsigned kind=0;kind<3;++kind) {
         cancelled_start_fixture(kind);
+        if(kind<2) {
+            playback_idle_poll(++now);
+            assert(starts==1 && manual_restart.awaiting==AVDTP_SI_START && !closes);
+        }
         accept(AVDTP_SI_START,5);
         assert(manual_restart.phase==RESTART_CANCELLED && !media_tracker.streaming);
         assert(manual_restart.reconciling && playback_restart_blocks_send());
@@ -811,6 +900,14 @@ static void cancelled_restart_reconciles_its_accepted_start(void) {
         accept(AVDTP_SI_START,5);
         assert(media_tracker.streaming && manual_restart.phase==RESTART_CANCELLED);
     }
+    for(unsigned kind=0;kind<2;++kind) {
+        cancelled_start_fixture(kind);
+        now=manual_restart.since+PLAYBACK_TRANSITION_MS-1;
+        playback_idle_poll(now);
+        assert(starts==1 && !closes && !media_tracker.streaming);
+        playback_idle_poll(++now);
+        assert(starts==1 && closes==1 && !manual_restart.awaiting);
+    }
 }
 
 static void cancelled_start_cleanup_preserves_peer_intent(void) {
@@ -820,11 +917,14 @@ static void cancelled_start_cleanup_preserves_peer_intent(void) {
         accept(AVDTP_SI_START,5);
         if(!before) {local_accept=false;accept(AVDTP_SI_SUSPEND,5);local_accept=true;}
         uint32_t peer_revision=playback_peer_suspend_revision;
+        // This case still has a physical local stop waiting for a grant.
+        endpoint.suspend_stream=1;
         playback_idle_poll(++now);
         assert(starts==1 && !media_tracker.streaming && manual_restart.reconciling);
         if(usb_edge) {set_usb_streaming(false);set_usb_streaming(true);}
         playback_idle_poll(++now);
         assert(starts==1); // No Start until the queued local stop has completed.
+        endpoint.suspend_stream=0;
         accept(AVDTP_SI_SUSPEND,5);
         assert(!manual_restart.reconciling && playback_peer_suspended);
         assert(playback_peer_suspend_revision==peer_revision);
@@ -848,6 +948,63 @@ static void cancelled_start_cleanup_preserves_peer_intent(void) {
     playback_idle_poll(++now);assert(starts==1 && playback_restart_blocks_send());
     accept(AVDTP_SI_SUSPEND,5);playback_idle_poll(++now);
     assert(starts==2 && !playback_peer_suspended && !closes);
+}
+
+#ifdef PLAYBACK_SDK_CROSSED
+extern void avdtp_crossed_peer(bool start, bool sent);
+extern void avdtp_crossed_complete(void);
+#endif
+
+// For a matching peer command the SDK may retire the local command without
+// emitting a second accept. Exercise the two orders around its send grant.
+static void crossed_restart_retires_only_an_idle_local_command(void) {
+    for (unsigned kind=0;kind<3;++kind) for (unsigned sent=0;sent<2;++sent) {
+        bool start=kind==1;
+        if (kind==2) {
+            cancelled_start_fixture(0);
+            accept(AVDTP_SI_START,5); // Local cleanup must also preserve the peer pause.
+            assert(manual_restart.reconciling);
+        } else {
+            manual_restart_fixture(false);
+            playback_transport_recover(&media_tracker);
+            if (start) {accept(AVDTP_SI_SUSPEND,5);playback_idle_poll(++now);}
+        }
+        uint8_t signal=start ? AVDTP_SI_START : AVDTP_SI_SUSPEND;
+        assert(manual_restart.awaiting==signal);
+        endpoint.start_stream=start && !sent;
+        endpoint.suspend_stream=!start && !sent;
+        endpoint.initiator_config_state=sent;
+#ifdef PLAYBACK_SDK_CROSSED
+        avdtp_crossed_peer(start,sent);
+#endif
+        local_accept=false;accept(signal,5);local_accept=true;
+        playback_idle_poll(++now);
+        assert(manual_restart.awaiting==signal && !closes);
+#ifdef PLAYBACK_SDK_CROSSED
+        avdtp_crossed_complete();
+#endif
+        endpoint.start_stream=endpoint.suspend_stream=endpoint.initiator_config_state=0;
+        playback_idle_poll(++now);
+        assert(!manual_restart.awaiting && !manual_restart.reconciling && !closes);
+        assert(media_tracker.streaming==start && playback_peer_suspended==!start);
+        now+=PLAYBACK_TRANSITION_MS;playback_idle_poll(now);
+        assert(!closes && media_tracker.streaming==start);
+        if (start) {local_accept=false;accept(AVDTP_SI_SUSPEND,5);local_accept=true;}
+        unsigned previous_starts=starts, previous_stops=suspends;
+        set_usb_streaming(false);set_usb_streaming(true);
+        playback_idle_poll(++now);assert(starts==previous_starts+1);
+        accept(AVDTP_SI_START,5);
+        assert(media_tracker.streaming && suspends==previous_stops && !closes);
+    }
+    // A genuinely outstanding response still owns its original deadline.
+    manual_restart_fixture(false);playback_transport_recover(&media_tracker);
+    accept(AVDTP_SI_SUSPEND,5);playback_idle_poll(++now);
+    endpoint.initiator_config_state=1;
+    local_accept=false;accept(AVDTP_SI_START,5);local_accept=true;
+    now=manual_restart.since+PLAYBACK_TRANSITION_MS-1;playback_idle_poll(now);
+    assert(!closes && manual_restart.awaiting==AVDTP_SI_START);
+    playback_idle_poll(++now);assert(closes==1 && !manual_restart.awaiting);
+    endpoint.initiator_config_state=0;
 }
 
 static void cancelled_start_cleanup_is_bounded_and_transport_scoped(void) {
@@ -876,6 +1033,36 @@ static void cancelled_start_cleanup_is_bounded_and_transport_scoped(void) {
     assert(starts==1 && !media_tracker.streaming && !closes);
     audio_owned=true;++ownership_epoch;dongle_playback_ownership_changed(true);
     playback_idle_poll(++now);assert(starts==2);
+}
+
+static void late_start_before_input_change_requires_a_new_stop(void) {
+    uint8_t out[8];
+    for (unsigned relay=0;relay<=1;++relay) for (unsigned retry=0;retry<=1;++retry) {
+        manual_restart_fixture(relay);
+        game_eligible=true;
+        playback_game=(playback_game_t){.target=150,.phase=GAME_OFF};
+        assert(dongle_playback_restart_audio(true,72,out)==DONGLE_ACCEPTED);
+        accept(AVDTP_SI_SUSPEND,5);playback_idle_poll(++now);
+        now+=PLAYBACK_TRANSITION_MS;
+        assert(!playback_restart_poll(now) && manual_restart.phase==RESTART_UNCONFIRMED);
+        accept(AVDTP_SI_START,5);
+        playback_idle_poll(++now);
+        assert(!media_tracker.streaming && endpoint.state==AVDTP_STREAM_ENDPOINT_STREAMING);
+        assert(!manual_restart.awaiting && starts==1 && suspends==1);
+        if (retry) {
+            atomic_store(&usb_program_stamp,now+1);
+            assert(dongle_playback_restart_audio(true,73,out)==DONGLE_ACCEPTED);
+        }
+        // The input changes after the late ACK, possibly before the retry's first poll.
+        if (relay) {bridge_phone_stop();bridge_phone_start_requested();}
+        else {set_usb_streaming(false);set_usb_streaming(true);}
+        playback_idle_poll(++now);
+        assert(manual_restart.reconciling && starts==1 && suspends==2 && !media_tracker.streaming);
+        accept(AVDTP_SI_SUSPEND,5);playback_idle_poll(++now);
+        assert(starts==2 && !manual_restart.reconciling && !media_tracker.streaming);
+        accept(AVDTP_SI_START,5);
+        assert(media_tracker.streaming && manual_restart.phase==RESTART_CANCELLED && !closes);
+    }
 }
 
 static void manual_restart_reconciles_only_its_own_stop(void) {
@@ -955,13 +1142,11 @@ static void manual_restart_reconciles_only_its_own_stop(void) {
         }
         manual_restart_fixture(relay);
         assert(dongle_playback_restart_audio(true,7,out)==DONGLE_ACCEPTED);
-        now+=PLAYBACK_TRANSITION_MS; assert(!playback_restart_poll(now));
+        now+=PLAYBACK_TRANSITION_MS;
+        assert(playback_restart_poll(now) && closes==1 &&
+               manual_restart.phase==RESTART_CANCELLED && !manual_restart.awaiting);
         accept(AVDTP_SI_SUSPEND,5); // Local stop acknowledgement arrived after timeout.
-        assert(manual_restart.phase==RESTART_UNCONFIRMED && !media_tracker.streaming && !starts);
-        atomic_store(&usb_program_stamp,now+1);
-        assert(dongle_playback_restart_audio(true,8,out)==DONGLE_ACCEPTED);
-        playback_idle_poll(++now);assert(starts==1 && suspends==1);
-        accept(AVDTP_SI_START,5);assert(manual_restart.phase==RESTART_PRIMING && media_tracker.streaming);
+        assert(manual_restart.phase==RESTART_CANCELLED && !media_tracker.streaming && !starts);
     }
     manual_restart_fixture(false);
     now=200;
@@ -1053,7 +1238,7 @@ static void sbc_start_requires_one_complete_frame(void) {
     for(unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
         fixture();a2dp_demo_timer_stop(&media_tracker);
         cur_codec=1;media_mtu=sizes[i];
-        assert(btstack_sbc_encoder_sbc_buffer_length()==118);
+        assert(btstack_sbc_encoder_sbc_buffer_length()==0); // SDK has not encoded its first frame.
         bool fits=media_mtu>=119; // One-byte SBC header plus a whole 118-byte frame.
         assert(a2dp_demo_timer_start(&media_tracker)==fits);
         assert(media_tracker.streaming==fits && media_tracker.audio_timer.active==fits);
@@ -1373,11 +1558,15 @@ int main(void) {
     call_output_ownership();
     manual_restart_verifies_program_on_the_original_input();
     automatic_usb_restart_confirms_fresh_program();
+    automatic_suspend_is_not_queued_twice();
     cancelled_restart_keeps_its_local_suspend_boundary();
+    cancelled_restart_returns_its_accepted_stop_to_idle();
     cancelled_restart_keeps_peer_and_transport_fences();
     cancelled_restart_reconciles_its_accepted_start();
+    crossed_restart_retires_only_an_idle_local_command();
     cancelled_start_cleanup_preserves_peer_intent();
     cancelled_start_cleanup_is_bounded_and_transport_scoped();
+    late_start_before_input_change_requires_a_new_stop();
     manual_restart_reconciles_only_its_own_stop();
     phone_output_recovers_without_losing_input();
     usb_onset_survives_restart();

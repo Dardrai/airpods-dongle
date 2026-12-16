@@ -113,13 +113,30 @@ return to 255.2 or 256 kb/s CBR. A 256 kb/s peer that permits variable rates
 leaves 255.2 kb/s for local CBR after reserving one alignment byte per frame.
 At both budgets the profiled 48 kHz, 480-sample Q31 encoder uses the
 [LibrePods stereo rule](https://github.com/Ripthulhu/librepods/blob/36bd93db73230db9a80fe48bd24f0927693e5b34/android/app/src/main/cpp/eld/owned_fdk_stereo.inc)
+with a narrow exception for broadband accompaniment
 when every linear masking threshold in one channel rounds to zero. That
 channel can use a 2⁻⁴⁵ floor if it retains measurable energy and both spectra
-are sparse. Silence, broadband input and lower adaptive budgets keep 2⁻³³.
+are sparse. Against a broadband partner a narrow signal can use 2⁻⁴¹ if its
+peak band ends at or below 8 kHz and its peak energy is at or below 2⁻³³.
+Through 2 kHz the peak can be as high as 2⁻²⁹. The 7.8–8.6 kHz band
+straddles the cutoff. It uses 2⁻³⁶ for peaks at or below 2⁻³³. Silence,
+diffuse quiet input and lower adaptive budgets keep 2⁻³³.
 
 Each budget covers both channel orders, three quiet tones at −90 to −110
 dBFS opposite a strong 1,370 Hz tone, a same-frequency pair and two broadband
-controls. See `sparse_stereo` in the adaptive test’s `result.json` for waveform
+controls. Five further pulses test 1, 4 and 8 kHz against noise at 0.9 peak.
+Four more test the 7.2–7.8 kHz band at −110 dBFS. When all linear band
+energies round to zero and a single ±1 coefficient survives in a dominant
+band, the encoder limits gain overshoot of two steps or more using the
+original log energy. This leaves the packet size and bit allocation intact.
+At 7.5 kHz the host decoder measured 5.28 dB signal-to-error ratio and
+0.989 coherent gain at both budgets. Substantial waveform error remains
+even with the level close to unity. The test also checks 7.25, 7.45 and
+7.65 kHz in both ears. Five more pulses from 7,850 to 8,050 Hz check
+the band spanning 8 kHz. At 7,850 Hz and −110 dBFS the decoded signal
+went from silence to 0.898 coherent gain and 9.79 dB signal-to-error
+ratio with either channel order at both budgets.
+See `sparse_stereo` in the adaptive test’s `result.json` for waveform
 signal-to-error ratios, coherent gain and residual power between pulses.
 These measurements cover digital codec output only.
 

@@ -433,6 +433,143 @@ static void test_long_report_without_device_time(void) {
     assert(reports == 2 && output[14] == 2);
 }
 
+static void timed_pose(uint64_t timestamp, bool placeholder) {
+    uint8_t frame[96];
+    size_t n = make_report(frame, 3, 16, 1);
+    for (unsigned i = 0; i < 8; ++i) frame[21 + i] = (uint8_t)(timestamp >> (8 * i));
+    if (placeholder) memset(frame + 40, 0, 6);
+    head_motion_receive(frame, n, now);
+    usb_motion_task();
+}
+
+static void test_running_rate_boundary(void) {
+    const uint64_t ms = 1000000, previous = 22000 * ms;
+    for (unsigned wrap = 0; wrap < 2; ++wrap) {
+        setup(sizeof(motion_announcement));
+        if (wrap) { now = UINT32_MAX - 25; usb_motion_set_rate(50); head_motion_poll(now, 100, send); }
+        if (wrap) { // Moving the clock forward expired the first USB lease.
+            for (unsigned i = 0; i < 3; ++i) head_motion_poll(++now, 100, send);
+        }
+        timed_pose(previous, false);
+        uint32_t generation = head_motion_status().generation;
+        assert(reports == 1);
+        hid_ready = false;
+        timed_pose(previous + 20 * ms, false);
+        tx_ready = false;
+        head_motion_poll(++now, 30, send);
+        hid_ready = true;
+        usb_motion_task();
+        assert(reports == 2); // No accepted change yet.
+        hid_ready = false;
+        timed_pose(previous + 40 * ms, false);
+        uint8_t frame[96];
+        size_t n = make_report(frame, 3, 16, 1);
+        head_motion_receive(frame, n - 4, now);
+        tx_ready = true;
+        head_motion_poll(++now, 30, send);
+        hid_ready = true;
+        assert(!head_motion_receive(frame + n - 4, 4, now));
+        usb_motion_task();
+        assert(reports == 2);
+
+        now += 10;
+        timed_pose(10 * ms, true);
+        timed_pose(20 * ms, false);
+        timed_pose(20 * ms, false);
+        assert(reports == 2 && head_motion_status().generation == generation);
+        now += 33;
+        timed_pose(53 * ms, false);
+        assert(reports == 3 && head_motion_status().generation == generation + 1);
+        timed_pose(previous + 60 * ms, false); // Old clock tail cannot poison the new run.
+        now += 33;
+        timed_pose(86 * ms, false);
+        assert(reports == 4 && head_motion_status().generation == generation + 1);
+        now += 400;
+        timed_pose(490 * ms, false);
+        timed_pose(20 * ms, false);
+        timed_pose(53 * ms, false);
+        assert(reports == 5 && head_motion_status().generation == generation + 1);
+    }
+
+    setup(sizeof(motion_announcement));
+    timed_pose(previous, false);
+    uint32_t generation = head_motion_status().generation;
+    head_motion_poll(++now, 30, send);
+    timed_pose(20 * ms, false); // One delayed record, followed by continuous motion.
+    timed_pose(previous + 30 * ms, false);
+    timed_pose(50 * ms, false);
+    timed_pose(previous + 60 * ms, false);
+    assert(reports == 3 && head_motion_status().generation == generation);
+}
+
+static void test_delayed_clock_reset(void) {
+    const uint64_t ms = 1000000, previous = 22000 * ms;
+    const unsigned delays[] = {20, 230, 260, 1000};
+    for (unsigned i = 0; i < sizeof(delays) / sizeof(*delays); ++i) {
+        setup(sizeof(motion_announcement));
+        usb_motion_set_rate(100);
+        for (unsigned n = 0; n < 4; ++n) head_motion_poll(++now, 100, send);
+        assert(head_motion_status().rate_hz == 100);
+        timed_pose(previous, false);
+        uint32_t generation = head_motion_status().generation;
+        head_motion_poll(++now, 50, send);
+        assert(head_motion_status().rate_hz == 50);
+        now += delays[i];
+        timed_pose(20 * ms, false);
+        assert(reports == 1);
+        now += 20;
+        timed_pose(40 * ms, false);
+        assert(reports == 2 && head_motion_status().generation == generation + 1);
+        now += 220;
+        timed_pose(previous + 10 * ms, false);
+        assert(reports == 2);
+        timed_pose(260 * ms, false);
+        assert(reports == 3 && head_motion_status().generation == generation + 1);
+    }
+    // A trailing old-clock packet can be the first report after a slow switch.
+    setup(sizeof(motion_announcement));
+    timed_pose(previous, false);
+    uint32_t before = head_motion_status().generation;
+    head_motion_poll(++now, 30, send);
+    now += 260;
+    timed_pose(previous + 10 * ms, false);
+    assert(reports == 1);
+    timed_pose(20 * ms, false);
+    now += 33;
+    timed_pose(53 * ms, false);
+    assert(reports == 2 && head_motion_status().generation == before + 1);
+
+    // One timely old report, then the new pair straddles the confirmation window.
+    setup(sizeof(motion_announcement));
+    timed_pose(previous, false);
+    before = head_motion_status().generation;
+    head_motion_poll(++now, 30, send);
+    timed_pose(previous + 10 * ms, false);
+    now += 240;
+    timed_pose(20 * ms, false);
+    now += 33;
+    timed_pose(53 * ms, false);
+    assert(reports == 3 && head_motion_status().generation == before + 1);
+
+    // A pair split by a long stall cannot confirm the reset.
+    setup(sizeof(motion_announcement));
+    timed_pose(previous, false);
+    uint32_t generation = head_motion_status().generation;
+    head_motion_poll(++now, 30, send);
+    timed_pose(20 * ms, false);
+    now += 400;
+    timed_pose(53 * ms, false);
+    assert(reports == 1 && head_motion_status().generation == generation);
+    timed_pose(previous + 410 * ms, false);
+    assert(reports == 2 && head_motion_status().generation == generation);
+    now += 300;
+    timed_pose(60 * ms, false);
+    now += 33;
+    timed_pose(93 * ms, false);
+    timed_pose(previous + 743 * ms, false);
+    assert(reports == 3 && head_motion_status().generation == generation);
+}
+
 static void test_owned_motion_return(void) {
     uint8_t packet[96];
     setup(sizeof(motion_announcement));
@@ -705,4 +842,6 @@ int main(void) {
     for (unsigned i = 0; i < 4; ++i) head_motion_poll(now, HEAD_MOTION_GAME_MAX_HZ, send);
     feature(17, 1, 33333);
     test_owned_motion_return();
+    test_running_rate_boundary();
+    test_delayed_clock_reset();
 }

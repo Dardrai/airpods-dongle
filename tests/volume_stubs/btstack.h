@@ -11,8 +11,13 @@ enum {AVRCP_SUBEVENT_NOTIFICATION_VOLUME_CHANGED=1,AVRCP_SUBEVENT_SET_ABSOLUTE_V
  AVRCP_CTYPE_RESPONSE_ACCEPTED=9,AVRCP_CTYPE_RESPONSE_REJECTED=10,AVRCP_CTYPE_RESPONSE_NOT_IMPLEMENTED=8,
  AVRCP_CONTROLLER=0,ERROR_CODE_SUCCESS=0};
 enum {AVRCP_OPERATION_ID_VOLUME_UP=0x41,AVRCP_OPERATION_ID_VOLUME_DOWN=0x42};
+enum {AVCTP_CONNECTION_OPENED=0,AVCTP_W2_SEND_COMMAND=1,AVCTP_W2_RECEIVE_RESPONSE=2,
+ AVRCP_CMD_OPCODE_VENDOR_DEPENDENT=0,AVRCP_CTYPE_CONTROL=0,AVRCP_PDU_ID_SET_ABSOLUTE_VOLUME=0x50};
 typedef struct {
+ uint8_t state,command_opcode,command_type,pdu_id;
+ bool wait_to_send;
  uint8_t transaction_id,controller_last_confirmed_transaction_id;
+ bool (*controller_volume_can_send)(uint16_t cid,uint8_t level);
  uint32_t controller_volume_generation;
  bool controller_volume_active,controller_volume_interim;
 } avrcp_connection_t;

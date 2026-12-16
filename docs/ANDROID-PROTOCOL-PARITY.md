@@ -1,6 +1,6 @@
 # LibrePods features on the AirPods Dongle
 
-This guide compares the **0.2.0 Pico preview** with
+This guide compares the **0.2.1 Pico preview** with
 [LibrePods Pixel230, `36bd93db`](https://github.com/Ripthulhu/librepods/tree/36bd93db73230db9a80fe48bd24f0927693e5b34).
 The Pico talks directly to the AirPods. Use [the CLI](CLI.md) for the controls
 below or NTPods for Windows audio settings and spatial playback. LibrePods
@@ -36,7 +36,9 @@ for 48 kHz, 480-sample stereo AAC-ELD at 255.2 and 256 kb/s CBR.
 When a quiet tone accompanies a much stronger tone in the other ear, the
 linear masking threshold can round to zero while the quieter signal still
 has measurable energy. The encoder now preserves extra precision for those
-sparse bands. Ordinary broadband audio and silence keep the existing path.
+sparse bands. In 0.2.1 this also covers a narrow, quiet signal opposite
+loud broadband audio, including the band that spans 8 kHz. Silence and
+diffuse quiet signals keep the existing path.
 The [codec regression](../tools/codec_probe/README.md) checks both channel
 orders, decoded levels, gaps, stronger-channel quality and live bitrate changes.
 These checks measure the digital signal before it reaches the AirPods.

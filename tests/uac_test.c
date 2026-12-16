@@ -51,7 +51,7 @@ static bool inject_volume_set, bt_known;
 static bool volume_ready=true;
 static uint32_t ownership_epoch;
 static uint32_t aacp_audio_ownership_epoch(void) { return ownership_epoch; }
-static uint32_t media_generation, volume_cancels, seen_set_revision, media_sent, seen_receipt;
+static uint32_t media_generation, seen_set_revision;
 static uint8_t bt_volume;
 static unsigned starts, stops, pushes, reads, fifo_clears, mic_reads, mic_resets;
 static unsigned usb_tasks, media_tasks, debug_tasks, int_attempts, notifications, bt_sets;
@@ -133,10 +133,13 @@ void usb_descriptors_set_audio(bool enabled) {
     assert(usb_context && disconnects > connects);
     presented_audio = enabled; ++descriptor_changes;
 }
+#ifdef LINKED_USB_VOLUME
+extern void usb_media_set_available(bool available);
+extern uint32_t usb_media_generation(void);
+#else
 static void usb_media_set_available(bool available) { media_available = available; media_generation=((media_generation+2u)&~1u)|(uint32_t)available; }
 static uint32_t usb_media_generation(void) {return media_generation;}
-static uint32_t usb_media_volume_sent(void) {return media_sent;}
-static void usb_media_cancel_volume(void) {++volume_cancels;}
+#endif
 static void usb_media_task(void) { assert(usb_context); ++media_tasks; }
 static void debug_cdc_task(void) { assert(usb_context); ++debug_tasks; }
 static bool debug_cdc_terminal_connected(void) { return terminal_connected; }
@@ -152,7 +155,21 @@ static bool tud_audio_int_write(const audio_interrupt_data_t *data) {
     ++notifications;
     return true;
 }
-static bool *get_is_bt_sink_volume_changed_ptr(void) { return &bt_changed; }
+static bool native_readback_pending;
+#ifdef LINKED_USB_VOLUME
+#include "../src/btstack/bluetooth_volume.h"
+extern uint32_t btstack_run_loop_get_time_ms(void);
+static uint32_t get_absolute_time(void) {return btstack_run_loop_get_time_ms();}
+extern bool *get_is_bt_sink_volume_changed_ptr(void);
+extern bool get_bt_volume(uint8_t *level);
+extern bool bt_volume_usb_ready(void);
+extern bool bt_volume_native_readback_pending(void);
+extern void set_bt_volume_from_usb(int16_t,uint32_t,uint32_t,uint32_t);
+#else
+static uint32_t get_absolute_time(void) {return now/1000u;}
+static uint32_t bt_volume_channel_epoch(void) {return 1;}
+static uint8_t bt_volume_resume_gain(void) {return bt_known ? bt_volume : UINT8_MAX;}
+static bool *get_is_bt_sink_volume_changed_ptr(void) { assert(!usb_context);return &bt_changed; }
 static bool get_bt_volume(uint8_t *out) {
     uint8_t previous = bt_volume;
     if (inject_volume_set) {
@@ -165,12 +182,15 @@ static bool get_bt_volume(uint8_t *out) {
 }
 uint32_t usb_volume_set_revision(void);
 static bool bt_volume_usb_ready(void) {return volume_ready;}
-static void set_bt_volume_from_usb(int16_t db256,uint32_t revision,uint32_t generation,uint32_t receipt) {
-    seen_receipt=receipt;
+static bool bt_volume_native_readback_pending(void) {return native_readback_pending;}
+static void set_bt_volume_from_usb(int16_t db256,uint32_t revision,uint32_t generation,uint32_t received_ms) {
     assert(!usb_context && !interrupts_disabled && generation==media_generation);
+    assert(get_absolute_time()>=received_ms);
     assert(revision==usb_volume_set_revision());seen_set_revision=revision;
     last_bt_db256=db256;++bt_sets;
 }
+#endif
+static uint32_t to_ms_since_boot(uint32_t time) {return time;}
 static uint32_t save_and_disable_interrupts(void) {
     assert(!interrupts_disabled);
     interrupts_disabled = true;
@@ -217,7 +237,8 @@ static void fixture(void) {
     usb_descriptor_audio=presented_audio=true;usb_mode_reconnecting=false;usb_reconnect_at=0;
     disconnects=connects=descriptor_changes=0;
     terminal_connected=false;
-    volume_ready=true;media_generation=volume_cancels=seen_set_revision=media_sent=seen_receipt=0;
+    volume_ready=true;media_generation=seen_set_revision=0;
+    native_readback_pending=false;
     atomic_store(&volume_set_revision,0);atomic_store(&volume_set_generation,0);
     atomic_store(&need_change_bt_volume, false);
     for (unsigned i = 0; i < TU_ARRAY_SIZE(mute); ++i) { atomic_store(&mute[i], 0); atomic_store(&volume[i], 0); }
@@ -554,6 +575,23 @@ static void exact_usb_requests_and_resolution(void) {
     for (unsigned i = 0; i < 50; ++i) tinyusb_control_task();
     assert(bt_sets == 2);
 }
+static void cached_maximum_echo_before_playback(void) {
+    fixture();mount_host();
+    assert(read_volume()==0 && !usb_volume_set_revision());
+    host_volume(0);tinyusb_control_task();host_volume(read_volume());tinyusb_control_task();
+    assert(!bt_sets && !usb_volume_set_revision());
+    bt_known=true;bt_changed=true;bt_volume=31;tinyusb_control_task();
+    assert(read_volume()==bt_volume_to_usb(31));
+    host_volume(0);tinyusb_control_task();assert(bt_sets==1 && last_bt_db256==0);
+    // A re-enumerated endpoint can still cache the last host's maximum.
+    tud_umount_cb();mount_host();host_volume(read_volume());tinyusb_control_task();
+    assert(bt_sets==1);
+    host_volume(-6400);tinyusb_control_task();assert(bt_sets==2 && last_bt_db256==-6400);
+    fixture();mount_host();assert(read_volume()==0);
+    interface_alt(ITF_NUM_AUDIO_STREAMING_SPK,1,false);
+    int16_t pcm[]={100,100};assert(packet(pcm,sizeof(pcm),sizeof(pcm),1));
+    host_volume(0);tinyusb_control_task();assert(bt_sets==1 && last_bt_db256==0);
+}
 static void confirmed_shared_readbacks_never_echo(void) {
     fixture(); mount_host();
     bt_volume = 3; bt_changed = true; tinyusb_control_task(); service();
@@ -683,9 +721,8 @@ static void host_volume_proof_and_hold(void) {
     uint8_t invalid[]={0xff,0x7f};
     assert(!feature_set(AUDIO_FU_CTRL_VOLUME,0,invalid,2));
     assert(usb_volume_set_revision()==0);
-    media_sent=1;host_volume(-6400);assert(usb_volume_set_revision()==1 && usb_volume_set_generation()==session);
-    media_sent=2; // A second key transmitted after SET IRQ but before the main task.
-    tinyusb_control_task();assert(bt_sets==1 && seen_set_revision==1 && seen_receipt==1 && usb_volume_set_receipt()==1);
+    host_volume(-6400);assert(usb_volume_set_revision()==1 && usb_volume_set_generation()==session);
+    tinyusb_control_task();assert(bt_sets==1 && seen_set_revision==1);
     volume_ready=false;bt_known=true;bt_volume=80;bt_changed=true;
     tinyusb_control_task();assert(bt_changed && read_volume()==-6400);
     volume_ready=true;tinyusb_control_task();
@@ -698,6 +735,39 @@ static void host_volume_proof_and_hold(void) {
     ++ownership_epoch;
     tinyusb_control_task();assert(bt_sets==2);
     host_volume(-6000);tinyusb_control_task();assert(bt_sets==3 && seen_set_revision==5);
+}
+static void usb_set_waits_for_native_readback(void) {
+    fixture();mount_host();
+    native_readback_pending=true;
+    host_volume(0);tinyusb_control_task();
+    assert(!bt_sets && atomic_load(&need_change_bt_volume));
+    native_readback_pending=false;
+    tinyusb_control_task();
+    assert(bt_sets==1 && last_bt_db256==0 && !atomic_load(&need_change_bt_volume));
+    // A newer SET while the readback is pending replaces the deferred one.
+    native_readback_pending=true;
+    host_volume(0);host_volume(-6400);tinyusb_control_task();
+    assert(bt_sets==1 && atomic_load(&need_change_bt_volume));
+    native_readback_pending=false;tinyusb_control_task();
+    assert(bt_sets==2 && last_bt_db256==-6400);
+}
+static void resume_publishes_confirmed_gain_before_get_cur(void) {
+    fixture();mount_host();
+    bt_known=true;bt_volume=23;bt_changed=true;
+    atomic_store(&volume[0],0); // Old host cache said maximum.
+    tud_suspend_cb(false);
+    usb_context=true;tud_resume_cb();usb_context=false;
+    assert(read_volume()==bt_volume_to_usb(23) && bt_changed);
+    tinyusb_control_task();
+    assert(!bt_changed);
+    assert(atomic_load(&volume_notification_pending));
+    assert(!bt_sets);
+    bt_known=false;
+    host_volume(-1024);
+    tud_suspend_cb(false);tud_resume_cb();
+    interface_alt(ITF_NUM_AUDIO_STREAMING_SPK,1,false);
+    host_volume(read_volume());tinyusb_control_task();assert(!bt_sets);
+    host_volume(-2048);tinyusb_control_task();assert(bt_sets==1 && last_bt_db256==-2048);
 }
 
 static void bluetooth_removes_audio_preserves_control(void) {
@@ -930,7 +1000,14 @@ static void explicit_feedback_recovers_failed_arm(void) {
 }
 #endif
 
+#ifdef LINKED_USB_VOLUME
+void uac_test_init(void) {fixture();mounted=true;tud_mount_cb();}
+void uac_test_set(int16_t db256) {host_volume(db256);}
+int16_t uac_test_get(void) {return read_volume();}
+int uac_standalone_suite(void) {
+#else
 int main(void) {
+#endif
     cold_boot_has_controls_without_audio();
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
     explicit_feedback_lifetime();
@@ -942,6 +1019,8 @@ int main(void) {
     bluetooth_removes_audio_preserves_control();
     usb_mode_coalesces_and_wraps();
     host_volume_proof_and_hold();
+    usb_set_waits_for_native_readback();
+    resume_publishes_confirmed_gain_before_get_cur();
     usb_speaker_microphone_duplex();
     current_packet_stereo();
     malformed_packets_are_discarded();
@@ -954,10 +1033,12 @@ int main(void) {
     usb_set_wins_readback_race();
     volume_scale_preserves_every_bt_level();
     exact_usb_requests_and_resolution();
+    cached_maximum_echo_before_playback();
     confirmed_shared_readbacks_never_echo();
 #if AIRPODS_USB_FLOAT
     float_packets_and_switching();
     pcm32_packets_and_switching();
 #endif
     puts("UAC: control-only boot, headset presence, S16/float/PCM32, duplex, route priorities and re-enumeration wrap passed");
+    return 0;
 }

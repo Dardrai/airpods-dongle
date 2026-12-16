@@ -12,6 +12,7 @@ typedef struct {
     uint8_t interval, losing_units;
     uint16_t target;
     uint32_t goal_frames, started, sent_frames, next_unit_ms;
+    uint32_t usb_revision;
     uint32_t source_cursor;
 #if AIRPODS_PIXEL_PACKET_PACING
     uint32_t refill_frames, refill_max_us;

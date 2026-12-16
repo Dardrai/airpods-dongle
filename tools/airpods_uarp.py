@@ -333,6 +333,10 @@ class UarpSession:
             if peer.protocol:
                 raise _LinkChanged('AirPods updater session restarted')
             peer.synced = True
+            # A previous route is provisional until it answers on this link.
+            # Pin it before discovery can lead to any payload or case transfer.
+            if self.image:
+                peer.hinted = False
             self._read_missing(peer)
         elif kind == 2 and peer.synced and not peer.protocol and len(body) in (4, 6):
             status, version = struct.unpack_from('>HH', body)
@@ -363,7 +367,7 @@ class UarpSession:
                         if name not in self._models() or not 1 <= hint.route <= 65534:
                             continue
                         if hint.route not in self.peers and len(self.peers) < 3:
-                            self.peers[hint.route] = _Peer(hint.route, hinted=not self.image)
+                            self.peers[hint.route] = _Peer(hint.route, hinted=True)
                             self._read_missing(self.peers[hint.route])
                         # The case may offer a blocking diagnostic just once. The bulk
                         # session rechecks both model IDs before acknowledging it.

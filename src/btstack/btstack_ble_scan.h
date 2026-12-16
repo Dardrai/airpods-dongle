@@ -11,7 +11,7 @@
 #define BLE_SCAN_PAUSE_INQUIRY (1u << 1)
 #define BLE_SCAN_PAUSE_USB_SUSPEND (1u << 2)
 #define BLE_SCAN_PAUSE_DIAGNOSTIC (1u << 3)
-#define BLE_SCAN_PAUSE_GAME_PLAYBACK (1u << 4)
+#define BLE_SCAN_PAUSE_GAME_PLAYBACK (1u << 4) // Also held after a late USB media grant.
 
 typedef struct {
     uint64_t received_ms;  // Extended Bluetooth uptime, shared with battery readback.

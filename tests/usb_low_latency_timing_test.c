@@ -452,6 +452,8 @@ static void cumulative_usb_deficit_uses_the_same_sender_guard(void) {
 int main(void) {
     _Static_assert(PLAYBACK_GAME_STEADY_PACING && PLAYBACK_GAME_DEFICIT_MS == 30u &&
                    PLAYBACK_GAME_TRANSPORT_BUDGET_MS == 60u, "Keep sender recovery fixed across targets");
+    usb_normal_consecutive_send_gaps(-50);
+    usb_normal_consecutive_send_gaps(-500);
     catchup_grace_survives_the_microsecond_wrap();
     short_jitter_is_repaid_by_real_pcm();
     a_repayable_gap_gets_one_catchup_window(30);
@@ -464,6 +466,7 @@ int main(void) {
     zero_only_restore_requires_independent_loss();
     primer_grant_cannot_borrow_future_music();
     depleted_return_rebuilds_normal_buffer();
+    game_off_preserves_one_burst();
     full_refill_respects_the_next_audio_deadline();
     finite_clock_adjustment_owns_its_phase();
     invalidated_work_cannot_carry_the_old_phase_deficit();

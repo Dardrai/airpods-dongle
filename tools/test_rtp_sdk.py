@@ -70,6 +70,10 @@ def main():
         subprocess.run([args.cc, *flags, *sdk_compile_args(args.sdk), "-I", directory,
                         "-Dmain=rtp_sdk_unit_main", "-c", str(ROOT / "tests/rtp_sdk_test.c"),
                         "-o", str(sdk_object)], check=True)
+        crossed = Path(directory) / "avdtp-crossed.o"
+        subprocess.run([args.cc, *flags, *sdk_compile_args(args.sdk), "-Wno-unused-parameter",
+                        "-Wno-unused-variable", "-Wno-unused-but-set-variable",
+                        "-c", str(ROOT / "tests/avdtp_crossed_sdk.c"), "-o", str(crossed)], check=True)
         for name, source, configuration in (
             ("pipeline", "playback_pipeline_test.c", []),
             ("idle-restart", "playback_idle_test.c", RELEASE_RESTART_FLAGS),
@@ -78,8 +82,9 @@ def main():
             ("pipeline-release", "usb_low_latency_timing_test.c", RELEASE_PLAYBACK_FLAGS),
         ):
             pipeline = Path(directory) / name
+            extra = ["-DPLAYBACK_SDK_CROSSED", str(crossed)] if name == "idle-restart" else []
             subprocess.run([args.cc, *flags, *configuration, "-DPLAYBACK_SDK_RTP", "-Wno-unused-function",
-                            "-I", directory, "-I", str(ROOT / "tests"),
+                            "-I", directory, "-I", str(ROOT / "tests"), *extra,
                             str(ROOT / "tests" / source), str(sdk_object), "-lm", "-o",
                             str(pipeline)], check=True)
             subprocess.run([str(pipeline)], check=True)

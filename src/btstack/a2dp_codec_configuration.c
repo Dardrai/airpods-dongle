@@ -245,8 +245,16 @@ int setup_sbc_configuration(){
 
     // choose SBC config params
     avdtp_configuration_sbc_t configuration;
-    configuration.sampling_frequency = avdtp_choose_sbc_sampling_frequency(media_session_local_endpoint(), avdtp_subevent_signaling_media_codec_sbc_capability_get_sampling_frequency_bitmap(packet));
-    configuration.channel_mode       = avdtp_choose_sbc_channel_mode(media_session_local_endpoint(), avdtp_subevent_signaling_media_codec_sbc_capability_get_channel_mode_bitmap(packet));
+    uint8_t remote_rates = avdtp_subevent_signaling_media_codec_sbc_capability_get_sampling_frequency_bitmap(packet);
+    uint8_t remote_modes = avdtp_subevent_signaling_media_codec_sbc_capability_get_channel_mode_bitmap(packet);
+    uint8_t common_modes = remote_modes & (media_sbc_codec_capabilities[0] & 0x0fu);
+    // The encoder and USB source both require stereo at 48 kHz. BTstack's
+    // preferred-mode chooser can return stereo even when the peer did not offer it.
+    if (!(remote_rates & 0x10u) || !common_modes) return -1;
+    configuration.sampling_frequency = 48000;
+    configuration.channel_mode = (common_modes & AVDTP_SBC_STEREO) ? AVDTP_CHANNEL_MODE_STEREO :
+        (common_modes & AVDTP_SBC_JOINT_STEREO) ? AVDTP_CHANNEL_MODE_JOINT_STEREO :
+        AVDTP_CHANNEL_MODE_DUAL_CHANNEL;
     configuration.block_length       = avdtp_choose_sbc_block_length(media_session_local_endpoint(), avdtp_subevent_signaling_media_codec_sbc_capability_get_block_length_bitmap(packet));
     configuration.subbands           = avdtp_choose_sbc_subbands(media_session_local_endpoint(), avdtp_subevent_signaling_media_codec_sbc_capability_get_subbands_bitmap(packet));
     configuration.allocation_method  = avdtp_choose_sbc_allocation_method(media_session_local_endpoint(), avdtp_subevent_signaling_media_codec_sbc_capability_get_allocation_method_bitmap(packet));
@@ -255,7 +263,7 @@ int setup_sbc_configuration(){
 
     if (configuration.sampling_frequency != 48000 ||
         configuration.channel_mode == AVDTP_CHANNEL_MODE_MONO) return -1;
-    avdtp_config_sbc_store(media_codec_config_data, &configuration);
+    if (avdtp_config_sbc_store(media_codec_config_data, &configuration) != ERROR_CODE_SUCCESS) return -1;
     media_codec_config_len = 4;
 
     avdtp_capabilities_t new_configuration;

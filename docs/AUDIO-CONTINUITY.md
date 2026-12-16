@@ -29,6 +29,10 @@ requesting the selected target. The 11 ms regression case now schedules 6,672 fr
 (139 ms). A USB pause during that refill requires a new measurement. A
 live Game Mode toggle on a running stream still uses the direct transition.
 
+The refill is bound to the USB playback generation. If USB closes and reopens
+between policy polls, the old refill stops before it can read the new stream's
+first samples; a fresh receiver measurement starts the next refill.
+
 The Pico now counts accepted audio from the first warm packet through a
 buffer request and its reply. A reply that leaves the clock at 10 ms keeps
 this history. Actual clock adjustments, new USB or encoder generations,
@@ -98,6 +102,17 @@ endpoint edge alone, and an encoder reset alone all preserve numbering.
 The host tests check both arrangements against the pinned Bluetooth stack.
 The tests cannot predict how the AirPods will render either sequence.
 
+If the USB endpoint stops while AAC-ELD keeps streaming, the Pico clears
+the old PCM. On the first read after USB returns to that empty queue,
+the explicit-feedback build extends the idle audio to rebuild the 960-frame
+reserve. It measures the shortfall once, accounting for deadlines already
+due. With on-time 1 ms USB packets this puts 20–29 ms of silence before
+the first music sample in the outgoing units, depending on packet phase.
+Previously the first few samples could play immediately and then be
+interrupted by up to 9 ms of zero fill. The encoder continues on the same
+10 ms schedule. A player that keeps sending silent USB packets through
+the pause retains its existing reserve and gets no extra silence.
+
 ## Low-latency continuity
 
 The 0.1.76 preview addressed two sender behaviors exposed by the 15 ms
@@ -149,16 +164,38 @@ read. The base high-water mark is 3,840 frames. A running ELD stream can retain
 one extra unit during a burst. With Game Mode off, the microphone closed and
 150 ms receiver buffering confirmed, it can retain a second unit (4,800 frames
 total) while the most recent accepted send is under 80 ms old and the stream
-has earned trim credit. This gives the encoder time to drain buffered music
-when a radio send grant arrives late. The ordinary USB trim allowance still
-requires a send within 40 ms. Fallback codecs extend the base high-water mark
-when four codec units exceed 2,880 frames. Larger stalls reconcile PCM loss
-and elapsed sample debt in one counted recovery. Lost source time now triggers
-the existing confirmed Suspend/Start path rather than silently continuing the
-old receiver stream. Both codec state and media clocks reset at the confirmed
+has earned trim credit. The ordinary USB trim allowance still requires a
+send within 40 ms. Fallback codecs extend the base high-water mark when
+four codec units exceed 2,880 frames.
+
+On that normal USB route a late grant can leave more than 3,840 frames
+due even though the FIFO still holds all of them plus the reserve. With
+a reported delay of at least 90 ms the worker can enter catch-up through
+4,320 due frames. The reserve target remains 960 frames. Both grant and
+worker checks allow the usual 120-frame clock tolerance, so 840 frames
+must remain after covering every due frame. Catch-up also requires a
+send in the last 10 ms or a pending grant
+with both the packet and last send under 90 ms old. The limit rises to
+5,280 due frames with the same reserve check for at most 40 ms. Another grant
+cannot extend the window. The backlog must fall to 2,880 frames or less
+before the same encoder can try again. Small losses already counted at
+ingress spend existing trim credit. The reported delay is a previous
+receiver measurement, never a guarantee of how much audio remains.
+
+On USB close and reopen, the SBC fallback discards any unsent frames from
+the old source, including a partial packet or a refused send. A retry in
+the same stream keeps its original packet. Accepted packets keep their
+place on the Bluetooth media timeline.
+
+Larger stalls reconcile PCM loss and elapsed sample debt in one counted
+recovery. Lost source time beyond the trim allowance triggers the existing
+confirmed Suspend/Start path. Both codec state and media clocks reset at the confirmed
 boundary. Failed Suspend, rejection or a missing Start confirmation falls back
 to disconnect and saved-pair reconnect. This recovery path still needs hardware
-verification; the exact receiver-side failure mechanism is unproven.
+verification; the exact receiver-side failure mechanism is unproven. An ownership
+or input change keeps an already queued Suspend and its original deadline until
+its acknowledgement. If that acknowledgement never arrives, the Pico closes
+the uncertain transport before starting another stream.
 
 Timer and send callbacks schedule work. The main-loop worker encodes at most
 one ELD unit per pass. Absolute timer deadlines and fractional sample debt are
@@ -171,6 +208,11 @@ survive block/rate boundaries. Changing rates first accrues elapsed time and
 converts the existing sample debt into the new rate domain instead of clearing
 it. An integration test with jitter and repeated live changes reproduced source
 loss before this correction and completes without that discontinuity afterwards.
+The explicit USB feedback requests the same small host rate correction once
+the filtered reserve moves more than 24 frames from 960. The internal 120-frame
+clock dead band and 840-frame catch-up floor stay separate. Host tests cover a
+32 ms delayed response and steady clock drift; live Windows packet timing still
+needs checking.
 A 33-tap, 128-phase windowed-sinc filter adds 16
 frames of delay (0.33 ms); its lower-bandwidth table applies during 1.1 source
 consumption. Regenerate coefficients with `python3 tools/make_resampler.py`.
@@ -436,10 +478,12 @@ python tools/audio_profile.py --scan off --seconds 60 --serial YOUR_PICO_SERIAL 
 
 The collector is read-only. The separate profiling tool changes one test variable
 and restores it on completion or a capture exception. A diagnostic scan pause
-expires if the host vanishes. The independent Game Mode scan pause follows
-playback and can be observed with the read-only collector. Profile captures
-last at most 90 seconds. Game
-Mode restoration needs a surviving connection; capture errors are reported.
+expires if the host vanishes. The [playback scan policy](GAME-TRANSITION.md)
+operates independently. Check `ble_scan_requested` in the trace before
+attributing a scan pause to the profiling tool. Profile captures last at most
+90 seconds. Each capture stays on one connection. If a command reply is lost,
+the tool checks the setting before restoring it, then verifies the result.
+A reconnect ends the run as incomplete and prevents writes to the new session.
 The collector restricts reads to audio status/performance/trace, validates target
 generation and paging, and refuses an already busy transaction. It works on
 older firmware with `--legacy`. Files are created exclusively to preserve evidence.

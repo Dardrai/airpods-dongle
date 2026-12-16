@@ -1,0 +1,25 @@
+--- a/src/classic/avrcp.h
++++ b/src/classic/avrcp.h
+@@ -749,4 +749,5 @@
+ 
+     // Volume notifications are correlated with their native registration.
++    bool   (*controller_volume_can_send)(uint16_t cid, uint8_t level);
+     uint32_t controller_volume_generation;
+     uint32_t controller_volume_event_generation;
+--- a/src/classic/avrcp_controller.c
++++ b/src/classic/avrcp_controller.c
+@@ -1573,4 +1573,14 @@
+ 
+         case AVCTP_W2_SEND_COMMAND:
++            // The USB request may have expired while waiting for this grant.
++            if (connection->command_opcode == AVRCP_CMD_OPCODE_VENDOR_DEPENDENT &&
++                connection->command_type == AVRCP_CTYPE_CONTROL &&
++                connection->pdu_id == AVRCP_PDU_ID_SET_ABSOLUTE_VOLUME &&
++                connection->data_offset == 0 && connection->data_len == 1 &&
++                connection->controller_volume_can_send &&
++                !connection->controller_volume_can_send(connection->avrcp_cid, connection->data[0])){
++                connection->state = AVCTP_CONNECTION_OPENED;
++                break; // Let pending notification registrations use the grant.
++            }
+             avrcp_send_cmd_with_avctp_fragmentation(connection);
+             if (connection->data_offset < connection->data_len){

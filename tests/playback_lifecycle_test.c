@@ -14,6 +14,7 @@ static bool playback_restart_signal(unsigned signal,bool local,bool accepted) {(
 static playback_continuity_t output_continuity;
 static bool playback_transport_stale;
 static playback_adjust_t playback_adjust;
+static uint32_t usb_playback_revision;
 static struct {bool active;} playback_claim;
 static playback_usb_verification_t usb_game_verification;
 static void playback_usb_verify_cancel(void) {memset(&usb_game_verification,0,sizeof(usb_game_verification));}
@@ -88,6 +89,8 @@ static void btstack_run_loop_set_timer(btstack_timer_source_t *timer, uint32_t i
 static void btstack_run_loop_remove_timer(btstack_timer_source_t *timer) { (void)timer; ++timer_removes; }
 static void btstack_run_loop_add_timer(btstack_timer_source_t *timer) { (void)timer; ++timer_adds; }
 static unsigned connects, disconnects, scans, keys_dropped;
+static unsigned volume_releases;
+static void bluetooth_volume_ownership_lost(void) { ++volume_releases; }
 static bool slot_write_ok, inquiry_ok, slot_cleared;
 static uint8_t pair_slot = 1, slot_written;
 static unsigned selected_retirements;
@@ -1014,6 +1017,7 @@ static void handover_release_preserves_pairing_and_requires_a_current_intent(voi
         (DONGLE_ROUTING_STATUS_FLAG_OWNERSHIP_KNOWN|DONGLE_ROUTING_STATUS_FLAG_AUDIO_OWNED)));
     audio_owned=true;
     assert(dongle_routing_snapshot(out,32)==32 && out[0]==1 && out[1]==32 && (out[2]&32));
+    unsigned before_release=volume_releases;
     assert(dongle_routing_request(0,9,123)==DONGLE_STALE && disconnects==original_disconnects);
     assert(dongle_routing_request(0,10,0)==DONGLE_MALFORMED);
     mic_active=true;
@@ -1021,7 +1025,9 @@ static void handover_release_preserves_pairing_and_requires_a_current_intent(voi
     mic_active=false;playback_game.changed=true;
     assert(dongle_routing_request(0,10,123)==DONGLE_BUSY);
     playback_game.changed=false;
+    assert(volume_releases==before_release);
     assert(dongle_routing_request(0,10,123)==DONGLE_ACCEPTED);
+    assert(volume_releases==before_release+1);
     audio_owned=false; // The production AACP teardown revokes authority immediately.
     assert(disconnects==original_disconnects+1 && !a2dp_accept_incoming && playback_released);
     assert(scans==original_scans && keys_dropped==original_keys && selected_retirements==original_retirements);
@@ -1066,7 +1072,9 @@ static void handover_restores_game_mode_only_on_its_original_owner(void) {
             .phase=GAME_CONFIRMED,.low_sent=true,.low_latency_confirmed=true};
         game_session=control_session;
         unsigned before=disconnects;now+=100;
+        unsigned before_release=volume_releases;
         assert(dongle_routing_request(0,20,200+reason)==DONGLE_ACCEPTED);
+        assert(volume_releases==before_release+1 && audio_owned && !a2dp_accept_incoming);
         assert(playback_release_pending && disconnects==before && playback_game.requested);
         if(reason==BUSY)buffer_result=DONGLE_BUSY;
         if(reason==LOST_BEFORE_SEND)send_synchronously=false;

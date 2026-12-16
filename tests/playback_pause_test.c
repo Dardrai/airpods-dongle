@@ -30,7 +30,6 @@ static void pipeline_received(unsigned frames) {
     ++packet_count;
 }
 
-static void usb_media_cancel_volume(void) {}
 static void aacp_receive_buffer_cancel(void) { assert(false); }
 static void bridge_call_stop(void) { assert(false); }
 static bool playback_game_eligible(void) { return true; }
@@ -64,6 +63,17 @@ static void pause_fixture(void) {
     audio_slot_push_samples(prime, PLAYBACK_USB_MIN_FRAMES);
 }
 
+static void pause_worker(void) {
+    if ((int32_t)(now - media_tracker.audio_timer.timeout) >= 0)
+        avdtp_audio_timeout_handler(&media_tracker.audio_timer);
+    playback_audio_work(now);
+    complete_test_encode();
+    if (send_requested && !defer_submission) {
+        send_requested = false;
+        a2dp_demo_send_media_packet();
+    }
+}
+
 static void pause_run_until(uint32_t end) {
     while (now < end) {
         ++now;
@@ -74,16 +84,115 @@ static void pause_run_until(uint32_t end) {
             int16_t samples[48 * 2] = {0};
             playback_pcm_push_measured(samples, 48);
         }
-        if ((int32_t)(now - media_tracker.audio_timer.timeout) >= 0)
-            avdtp_audio_timeout_handler(&media_tracker.audio_timer);
-        playback_audio_work(now);
-        complete_test_encode();
-        if (send_requested && !defer_submission) {
-            send_requested = false;
-            a2dp_demo_send_media_packet();
-        }
+        pause_worker();
     }
 }
+
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+static void reopen_before_pcm_read(void) {
+    if (!encoder_job.epoch_at_prepare) return;
+    pcm_lock_hook = NULL;
+    set_usb_streaming(true);
+    int16_t first[96] = {1, -1};
+    audio_slot_push_samples(first, 48);
+}
+
+static void stale_idle_job_cannot_spend_the_new_prefix(void) {
+    pause_fixture();
+    set_usb_streaming(false);
+    media_tracker.samples_ready = 480;
+    pcm_lock_hook = reopen_before_pcm_read;
+    assert(!fill_aac_audio_buffer(&media_tracker));
+    assert(!pcm_lock_hook && usb_clock.reopening && !usb_clock.idle_tail);
+    assert(playback_pcm.used == 48 && media_tracker.samples_ready == 480);
+    assert(fill_aac_audio_buffer(&media_tracker) == 480);
+    assert(!usb_clock.reopening && usb_clock.idle_tail == PLAYBACK_USB_RESERVE - 48);
+    assert(playback_pcm.used == 48 && !media_tracker.samples_ready);
+    complete_test_encode();
+}
+
+static void reopened_usb_rebuilds_reserve_before_adjusting(void) {
+    for (unsigned kind=0;kind<3;++kind) {
+        pause_fixture();
+        pause_run_until(100);
+        unsigned target=kind==2 ? 60 : 150;
+        playback_adjust_request(&playback_adjust,390,target);
+        playback_adjust.automatic_refill=kind==0;
+        playback_adjust.usb_revision=usb_playback_revision;
+        pause_run_until(118);
+        assert(playback_adjust.running && playback_adjust.next_unit_ms==119);
+        set_usb_streaming(false);set_usb_streaming(true);
+        pause_run_until(119); // A due worker can run before the policy poll.
+        assert(usb_clock.reopening && playback_pcm.used==48 && !playback_game.failed);
+        playback_adjust_cancel_stream(&media_tracker,now,9);
+        pause_run_until(170);
+        assert(!playback_metrics.pcm_underflows && playback_pcm.used>=PLAYBACK_USB_RESERVE);
+    }
+
+    // A replacement low write can receive a new reply before the first
+    // program read. Keep nominal cadence until the idle prefix has gone.
+    pause_fixture();pause_run_until(100);
+    set_usb_streaming(false);set_usb_streaming(true);
+    playback_adjust_request(&playback_adjust,390,60);
+    playback_adjust.usb_revision=usb_playback_revision;
+    pause_run_until(110);
+    assert(playback_adjust.pending && usb_clock.idle_tail==480 && playback_pcm.used==480);
+    pause_run_until(120);
+    assert(playback_adjust.pending && !usb_clock.idle_tail && playback_pcm.used==PLAYBACK_USB_RESERVE);
+    pause_run_until(130);
+    assert(playback_adjust.running && playback_pcm.used==PLAYBACK_USB_RESERVE);
+    pause_run_until(190);
+    assert(!playback_adjust_busy(&playback_adjust) && !playback_game.failed && !playback_metrics.pcm_underflows);
+}
+
+static void warm_usb_reopen_keeps_the_onset(void) {
+    enum { GAME, NORMAL, STILL_OPEN };
+    for (unsigned route = GAME; route <= STILL_OPEN; ++route)
+    for (unsigned phase = 0; phase < 10; ++phase) {
+        pause_fixture();
+#ifdef PLAYBACK_SDK_RTP
+        sdk_check_sequence = true;
+#endif
+        if (route == NORMAL) {
+            playback_game = (playback_game_t){.phase = GAME_OFF};
+            receiver_buffer_ms = 150;
+        }
+        pause_run_until(100);
+        if (route != STILL_OPEN) set_usb_streaming(false);
+        pause_run_until(340 + phase);
+        // A player can also keep feeding silence with the reserve intact.
+        if (route == STILL_OPEN) playback_pcm_limit(&playback_pcm, PLAYBACK_USB_RESERVE + phase * 48u);
+        set_usb_streaming(true);
+        unsigned generated = 0, rendered = 0;
+        unsigned leading = PLAYBACK_USB_RESERVE + phase * 48u + PLAYBACK_FILTER_DELAY;
+        while (now < 540) {
+            ++now;
+            // Deliver the 400 ms packet one millisecond late, without losing it.
+            unsigned packets_due = now == 400 ? 0 : now == 401 ? 2 : 1;
+            while (packets_due--) {
+                int16_t input[96];
+                for (unsigned i = 0; i < 48; ++i) {
+                    input[2*i] = (int16_t)++generated;
+                    input[2*i+1] = -input[2*i];
+                }
+                audio_slot_push_samples(input, 48);
+            }
+            unsigned before = packet_count;
+            pause_worker();
+            if (packet_count == before) continue;
+            assert(packets[before].ms - packets[before-1].ms == 10 && packets[before].frames == 480);
+            for (unsigned i = 0; i < 480; ++i, ++rendered) {
+                int32_t expected = rendered < leading ? 0 : (int32_t)(rendered - leading + 1) * 65536;
+                assert(encoder_pcm.q31[2*i] == expected && encoder_pcm.q31[2*i+1] == -expected);
+            }
+            if (now >= 370 || route == STILL_OPEN)
+                assert(playback_pcm.used == PLAYBACK_USB_RESERVE - (now == 400 ? 48u : 0u));
+        }
+        assert(rendered == 20 * 480 && !playback_metrics.pcm_underflows && !playback_metrics.pcm_drops);
+        assert(!suspend_recovery_pending && !encoder_resets && media_tracker.streaming);
+    }
+}
+#endif
 
 static void print_packet_schedule(unsigned from, const char *phase) {
     fprintf(stderr, "%s target=%u ms:", phase, PLAYBACK_GAME_DEFAULT_MS);
@@ -286,6 +395,63 @@ static void game_mode_off_preserves_a_latched_recovery(void) {
     assert(aaceld_frame_sequence == sequence_before && media_tracker.rtp_timestamp == timestamp_before);
 }
 
+static void reopen_during_sbc_frame(void) {
+    pcm_read_hook = NULL;
+    set_usb_streaming(false);
+    set_usb_streaming(true);
+    int16_t pcm[1440 * 2] = {0};
+    audio_slot_push_samples(pcm, 1440);
+}
+
+static void sbc_discards_unsent_audio_on_usb_reopen(void) {
+    enum { PARTIAL, WAITING, REFUSED, DURING_READ, SAME_STREAM };
+    for (unsigned scenario = PARTIAL; scenario <= SAME_STREAM; ++scenario) {
+        initialize(1, 128, 118, 10, 656); // Five stereo frames per packet.
+        is_usb_streaming = is_streaming = true;
+        packet_count = 0;
+        playback_usb_clock_reset(&usb_clock);
+        assert(playback_pcm_reset(&playback_pcm, PLAYBACK_USB_ACTIVE_LIMIT, false));
+        playback_pcm.primed_on_wire = true;
+        int16_t pcm[1440 * 2] = {0};
+        audio_slot_push_samples(pcm, 1440);
+        memset(btstack_sbc_encoder_sbc_buffer(), 0x11, 118);
+        media_tracker.samples_ready = scenario == PARTIAL ? 384 : 640;
+        if (scenario == DURING_READ) pcm_read_hook = reopen_during_sbc_frame;
+        playback_prepare_packet(&media_tracker, now);
+        if (scenario == DURING_READ) {
+            assert(!pcm_read_hook && !send_requested && playback_pcm.used == 1440);
+        } else assert(media_tracker.codec_num_frames == (scenario == PARTIAL ? 3 : 5));
+        if (scenario == REFUSED || scenario == SAME_STREAM) {
+            send_failures = 1;
+            send_requested = false;
+            a2dp_demo_send_media_packet();
+            assert(media_tracker.codec_ready_to_send == 2 && !emitted);
+        }
+        if (scenario != SAME_STREAM) {
+            if (scenario != DURING_READ) reopen_during_sbc_frame();
+            memset(btstack_sbc_encoder_sbc_buffer(), 0x22, 118);
+            if (scenario == WAITING) {
+                send_requested = false;
+                a2dp_demo_send_media_packet();
+            }
+            if (scenario == REFUSED) {
+                playback_prepare_packet(&media_tracker, now);
+                assert(!send_requested); // No retry from the old USB stream.
+            }
+            assert(!emitted && !media_tracker.rtp_timestamp);
+            media_tracker.samples_ready = 640;
+        }
+        playback_prepare_packet(&media_tracker, now);
+        assert(send_requested && media_tracker.codec_storage_count == 590);
+        for (unsigned i = 1; i <= 590; ++i)
+            assert(media_tracker.codec_storage[i] == (scenario == SAME_STREAM ? 0x11 : 0x22));
+        send_requested = false;
+        a2dp_demo_send_media_packet();
+        assert(emitted == 640 && media_tracker.rtp_timestamp == 640);
+        assert(encoder_job.cancelled == (scenario != SAME_STREAM));
+    }
+}
+
 static void guarded_continuity_handles_microsecond_wrap(void) {
     playback_continuity_t state = {0};
     uint32_t sent = UINT32_MAX - 40000u;
@@ -303,6 +469,11 @@ static void guarded_continuity_handles_microsecond_wrap(void) {
 }
 
 int main(void) {
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    stale_idle_job_cannot_spend_the_new_prefix();
+    reopened_usb_rebuilds_reserve_before_adjusting();
+    warm_usb_reopen_keeps_the_onset();
+#endif
     submit_result_belongs_to_the_original_packet();
     guarded_continuity_handles_microsecond_wrap();
     resume_discards_unsent_idle_audio_without_rewinding_wire_counters();
@@ -310,6 +481,7 @@ int main(void) {
     short_usb_pause_respects_the_live_receiver_target();
     game_mode_off_preserves_a_latched_recovery();
     usb_generation_change_starts_a_fresh_continuity_measurement();
+    sbc_discards_unsent_audio_on_usb_reopen();
     puts("USB pause: live receiver cadence and accepted-wire continuity passed");
     return 0;
 }

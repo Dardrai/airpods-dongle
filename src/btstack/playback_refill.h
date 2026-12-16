@@ -5,7 +5,7 @@
 // One stereo splice when a 9 ms Off refill runs low. Reuse the encoder's
 // existing float workspace for the similarity search and the outgoing overlap.
 enum { REFILL_OVERLAP = 192, REFILL_MIN_LAG = 240, REFILL_MAX_LAG = 2400, REFILL_STRIDE = 4,
-       REFILL_AU = 480, REFILL_WAIT_USB = UINT16_MAX };
+       REFILL_AU = 480 };
 _Static_assert((REFILL_MAX_LAG + REFILL_OVERLAP) / REFILL_STRIDE <= PLAYBACK_RESAMPLE_WINDOW &&
                REFILL_AU + REFILL_OVERLAP <= PLAYBACK_RESAMPLE_WINDOW, "Refill workspace");
 
@@ -57,15 +57,39 @@ static inline float *refill_outgoing(playback_resample_t *work) {
     return work->samples + 2*(PLAYBACK_FILTER_TAPS + REFILL_AU);
 }
 
-static inline void refill_rewind(playback_pcm_t *pcm, playback_resample_t *work, uint32_t lag) {
+static inline uint32_t refill_rewind(playback_pcm_t *pcm, playback_resample_t *work,
+                                      uint32_t lag, bool *blend) {
     float *outgoing = refill_outgoing(work);
     uint32_t first = pcm->capacity - pcm->read;
     if (first > REFILL_OVERLAP) first = REFILL_OVERLAP;
     memcpy(outgoing, pcm->samples + 2*pcm->read, 2*first*sizeof(float));
     memcpy(outgoing + 2*first, pcm->samples, 2*(REFILL_OVERLAP-first)*sizeof(float));
+    // Two matching silent windows can have a complete sound between them.
+    // Extend an exact stereo pause in the outgoing overlap instead. Keep
+    // the tail before the pause once, even when it straddles the ring end.
+    *blend = true;
+    unsigned silent = 0;
+    for (unsigned i = 0; i < REFILL_OVERLAP; ++i) {
+        silent = outgoing[2*i] == 0 && outgoing[2*i+1] == 0 ? silent + 1 : 0;
+        if (silent < 4) continue; // Ignore isolated zero crossings.
+        // The validated lag covers at least this much consumed ring space.
+        lag = pcm->used + REFILL_MIN_LAG < REFILL_AU ? REFILL_AU - pcm->used : REFILL_MIN_LAG;
+        uint32_t index = refill_lookback_index(pcm, lag);
+        for (unsigned j = 0; j < i; ++j) {
+            memcpy(pcm->samples + 2*index, outgoing + 2*j, 2*sizeof(float));
+            if (++index == pcm->capacity) index = 0;
+        }
+        first = pcm->capacity - index;
+        if (first > lag) first = lag;
+        memset(pcm->samples + 2*index, 0, 2*first*sizeof(float));
+        memset(pcm->samples, 0, 2*(lag-first)*sizeof(float));
+        *blend = false;
+        break;
+    }
     pcm->read = refill_lookback_index(pcm, lag);
     pcm->used += lag;
     pcm->usb_valid_past -= lag;
+    return lag;
 }
 
 static inline void refill_blend(playback_resample_t *work) {

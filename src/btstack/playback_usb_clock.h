@@ -6,6 +6,15 @@
 
 #define PLAYBACK_USB_RESERVE 960u
 #define PLAYBACK_USB_DEADBAND 120u
+// Ask the host for a small correction before the filtered queue reaches the
+// separate 840-frame recovery floor. The operating target remains 960 frames.
+#define PLAYBACK_USB_FEEDBACK_BAND 24u
+
+// Only confirmed normal-buffer catch-up may use the low edge of the clock band.
+static inline bool playback_usb_catchup_covered(uint32_t used, uint32_t due) {
+    return used >= due && used - due >= PLAYBACK_USB_RESERVE - PLAYBACK_USB_DEADBAND;
+}
+
 // Retain 40 ms of send stalls plus encoding and one scheduler-phase unit.
 #define PLAYBACK_USB_ACTIVE_LIMIT 3840u
 #define PLAYBACK_USB_DEBT_LIMIT 2880u
@@ -17,6 +26,8 @@ typedef struct {
     uint32_t rate_q16;
     bool catching_up;
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
+    bool reopening;
+    uint16_t idle_tail;
     _Atomic uint32_t feedback_sample;
     uint32_t filter_updated_us;
 #endif
@@ -28,6 +39,10 @@ typedef struct {
 static inline void playback_usb_feedback_publish(playback_usb_clock_t *s, uint32_t now_us,
                                                  bool valid, uint32_t parked_frames) {
     uint32_t correction = s->rate_q16 > 65536u ? 1u : s->rate_q16 < 65536u ? 2u : 0u;
+    if (valid && s->fill_q8 > (int32_t)(PLAYBACK_USB_RESERVE + PLAYBACK_USB_FEEDBACK_BAND) * 256)
+        correction = 1u;
+    if (valid && s->fill_q8 < (int32_t)(PLAYBACK_USB_RESERVE - PLAYBACK_USB_FEEDBACK_BAND) * 256)
+        correction = 2u;
     if (parked_frames > PLAYBACK_USB_DEADBAND) correction = 3u;
     uint32_t sample = valid && correction ? (now_us & ~3u) | correction : 0u;
     s->filter_updated_us = valid ? now_us : 0;
@@ -52,6 +67,8 @@ static inline uint32_t playback_usb_feedback_read(playback_usb_clock_t *s, uint3
 static inline void playback_usb_clock_reset(playback_usb_clock_t *s) {
     s->fill_q8=PLAYBACK_USB_RESERVE*256; s->rate_q16=65536; s->catching_up=false;
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
+    s->reopening = false;
+    s->idle_tail = 0;
     atomic_store_explicit(&s->feedback_sample, 0, memory_order_relaxed);
     s->filter_updated_us = 0;
 #endif

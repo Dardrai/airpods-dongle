@@ -884,6 +884,13 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         if (peer_left || (sole && routing.relinquished && routing.remote == REMOTE_UNKNOWN))
             routing_remote_changed(REMOTE_IDLE);
         else if (changed || routing.topology==TOPO_UNKNOWN) routing_remote_changed(REMOTE_UNKNOWN);
+        // The source can precede the host list. Only bind a still-active
+        // source to its exact peer. A later release is still required.
+        if (routing.remote==REMOTE_UNKNOWN && routing_peer_listed() && bud_activity.unlisted_busy &&
+            !memcmp(other,foreign_call ? routing.call_host : update_media_host,6)) {
+            bud_activity.unlisted_busy=false;
+            routing_remote_changed(REMOTE_ACTIVE);
+        }
         if (sole && !routing.relinquished && !routing.pending) routing_authority(true);
         if (sole && routing.pending && routing.stage) routing.confirmed = true;
         if (sole || routing.topology==TOPO_UNKNOWN) source_read.directed=false;
@@ -899,8 +906,9 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         bool fresh=routing_source_fresh(btstack_run_loop_get_time_ms());
         if (!type && fresh && source_read.busy_seen) return; // A late reply cannot end a newer call or stream.
         if (fresh && type) {
-            // A 0D snapshot of the same phone's already-active music does not start a new stream.
-            bool confirms_media=source_read.awaiting && source_read.count && type==2 && from_other &&
+            // Both a subscription refresh and a 0D read can echo the already
+            // active phone. Only the first matching snapshot is a confirmation.
+            bool confirms_media=source_read.awaiting && type==2 && from_other &&
                 routing.remote==REMOTE_ACTIVE && !foreign_call;
             if (!confirms_media) source_read.busy_seen=true;
         }

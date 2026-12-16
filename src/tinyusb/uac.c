@@ -35,6 +35,7 @@
  #include "audio_control_validation.h"
 
  #include "../btstack/btstack_avdtp_source.h"
+ #include "../btstack/bluetooth_volume.h"
  #include "../btstack/aacp_mic_dec.h"
  #include "../btstack/btstack_aacp.h"
  #include "../btstack/volume_scale.h"
@@ -70,7 +71,7 @@
  static _Atomic uint32_t volume_set_revision;
  static _Atomic uint32_t volume_set_generation;
  static _Atomic uint32_t volume_set_ownership_epoch;
- static _Atomic uint32_t volume_set_receipt;
+ static _Atomic uint32_t volume_set_channel_epoch, volume_set_received_ms;
 
  #define N_SAMPLE_RATES  TU_ARRAY_SIZE(sample_rates)
 
@@ -110,6 +111,10 @@
  // Current states
  static _Atomic int8_t mute[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1];       // +1 for master channel 0
  static _Atomic int16_t volume[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1];    // +1 for master channel 0
+ // The initial cached 0 dB can predate the first AirPods gain report.
+ enum { VOLUME_NEW_MOUNT, VOLUME_READ_CACHED_MAX, VOLUME_CURRENT,
+        VOLUME_UNVERIFIED, VOLUME_READ_UNVERIFIED };
+ static _Atomic uint8_t volume_initialization;
 
  static usb_mic_request_t mic_request;
  static bool usb_mounted;
@@ -175,7 +180,6 @@
  static void usb_mic_update_request(void) {
    atomic_store_explicit(&usb_host_available, usb_mounted && !usb_suspended, memory_order_release);
    bool wanted = usb_mounted && !usb_suspended && usb_audio_available() && mic_interface_open;
-   if (!wanted && !speaker_active) usb_media_cancel_volume();
    if (wanted != usb_mic_request_wanted(&mic_request)) {
      if (wanted) {
        atomic_store_explicit(&mic_zero_samples, 0, memory_order_relaxed);
@@ -211,10 +215,6 @@
    return atomic_load_explicit(&volume_set_generation, memory_order_acquire);
  }
 
- uint32_t usb_volume_set_receipt(void) {
-   return atomic_load_explicit(&volume_set_receipt, memory_order_acquire);
- }
-
  // Buffer for speaker data
  // One receive callback carries at most one descriptor-sized USB packet.
  static union {
@@ -228,6 +228,7 @@
  //void led_blinking_task(void);
  void audio_task(void);
  void audio_control_task(void);
+ static void usb_volume_refresh_confirmed(void);
 
  /*------------- MAIN -------------*/
  void tinyusb_main(void)
@@ -284,6 +285,7 @@ void tinyusb_control_task(void){
    speaker_format=0;
    dongle_playback_usb_format(0);
    usb_media_set_available(true);
+   volume_initialization = VOLUME_NEW_MOUNT;
    usb_mounted = true;
    usb_suspended = false;
    mic_interface_open = false;
@@ -318,9 +320,18 @@ void tinyusb_control_task(void){
  // Invoked when usb bus is resumed
  void tud_resume_cb(void)
  {
-  usb_suspended = false;
-  usb_media_set_available(usb_mounted);
-  usb_mic_update_request();
+   usb_suspended = false;
+   usb_media_set_available(usb_mounted);
+   usb_mic_update_request();
+   // A previous host SET can still be queued. Only read an atomic snapshot
+   // here, since this callback can interrupt the Bluetooth control task.
+   need_change_bt_volume=false;
+   uint8_t level=bt_volume_resume_gain();
+   if (level<=127) {
+     if (usb_volume_to_bt(volume[0])!=level) volume[0]=bt_volume_to_usb(level);
+     volume_initialization=VOLUME_CURRENT;
+     volume_notification_pending=true;
+   } else volume_initialization=VOLUME_UNVERIFIED;
  }
 
  // Helper for the mic clock (fixed 64 kHz — see USB_MIC_SAMPLE_RATE)
@@ -457,7 +468,12 @@ void tinyusb_control_task(void){
      {
        audio_control_cur_2_t cur_vol = { .bCur = tu_htole16(volume[request->bChannelNumber]) };
        TU_LOG1("Get channel %u volume %d dB\r\n", request->bChannelNumber, cur_vol.bCur / 256);
-       return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &cur_vol, sizeof(cur_vol));
+       bool sent = tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &cur_vol, sizeof(cur_vol));
+       if (sent && !cur_vol.bCur && volume_initialization == VOLUME_NEW_MOUNT)
+         volume_initialization = VOLUME_READ_CACHED_MAX;
+       if (sent && volume_initialization == VOLUME_UNVERIFIED)
+         volume_initialization = VOLUME_READ_UNVERIFIED;
+       return sent;
      }
    }
    TU_LOG1("Feature unit get request not supported, entity = %u, selector = %u, request = %u\r\n",
@@ -492,15 +508,25 @@ void tinyusb_control_task(void){
 
      int16_t requested_volume;
      TU_VERIFY(usb_audio_volume_value(buf, request->wLength, &requested_volume));
+     // A host can read and echo the unverified startup maximum. Acknowledge
+     // that unchanged value without raising the physical gain. Direct SETs,
+     // lower values, and changes after readback or speaker open stay explicit.
+     if (!requested_volume && volume_initialization == VOLUME_READ_CACHED_MAX)
+       return true;
+     // Echoing an unconfirmed request must not give it a newer revision
+     // than a stem gesture or renew the five-second Bluetooth deadline.
+     if (volume_initialization == VOLUME_READ_UNVERIFIED && requested_volume==volume[0])
+       return true;
+     volume_initialization = VOLUME_UNVERIFIED;
      atomic_store_explicit(&volume[request->bChannelNumber], requested_volume, memory_order_release);
      atomic_store_explicit(&volume_set_generation, usb_media_generation(), memory_order_release);
      atomic_store_explicit(&volume_set_ownership_epoch, aacp_audio_ownership_epoch(), memory_order_release);
-     atomic_store_explicit(&volume_set_receipt, usb_media_volume_sent(), memory_order_release);
+     volume_set_channel_epoch=bt_volume_channel_epoch();
+     volume_set_received_ms=to_ms_since_boot(get_absolute_time());
      atomic_fetch_add_explicit(&volume_set_revision, 1u, memory_order_release);
 
      TU_LOG1("Set channel %d volume: %d dB\r\n", request->bChannelNumber, volume[request->bChannelNumber]/256);
 
-     // A same-value SET is still explicit intent after a peer/source change.
      atomic_store_explicit(&need_change_bt_volume, true, memory_order_release);
 
      return true;
@@ -619,6 +645,9 @@ void tinyusb_control_task(void){
    speaker_format=(uint8_t)alt;
    dongle_playback_usb_format((uint8_t)alt);
    speaker_interface_open = alt != 0;
+   if (speaker_interface_open && (volume_initialization==VOLUME_NEW_MOUNT ||
+                                  volume_initialization==VOLUME_READ_CACHED_MAX))
+     volume_initialization = VOLUME_CURRENT;
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
    last_feedback_q16 = alt && tud_audio_n_fb_set(0, 48u << 16) ? 48u << 16 : 0;
    last_feedback_poll_us = time_us_32();
@@ -733,9 +762,8 @@ void tinyusb_control_task(void){
    }
 #endif
    // Only the USB service context writes TinyUSB endpoint FIFOs.
-   if (!atomic_load_explicit(&volume_notification_pending, memory_order_acquire) ||
+   if (!usb_host_active() || !atomic_load_explicit(&volume_notification_pending, memory_order_acquire) ||
        !atomic_exchange_explicit(&volume_notification_pending, false, memory_order_acq_rel)) return;
-   if (!usb_host_active()) return;
    const audio_interrupt_data_t data = {
      .bInfo = 0, .bAttribute = AUDIO_CS_REQ_CUR,
      .wValue_cn_or_mcn = 0, .wValue_cs = AUDIO_FU_CTRL_VOLUME,
@@ -746,13 +774,7 @@ void tinyusb_control_task(void){
  }
 
 
-void audio_control_task(void)
- {
-   if (!usb_audio_available()) {
-     atomic_store_explicit(&need_change_bt_volume, false, memory_order_release);
-     atomic_store_explicit(&volume_notification_pending, false, memory_order_release);
-     return;
-   }
+static void usb_volume_refresh_confirmed(void) {
    if (*get_is_bt_sink_volume_changed_ptr() && bt_volume_usb_ready() &&
        !atomic_load_explicit(&need_change_bt_volume, memory_order_acquire))
    {
@@ -765,24 +787,42 @@ void audio_control_task(void)
     if (!atomic_load_explicit(&need_change_bt_volume, memory_order_acquire) && bt_volume_usb_ready()) {
       if (confirmed) {
         volume[0] = bt_volume_to_usb(bt_level);
+         volume_initialization = VOLUME_CURRENT;
         atomic_store_explicit(&volume_notification_pending, true, memory_order_release);
       }
       *get_is_bt_sink_volume_changed_ptr() = false;
     }
     restore_interrupts(saved);
    }
+}
+
+void audio_control_task(void)
+ {
+   if (!usb_audio_available()) {
+     atomic_store_explicit(&need_change_bt_volume, false, memory_order_release);
+     atomic_store_explicit(&volume_notification_pending, false, memory_order_release);
+     return;
+   }
+   usb_volume_refresh_confirmed();
 
    uint32_t saved = save_and_disable_interrupts();
    bool changed=atomic_exchange_explicit(&need_change_bt_volume, false, memory_order_acq_rel);
    uint32_t revision=usb_volume_set_revision(), generation=usb_volume_set_generation();
    uint32_t ownership_epoch=atomic_load_explicit(&volume_set_ownership_epoch, memory_order_acquire);
-   uint32_t receipt=atomic_load_explicit(&volume_set_receipt, memory_order_acquire);
+   uint32_t channel_epoch=volume_set_channel_epoch, received_ms=volume_set_received_ms;
    int16_t requested=atomic_load_explicit(&volume[0], memory_order_acquire);
    restore_interrupts(saved);
-   if (changed && generation==usb_media_generation() && ownership_epoch==aacp_audio_ownership_epoch() && usb_host_active()) {
-    // Mute is applied to PCM; AVRCP zero would erase the level on readback.
-    set_bt_volume_from_usb(requested,revision,generation,receipt);
-    atomic_store_explicit(&volume_notification_pending, true, memory_order_release);
+   if (changed && generation==usb_media_generation() && ownership_epoch==aacp_audio_ownership_epoch() &&
+       channel_epoch==bt_volume_channel_epoch() && usb_host_active()) {
+    if (bt_volume_native_readback_pending()) {
+      // CHANGED has no trustworthy gain. Let its fresh INTERIM establish
+      // whether this SET predates a bud gesture or follows an old echo.
+      atomic_store_explicit(&need_change_bt_volume, true, memory_order_release);
+    } else {
+      // Mute is applied to PCM; AVRCP zero would erase the level on readback.
+      set_bt_volume_from_usb(requested,revision,generation,received_ms);
+      atomic_store_explicit(&volume_notification_pending, true, memory_order_release);
+    }
    }
 
   }

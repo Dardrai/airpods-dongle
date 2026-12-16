@@ -34,8 +34,8 @@ def uac_sources(directory):
     functions = []
     for name in ["usb_audio_set_route", "usb_audio_available", "usb_audio_mode_task", "usb_speaker_stop", "usb_mic_update_request", "usb_mic_take_request",
                  "tinyusb_service_interval_us",
-                 "usb_mic_requested", "usb_mic_take_losses", "usb_host_active", "usb_volume_set_revision", "usb_volume_set_generation", "usb_volume_set_receipt", "tinyusb_task", "tinyusb_control_task",
-                 "tud_mount_cb", "tud_umount_cb", "tud_suspend_cb", "tud_resume_cb",
+                 "usb_mic_requested", "usb_mic_take_losses", "usb_host_active", "usb_volume_set_revision", "usb_volume_set_generation", "tinyusb_task", "tinyusb_control_task",
+                 "tud_mount_cb", "tud_umount_cb", "tud_suspend_cb", "usb_volume_refresh_confirmed", "tud_resume_cb",
                  "tud_audio_mic_clock_get_request", "tud_audio_clock_get_request",
                  "tud_audio_clock_set_request", "tud_audio_feature_unit_get_request",
                  "tud_audio_feature_unit_set_request", "tud_audio_get_req_entity_cb",
@@ -126,6 +126,11 @@ def playback_lifecycle_sources(directory):
         end = source.index("\n}", start) + 2
         bitrate_functions.append(source[start:end])
     (directory / "playback_bitrate.inc").write_text("\n".join(bitrate_functions))
+    # Pipeline tests simulate the encoder and radio but use the real bitrate policy.
+    (directory / "playback_pressure.inc").write_text("\n".join(
+        fn for fn in bitrate_functions if fn.startswith((
+            "static bool playback_bitrate_eligible(", "static void playback_bitrate_game_packet(",
+            "static void playback_bitrate_transport_stalled(", "static void playback_bitrate_poll("))))
     defaults = []
     for declaration in ["static playback_game_t playback_game", "static bool a2dp_accept_incoming",
                         "static uint8_t game_buffer_ms", "static bool game_buffer_ready",
@@ -180,7 +185,7 @@ def playback_lifecycle_sources(directory):
         (directory / (name + ".inc")).write_text(source[start:end])
 
     functions = []
-    for signature in ["static bool playback_encoder_scope_current(",
+    for signature in ["static void playback_encoder_stamp(", "static bool playback_encoder_scope_current(",
                       "static void playback_encoder_discard(",
                       "static bool playback_encoder_packet_current(",
                       "static void playback_clock_store(", "static void playback_clock_debit(",
@@ -207,6 +212,7 @@ def playback_lifecycle_sources(directory):
                       "static bool playback_usb_grant_has_receiver_margin(void) {",
                       "static bool playback_usb_normal_headroom(void) {",
                       "static bool playback_usb_finish_pending_grant(void) {",
+                      "static uint32_t playback_usb_normal_catchup_limit(void) {",
                       "static void audio_slot_push_data(",
                       "void audio_slot_push_samples(", "void audio_slot_push_float(",
                       "static uint16_t audio_pcm_read(", "static void playback_audio_work(",
@@ -401,6 +407,7 @@ def main():
         "playback_options": ["tests/playback_options_test.c"],
         "playback_options_low_latency": ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", "tests/playback_options_test.c"],
         "playback_bitrate": ["tests/playback_bitrate_test.c"],
+        "playback_pressure": [*RELEASE_PLAYBACK_FLAGS, "-Wno-unused-function", "tests/playback_pressure_test.c", "-lm"],
         "playback_adjust": ["tests/playback_adjust_test.c", "-lm"],
         "playback_delay": ["-DHOST_TEST_VISIBILITY", "-Itests/codec_stubs", "tests/playback_delay_test.c",
                            "src/btstack/a2dp_codec_configuration.c", "tests/codec_stubs/codec_link_defaults.c"],
@@ -440,6 +447,9 @@ def main():
         "volume_authority": ["tests/volume_authority_test.c"],
         "playback_volume": ["-DHOST_TEST_VISIBILITY", "-Itests/volume_stubs", "-Itests/media_stubs",
                             "tests/playback_volume_test.c", "src/btstack/bluetooth_volume.c", "src/tinyusb/media_control.c"],
+        "usb_volume": ["-DHOST_TEST_VISIBILITY", "-DLINKED_USB_VOLUME", "-DAIRPODS_USB_EXPLICIT_FEEDBACK=1",
+                       "-Itests/volume_stubs", "-Itests/media_stubs", "tests/usb_volume_test.c", "tests/uac_test.c",
+                       "src/btstack/bluetooth_volume.c", "src/tinyusb/media_control.c"],
         "avrcp_reconnect": ["-DHOST_TEST_VISIBILITY", "-Itests/avrcp_stubs", "tests/avrcp_reconnect_test.c",
                             "src/btstack/avrcp_connection.c", "tests/avrcp_stubs/avrcp_link_defaults.c"],
         "volume_trace": ["tests/volume_trace_test.c"],

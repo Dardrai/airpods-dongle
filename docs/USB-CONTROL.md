@@ -111,6 +111,14 @@ explain a freeze without publishing invalid poses or logging head movement.
 Treat a generation change as a discontinuity. Use the AirPods timestamp to
 track sample spacing and a host monotonic clock to detect when reports stop.
 The dongle queues only the newest sample and discards it after 100 ms.
+An accepted live rate change drops partial and queued reports. A continuing
+sensor clock keeps the same generation. The first reports may arrive late,
+up to the three-second watchdog. The first non-placeholder report opens a
+250 ms window to detect a reset. A reset requires two nonzero attitudes
+more than 250 ms behind the previous clock, advancing by 1–100 ms and
+received within 100 ms of each other. Only the second starts a generation.
+For three seconds after that reset the Pico rejects jumps ahead of elapsed
+time by more than 250 ms so a trailing old report cannot freeze tracking.
 The Windows renderer owns pose calibration, recentering and HRTF processing.
 On Windows, NTPods takes the surround mix from Steam Streaming Speakers and
 renders it to the dongle’s stereo endpoint.
@@ -602,3 +610,10 @@ or an unconfirmed restart. Query with the same ID until the attempt settles.
 This command requires an owned AAC-ELD stream. The dongle verifies the same
 peer, media channel and input at each stage. The receipt measures submission
 to the Bluetooth stack. Listening is needed to verify that sound recovered.
+
+If the input changes after the dongle's Suspend succeeds, cancellation
+leaves the old request at phase 5. The current owner can start playback
+again when there is fresh demand. A pending Start must resolve first and
+keeps its original deadline. A pause requested by the AirPods remains in
+effect. A host may retry an unconfirmed local stop once within 30 seconds
+with a new request ID on the same channel and input.

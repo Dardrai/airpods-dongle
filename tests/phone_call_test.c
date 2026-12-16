@@ -12,7 +12,7 @@ static bd_addr_t saved_phone_address;
 static unsigned connects, slc_releases, sco_releases, answers, hangs, opens, stops, polls;
 static unsigned media_resume_polls;
 static unsigned registrations;
-static unsigned uplinks, downlinks, requests, sends, call_changes;
+static unsigned uplinks, downlinks, requests, sends, call_changes, mic_resets;
 static uint32_t microphone_samples;
 static uint8_t init_result, send_result, command_result, speaker, microphone;
 static unsigned sdp_length, sample_rate, last_downlink_frames;
@@ -37,6 +37,7 @@ void phone_sink_resume_after_call(void) {
         ++media_resume_polls;
 }
 void aacp_mic_call_changed(void) {++call_changes;}
+void aacp_mic_pcm_reset(void) {++mic_resets;}
 bool bridge_call_open(void) {++opens;return true;}
 bool bridge_call_ready(void) {return output_ready;}
 void bridge_call_stop(void) {++stops;}
@@ -48,7 +49,7 @@ bool phone_call_audio_downlink(const int16_t *pcm,uint16_t frames,bool bad) {
     assert(frames<=120);++downlinks;last_downlink_frames=frames;last_bad=bad;
     memcpy(last_downlink,pcm,frames*sizeof(*pcm));return true;
 }
-void phone_call_audio_uplink(int16_t *pcm,uint16_t frames) {++uplinks;for(unsigned i=0;i<frames;++i)pcm[i]=(int16_t)(0x1200+i);}
+void phone_call_audio_uplink(int16_t *pcm,uint16_t frames) {++uplinks;for(unsigned i=0;i<frames;++i)pcm[i]=microphone?(int16_t)(0x1200+i):0;}
 uint8_t hfp_hf_init(uint8_t channel) {++registrations;assert(channel==8);return init_result;}
 void hfp_hf_init_supported_features(uint32_t features) {configured_features=features;}
 void hfp_hf_init_codecs(uint8_t count,const uint8_t *codecs) {assert(count==1&&codecs[0]==1);}
@@ -80,7 +81,7 @@ static void reset(void) {
     memcpy(saved_phone_address,phone_address,6);
     phone_connection.con_handle=0x20;
     connects=slc_releases=sco_releases=answers=hangs=opens=stops=polls=media_resume_polls=0;
-    uplinks=downlinks=requests=sends=call_changes=0;microphone_samples=0;
+    uplinks=downlinks=requests=sends=call_changes=mic_resets=0;microphone_samples=0;
     init_result=send_result=command_result=0;sdp_length=140;sco_length=63;
     assert(phone_call_init());
     assert(configured_features==((1u<<9)|(1u<<4)));
@@ -139,7 +140,7 @@ int main(void) {
     uint8_t gain[6]={HCI_EVENT_HFP_META,4,HFP_SUBEVENT_SPEAKER_VOLUME,0x20,0,6};
     hfp_handler(4,0,gain,6);assert(speaker==6&&microphone==15);
     gain[2]=HFP_SUBEVENT_MICROPHONE_VOLUME;gain[5]=0;hfp_handler(4,0,gain,6);
-    assert(speaker==6&&microphone==0);
+    assert(speaker==6&&microphone==0&&!mic_resets);
     gain[5]=16;hfp_handler(4,0,gain,6);assert(microphone==0);
     gain[3]=0x21;gain[5]=15;hfp_handler(4,0,gain,6);assert(microphone==0);
     meta(HFP_SUBEVENT_RING,0x21);assert(!phone_call_active());
@@ -150,6 +151,21 @@ int main(void) {
     assert(phone_call_media_control(AVRCP_OPERATION_ID_PAUSE)&&hangs==1);
     assert(!phone_call_media_control(AVRCP_OPERATION_ID_FORWARD));
     indicator("call",0);assert(!phone_call_active());
+
+    // Drop a rejected speech packet across mute, but keep the call and its downlink.
+    reset();slc(0x20,phone_address);audio(HFP_CODEC_CVSD);
+    phone_call_poll();send_result=1;send_now(0x30);
+    assert(call.pending_length==60&&last_sent[4]==0x12);
+    gain[3]=0x20;gain[5]=0;hfp_handler(4,0,gain,6);
+    hfp_handler(4,0,gain,6);
+    assert(!call.pending_length&&mic_resets==1&&call_changes==1);
+    send_result=0;phone_call_poll();send_now(0x30);
+    assert(sends==2&&uplinks==2&&phone_call_mic_requested());
+    for(unsigned i=3;i<63;++i)assert(!last_sent[i]);
+    gain[5]=10;hfp_handler(4,0,gain,6);
+    gain[5]=11;hfp_handler(4,0,gain,6);
+    assert(mic_resets==2&&call_changes==1);
+    usb_recording=true;gain[5]=0;hfp_handler(4,0,gain,6);assert(mic_resets==2);
 
     reset();slc(0x20,phone_address);audio(HFP_CODEC_CVSD);
     assert(sample_rate==8000&&phone_call_audio_requested()&&phone_call_mic_requested());

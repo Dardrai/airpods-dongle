@@ -94,7 +94,8 @@ amm-info@iis.fraunhofer.de
 
 /* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for
    Android. AirPods Dongle, 2026-12-14: preserve faint channels in sparse
-   stereo AAC-ELD. */
+   stereo AAC-ELD. 2026-12-15: also retain weak tones beside broadband audio.
+   2026-12-16: cover the scale-factor band straddling 8 kHz. */
 
 /**************************** AAC encoder library ******************************
 
@@ -407,30 +408,45 @@ AAC_ENCODER_ERROR FDKaacEnc_psyMainInit(
 }
 
 #if defined(FDK_AIRPODS_PROFILE) && defined(FDK_DONGLE_PCM32)
-/* LibrePods Pixel229 stereo allocation. A common scale can round all linear
-   masking thresholds to zero in just one channel. Spend extra bits only on
-   a surviving narrow spectrum with a strong, narrow partner. Log energies
-   are log2(energy)/64. Keep the usual floor for silence and broadband input. */
-static bool preserveQuietBands(const PSY_DATA *channel,
-                               const PSY_DATA *partner) {
+/* LibrePods stereo allocation. A common scale can round all linear masking
+   thresholds to zero in just one channel. Spend extra bits only on a
+   surviving narrow spectrum. Log energies are log2(energy)/64. */
+static FIXP_DBL quietBandFloor(const PSY_DATA *channel, const PSY_DATA *partner,
+                              const INT *sfbOffset, FIXP_DBL ordinaryFloor) {
   const INT bands = channel->sfbActive;
-  if (bands != partner->sfbActive) return false;
+  if (bands != partner->sfbActive) return ordinaryFloor;
   FIXP_DBL peak = FL2FXCONST_DBL(-1.0f);
-  INT loudBands = 0;
+  INT loudBands = 0, peakBand = 0;
   for (INT i = 0; i < bands; ++i) {
-    if (channel->sfbThreshold.Long[i]) return false;
-    peak = fixMax(peak, channel->sfbEnergyLdData.Long[i]);
+    if (channel->sfbThreshold.Long[i]) return ordinaryFloor;
+    if (channel->sfbEnergyLdData.Long[i] > peak) {
+      peak = channel->sfbEnergyLdData.Long[i];
+      peakBand = i;
+    }
     loudBands += partner->sfbEnergyLdData.Long[i] > FL2FXCONST_DBL(-24.0f / 64);
   }
-  if (!loudBands || 2 * loudBands >= bands || peak <= FL2FXCONST_DBL(-45.0f / 64))
-    return false;
+  const FIXP_DBL quietFloor = FL2FXCONST_DBL(-45.0f / 64);
+  if (!loudBands || peak <= quietFloor) return ordinaryFloor;
 
   // Count quiet bands within about 30 dB of the peak.
   const FIXP_DBL cutoff = peak - FL2FXCONST_DBL(10.0f / 64);
   INT quietBands = 0;
   for (INT i = 0; i < bands; ++i)
     quietBands += channel->sfbEnergyLdData.Long[i] > cutoff;
-  return 2 * quietBands < bands;
+  if (2 * quietBands >= bands) return ordinaryFloor;
+  if (2 * loudBands < bands) return quietFloor;
+
+  // Broadband partners need more bits. Limit the adjustment to weak peaks
+  // through 8 kHz or low tones near the floor. At 48 kHz/480 each line is 50 Hz.
+  const INT upperHz = sfbOffset[peakBand + 1] * 50;
+  if ((upperHz <= 8000 && peak <= ordinaryFloor) ||
+      (upperHz <= 2000 && peak <= FL2FXCONST_DBL(-29.0f / 64)))
+    return FL2FXCONST_DBL(-41.0f / 64);
+  // The 7.8–8.6 kHz band straddles the cutoff. Three extra energy
+  // bits suffice here. The full adjustment can overshoot near 7.85 kHz.
+  if (sfbOffset[peakBand] * 50 < 8000 && peak <= ordinaryFloor)
+    return FL2FXCONST_DBL(-36.0f / 64);
+  return ordinaryFloor;
 }
 #endif
 
@@ -1161,9 +1177,9 @@ AAC_ENCODER_ERROR FDKaacEnc_psyMain(INT channels, PSY_ELEMENT *psyElement,
                    psyData[ch]->sfbActive);
       FIXP_DBL floorLd = FL2FXCONST_DBL(-33.0f / 64);
 #if defined(FDK_AIRPODS_PROFILE) && defined(FDK_DONGLE_PCM32)
-      if (channels == 2 && hPsyConfLong->sparseStereo &&
-          preserveQuietBands(psyData[ch], psyData[1 - ch]))
-        floorLd = FL2FXCONST_DBL(-45.0f / 64);
+      if (channels == 2 && hPsyConfLong->sparseStereo)
+        floorLd = quietBandFloor(psyData[ch], psyData[1 - ch],
+                                 hPsyConfLong->sfbOffset, floorLd);
 #endif
       for (i = 0; i < psyData[ch]->sfbActive; i++) {
         psyOutChannel[ch]->sfbThresholdLdData[i] =

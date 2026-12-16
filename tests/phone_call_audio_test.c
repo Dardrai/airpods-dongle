@@ -131,6 +131,39 @@ static void test_bounds_loss_reset_and_gains(void) {
     microphone_samples=UINT32_MAX-3u;phone_call_audio_mic(input,8);
     assert(phone_call_audio_mic_samples()==4);
 }
+static void test_microphone_mute_boundary(void) {
+    for (unsigned rate=8000; rate<=16000; rate*=2) {
+        int16_t input[240]={0}, output[360];
+        unsigned count=240/(64000/rate);
+        phone_call_audio_reset(rate);
+        phone_call_audio_set_gain(15,15);
+        route_ready=true; mic_available=480;
+        phone_call_audio_poll();
+        assert(audio.up.used==2*count);
+        input[0]=3000;
+        assert(phone_call_audio_downlink(input,1,false));
+        phone_call_audio_set_gain(15,0);
+        assert(!audio.up.used);
+        phone_call_audio_read(output,6);
+        assert(output[2*(48000/rate)-2]==3000); // Keep incoming call audio.
+        mic_available=1440;
+        phone_call_audio_poll();
+        phone_call_audio_poll();
+        assert(!mic_available && phone_call_audio_mic_samples()==1920 && !audio.up.used);
+        phone_call_audio_set_gain(15,15);
+        phone_call_audio_uplink(output,(uint16_t)(6*count));
+        for(unsigned i=0;i<6*count;++i)assert(!output[i]);
+        input[0]=0;
+        phone_call_audio_mic(input,240);
+        phone_call_audio_uplink(output,(uint16_t)count);
+        for(unsigned i=0;i<count;++i)assert(!output[i]); // No FIR tail.
+        for(unsigned i=0;i<240;++i)input[i]=-3000;
+        phone_call_audio_mic(input,240);
+        phone_call_audio_set_gain(0,10);
+        phone_call_audio_uplink(output,(uint16_t)count);
+        assert(output[count-1]==-2000); // Ordinary gain changes preserve fresh samples.
+    }
+}
 static void test_poll_fairness_and_8ms_flow(void) {
     int16_t packet[120], uplink[120];for(unsigned i=0;i<120;++i)packet[i]=3000;
     for(unsigned rate=8000;rate<=16000;rate*=2) for(unsigned period=7500;period<=8000;period+=500) {
@@ -236,6 +269,7 @@ int main(void) {
     test_interpolation_and_chunks();
     test_filter_dc_alias_and_saturation();
     test_bounds_loss_reset_and_gains();
+    test_microphone_mute_boundary();
     test_poll_fairness_and_8ms_flow();
     test_ten_minute_mic_clocks();
     puts("call PCM: 8/16k phone, 48k speaker, 64k mic, chunks, antialias, loss, gains and 8ms flow passed");

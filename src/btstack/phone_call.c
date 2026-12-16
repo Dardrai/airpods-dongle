@@ -9,6 +9,7 @@
 #include "btstack_hci.h"
 #include "btstack_avdtp_source.h"
 #include "btstack_aacp.h"
+#include "aacp_mic_dec.h"
 #include "../tinyusb/uac.h"
 
 #ifndef AIRPODS_ENABLE_BLUETOOTH_CALLS
@@ -254,7 +255,14 @@ static void hfp_packet(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
         case HFP_SUBEVENT_MICROPHONE_VOLUME:
             if (size == 6 && packet[5] <= 15) {
                 if (packet[2] == HFP_SUBEVENT_SPEAKER_VOLUME) call.speaker_gain = packet[5];
-                else call.microphone_gain = packet[5];
+                else {
+                    if ((call.microphone_gain == 0) != (packet[5] == 0)) {
+                        // Discard a rejected SCO retry and any queued AAC-ELD speech.
+                        call.pending_length = 0;
+                        if (phone_call_mic_requested()) aacp_mic_pcm_reset();
+                    }
+                    call.microphone_gain = packet[5];
+                }
                 phone_call_audio_set_gain(call.speaker_gain, call.microphone_gain);
             }
             break;

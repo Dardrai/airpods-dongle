@@ -539,6 +539,72 @@ static void usb_restore_fixture(unsigned path) {
     assert(requests_150==(path==RETURN_OFF ? 2u : 1u) && playback_game.waiting_report);
     assert(media_tracker.streaming && !low_latency_flush && playback_game.target==150);
 }
+static void batched_receiver_reports(void) {
+    // Both callbacks can run before one playback poll. Keep raw telemetry
+    // current, but do not discard a valid receipt for a placeholder.
+    const uint16_t trailing[]={0,UINT16_MAX,6501,1100};
+    for (unsigned i=0;i<sizeof(trailing)/sizeof(*trailing);++i) {
+        usb_restore_fixture(LIVE_OFF);
+        playback_restore_check_t c=playback_game.restore_check;
+        output_continuity=(playback_continuity_t){.armed=true,.session=c.session,.generation=c.encoder_epoch};
+        receive_delay(390);receive_delay(trailing[i]);production_game_poll();
+        assert(reported_delay==trailing[i] && requests_150==1 && !playback_game.waiting_report);
+        assert(!playback_game.restore_zero_reports && !playback_game.low_sent);
+        assert(playback_adjust.pending && playback_adjust.interval==9);
+        assert(playback_adjust.goal_frames==(trailing[i]==1100?40u:111u)*48u);
+    }
+
+    // The arrival time counts even if the worker polls after the deadline.
+    // A changed estimate at 2,000 ms cannot start a drain or a refill.
+    for(unsigned timely=0;timely<2;++timely) {
+        usb_restore_fixture(LIVE_OFF);
+        now=playback_game.sent_since+1998;
+        if(timely)receive_delay(1600);
+        now=playback_game.sent_since+1999;
+        receive_delay(1100);receive_delay(UINT16_MAX);now+=250;
+        production_game_poll();
+        assert(!playback_adjust_busy(&playback_adjust) && !playback_game.restore_failed);
+        assert(requests_150==(timely?1u:2u) && playback_game.waiting_report==!timely);
+        if(!timely){
+            // A recheck has its own receipt and deadline. Late positives
+            // cannot reverse a failure or change the source clock.
+            now=playback_game.sent_since+1999;fresh_report(390);fresh_report(1100);
+            assert(playback_game.restore_failed && playback_game.low_sent && !playback_adjust_busy(&playback_adjust));
+        }
+    }
+    usb_restore_fixture(REOPEN_GAME);
+    receive_delay(390);receive_delay(UINT16_MAX);++usb_mic_generation;production_game_poll();
+    assert(playback_game.waiting_report && playback_game.low_sent && !playback_adjust_busy(&playback_adjust));
+
+    // An old normal write (with or without a reply) cannot prepare a new
+    // microphone. The new write gets its own serial, receipt and deadline.
+    enum { MISSING, REPLIED, RECHECK_QUEUED };
+    for(unsigned state=MISSING;state<=RECHECK_QUEUED;++state) {
+        usb_restore_fixture(LIVE_OFF);
+        defer_send=true;
+        if(state==REPLIED)receive_delay(390);
+        if(state==RECHECK_QUEUED) {
+            now+=2000;production_game_poll();
+            assert(queued_target==150 && playback_game.waiting_tx && playback_game.restore_check.retried);
+        }
+        unsigned writes=requests_150;
+        ++usb_mic_generation;mic_requested=mic_prepare_open=true;mic_prepare_serial=buffer_serial;
+        production_game_poll();
+        assert(requests_150==writes+1 && queued_target==150 && playback_game.waiting_tx);
+        fresh_report(1500);assert(playback_game.waiting_tx && buffer_serial==mic_prepare_serial);
+        actual_send();production_game_poll();
+        assert(playback_game.waiting_report && buffer_serial!=mic_prepare_serial);
+        fresh_report(1500);now+=2000;production_game_poll();
+        assert(requests_150==writes+1 && !playback_game.changed && !playback_game.restore_failed);
+    }
+
+    reset_test();set_usb_streaming(true);
+    playback_game_request(&playback_game,true);production_game_poll();now+=500;production_game_poll();
+    receive_delay(game_buffer_ms*10u);receive_delay(UINT16_MAX);production_game_poll();
+    assert(low_latency_flush && playback_game.phase==GAME_CONFIRMED && !playback_adjust_busy(&playback_adjust));
+    playback_game_request(&playback_game,false);production_game_poll();fresh_report(0);
+    assert(playback_game.waiting_report && playback_game.low_sent && playback_game.restore_zero_reports==1);
+}
 static void usb_restore_has_one_recheck(void) {
     for (unsigned path=RETURN_GAME;path<=LIVE_OFF;++path) {
         for (unsigned zeros=0;zeros<4;++zeros) {
@@ -653,6 +719,86 @@ static void cold_game_start_keeps_the_current_usb_scope(void) {
         fresh_report(1570);
         assert(low_latency_flush && requests_game==1 && !suspends && !closes);
     }
+}
+static void usb_reopen_between_polls_cancels_refill(void) {
+    for (unsigned game=15; game<=60; game*=2) {
+        game_buffer_ms=game;
+        claim_game_fixture(true);
+        accept(AVDTP_SI_START,5);
+        audio_owned=true;claim_pending=false;dongle_playback_ownership_changed(true);
+        production_game_poll();prime_with_real_packet_receipts();
+        fresh_report(110);
+        assert(playback_adjust.goal_frames==139u*48u);
+        playback_adjust_start(&playback_adjust,now);
+        now+=9;playback_adjust_sent(&playback_adjust,480,now,true);
+        production_game_poll();
+        uint32_t previous=usb_playback_revision;
+        set_usb_streaming(false);
+        ++now;set_usb_streaming(true);
+        assert(usb_playback_revision!=previous);
+        production_game_poll();
+        assert(!playback_adjust_busy(&playback_adjust));
+        assert(requests_150==2 && !requests_game && playback_game.waiting_report);
+    }
+}
+static void usb_reopen_retires_each_adjustment_once(void) {
+    enum { NORMAL, OFF, LOW };
+    for (unsigned kind=NORMAL;kind<=LOW;++kind) for (unsigned running=0;running<=1;++running) {
+        game_buffer_ms=60;
+        reset_test();set_usb_streaming(true);
+        if (kind!=NORMAL) {
+            playback_game_request(&playback_game,true);production_game_poll();
+            now+=500;production_game_poll();
+            if (kind==OFF) {
+                fresh_report(600);
+                playback_game_request(&playback_game,false);production_game_poll();
+            }
+        } else production_game_poll();
+        fresh_report(390);
+        assert(playback_adjust.pending && playback_adjust.interval==9);
+        assert(playback_adjust.automatic_refill==(kind==NORMAL));
+        assert(playback_adjust.usb_revision==usb_playback_revision && usb_playback_revision);
+        if (running) playback_adjust_start(&playback_adjust,now);
+        unsigned writes=request_count;
+        set_usb_streaming(false);set_usb_streaming(true);
+        production_game_poll();production_game_poll();
+        assert(!playback_adjust_busy(&playback_adjust) && !playback_game.failed);
+        assert(request_count==writes && !suspends && !starts);
+        assert(playback_game.phase==(kind==LOW ? GAME_CONFIRMED : GAME_OFF));
+    }
+}
+
+static void usb_reopen_needs_a_current_live_low_receipt(void) {
+    for (unsigned closed_poll=0;closed_poll<2;++closed_poll)
+    for (unsigned deferred=0;deferred<2;++deferred) {
+        game_buffer_ms=60;
+        reset_test();usb_playback_revision=UINT32_MAX-1u;set_usb_streaming(true);
+        playback_game_request(&playback_game,true);production_game_poll();
+        defer_send=deferred;now+=500;production_game_poll();
+        assert(requests_game==1 && playback_game.waiting_tx==deferred);
+        set_usb_streaming(false);
+        if (closed_poll) production_game_poll();
+        set_usb_streaming(true);assert(usb_playback_revision==1);
+        fresh_report(390); // Before the replacement write, even if the old write was sent.
+        assert(requests_game==2 && !requests_150 && !playback_game.low_latency_confirmed);
+        assert(!playback_adjust_busy(&playback_adjust) && !playback_game.failed);
+        if (deferred) {assert(queued_target==60);actual_send();}
+        production_game_poll();
+        assert(playback_game.waiting_report && !playback_adjust_busy(&playback_adjust));
+        fresh_report(390);
+        assert(playback_adjust.pending && playback_adjust.usb_revision==usb_playback_revision);
+        assert(requests_game==2 && !requests_150 && !playback_game.failed);
+    }
+    reset_test();set_usb_streaming(true);
+    playback_game_request(&playback_game,true);production_game_poll();
+    now+=500;production_game_poll();
+    set_usb_streaming(false);set_usb_streaming(true);
+    admission_busy=true;fresh_report(390);
+    assert(!playback_adjust_busy(&playback_adjust) && usb_game_verification.needed);
+    now+=2000;production_game_poll();
+    assert(playback_game.failed && !usb_game_verification.needed && !playback_game.low_latency_confirmed);
+    admission_busy=false;production_game_poll();
+    assert(requests_game==1 && requests_150==1);
 }
 static void peer_suspend_game_return_requires_fresh_receipts(void) {
     for (unsigned peer_first=0;peer_first<2;++peer_first)
@@ -787,6 +933,60 @@ static void recheck_requires_a_fresh_positive_report(void) {
             assert(!playback_adjust.automatic_refill); // A retry gets the same refill as explicit Off.
         }
     }
+}
+static void interrupted_restore_keeps_its_own_deadline(void) {
+    for (unsigned path=RETURN_GAME;path<=LIVE_OFF;++path) for (unsigned second=0;second<2;++second) {
+        usb_restore_fixture(path);
+        if (second) {
+            defer_send=true;
+            now=playback_game.sent_since+2000;production_game_poll();
+            assert(queued_target==150);
+            now+=390;actual_send();
+        }
+        uint32_t sent=now, writes=buffer_serial;
+        // A brief endpoint close does not stop AVDTP. A report arriving
+        // *after* the first poll on the new encoder is still unproven.
+        set_usb_streaming(false);set_usb_streaming(true);
+        ++now;production_game_poll();fresh_report(390);
+        assert(playback_game.changed && playback_game.waiting_report && !playback_game.restore_failed);
+        assert(!playback_adjust_busy(&playback_adjust) && !low_latency_flush);
+        uint8_t out[8];
+        now=sent+1999;production_game_poll();
+        atomic_store(&usb_program_stamp,now+1);
+        assert(dongle_playback_restart_audio(true,41,out)==DONGLE_BUSY);
+        ++now;production_game_poll();
+        assert(playback_game.restore_failed && buffer_serial==writes && !queued_target);
+        assert(dongle_playback_restart_audio(true,41,out)==DONGLE_ACCEPTED);
+    }
+}
+static void cold_restore_replacement_is_bounded(void) {
+#if PLAYBACK_GAME_STEADY_PACING
+    enum { CONTROL_BUSY, MIC_EDGE, USB_EDGE, UNSENT };
+    for (unsigned change=CONTROL_BUSY;change<=UNSENT;++change) {
+        claim_game_fixture(true);accept(AVDTP_SI_START,5);
+        audio_owned=true;claim_pending=false;dongle_playback_ownership_changed(true);
+        production_game_poll();defer_send=change==UNSENT;prime_with_real_packet_receipts();
+        for (unsigned i=0;i<4;++i) {
+            if (change==CONTROL_BUSY) control_ready=false;
+            else if (change==MIC_EDGE) usb_mic_generation+=2;
+            else { set_usb_streaming(false);set_usb_streaming(true); }
+            ++now;production_game_poll();control_ready=true;
+            ++now;production_game_poll();
+        }
+        assert(starts==1 && !suspends && !requests_game);
+        if (change==UNSENT) {
+            assert(!buffer_serial && queued_target==150);
+            actual_send();defer_send=false;
+            now+=2000;production_game_poll();
+            assert(buffer_serial==2 && playback_game.waiting_report);
+            fresh_report(1500);assert(!playback_game.changed && !playback_game.failed);
+        } else {
+            assert(buffer_serial==2 && playback_game.waiting_report);
+            fresh_report(390);now+=2000;production_game_poll();now+=2000;production_game_poll();
+            assert(buffer_serial==2 && playback_game.restore_failed && !requests_game);
+        }
+    }
+#endif
 }
 static void recheck_stays_on_the_original_usb_stream(void) {
     enum { OWNER, CONTROL, MIC, USB, CID, SEID, MEDIA_CID, BOND, PROFILE, PHONE, CALL, CAPTURE };
@@ -1395,6 +1595,64 @@ static void restart_rechecks_unconfirmed_normal(void) {
         assert(request_count==1 && suspends==1 && !closes);
     }
 }
+static void usb_restart_retry_keeps_receiver_repair(void) {
+    uint8_t out[8];
+    for(unsigned late=0;late<=1;++late) {
+        start_game_usb();
+        atomic_store(&usb_program_stamp,now+1);
+        assert(dongle_playback_restart_audio(true,41,out)==DONGLE_ACCEPTED);
+        accept(AVDTP_SI_SUSPEND,5);production_game_poll();
+        assert(starts==1 && playback_game.repairing_receiver && !requests_150);
+        if(late) {
+            now+=PLAYBACK_TRANSITION_MS;production_game_poll();
+            accept(AVDTP_SI_START,5);
+        } else {
+            uint8_t reject[8]={0,0,0,10,0,5,1,AVDTP_SI_START};
+            signaling_command_rejected(reject,sizeof reject);
+        }
+        assert(manual_restart.phase==RESTART_UNCONFIRMED && !media_tracker.streaming);
+        now=manual_restart.since+RESTART_RETRY_WINDOW_MS-1;
+        atomic_store(&usb_program_stamp,now+1);production_game_poll();
+        assert(!requests_150 && playback_game.phase==GAME_RESTORING);
+        assert(dongle_playback_restart_audio(true,42,out)==DONGLE_ACCEPTED);
+        production_game_poll();
+        assert(suspends==1 && starts==(late ? 1u : 2u));
+        if(!late)accept(AVDTP_SI_START,5);
+        fresh_report(1500); // Nothing from before priming can confirm the deferred repair.
+        assert(!requests_150 && playback_game.repairing_receiver);
+        prime_with_real_packet_receipts();
+        manual_restart.program=true;playback_restart_program_sent(true);production_game_poll();
+        assert(manual_restart.phase==RESTART_SUBMITTED && requests_150==1 && playback_game.waiting_report);
+        fresh_report(1500);production_game_poll();
+        now+=499;production_game_poll();assert(requests_game==1);
+        ++now;production_game_poll();assert(requests_game==2);
+        fresh_report(game_buffer_ms*10u);
+        assert(playback_game.phase==GAME_CONFIRMED && low_latency_flush && !closes);
+    }
+}
+static void suspended_relay_has_finite_game_admission(void) {
+    for(unsigned blocked=0;blocked<=1;++blocked) {
+        reset_test();a2dp_demo_timer_stop(&media_tracker);
+        endpoint.state=AVDTP_STREAM_ENDPOINT_OPENED;
+        phone_opened=true;playback_idle_phase=PLAYBACK_SUSPENDED;
+        playback_game_request(&playback_game,true);production_game_poll();
+        admission_busy=true;now=500;production_game_poll();
+        assert(admission_attempts==1 && !starts);
+        now=2499;admission_busy=blocked;production_game_poll();
+        assert(!starts && !playback_game.failed);
+        if(blocked) {
+            ++now;production_game_poll();
+            assert(playback_game.phase==GAME_FAILED && !request_count && !low_latency_flush);
+        } else {
+            assert(requests_game==1 && playback_game.waiting_report);
+            fresh_report(game_buffer_ms*10u);
+            assert(playback_game.phase==GAME_CONFIRMED && low_latency_flush);
+        }
+        assert(starts==1 && playback_game.requested);
+        accept(AVDTP_SI_START,5);prime_with_real_packet_receipts();
+        assert(bridge_phone_ready() && now<3000 && !closes);
+    }
+}
 static void relay_restart_restores_selected_game_before_start(void) {
     enum { SUCCESS, NORMAL_TIMEOUT, LOW_TIMEOUT, CHANGED_OWNER, OFF_DURING_REPAIR, QUEUE_BUSY, EXPIRED };
     for(unsigned path=SUCCESS;path<=EXPIRED;++path) {
@@ -1466,6 +1724,8 @@ static void relay_restart_restores_selected_game_before_start(void) {
     }
 }
 static void exercise_game_buffer(void) {
+    usb_restart_retry_keeps_receiver_repair();
+    suspended_relay_has_finite_game_admission();
     relay_restart_restores_selected_game_before_start();
     restart_rechecks_unconfirmed_normal();
     local_pause_requires_normal_buffer_before_game();
@@ -1476,12 +1736,16 @@ static void exercise_game_buffer(void) {
     game_settling_checks_the_current_sender();
     zero_on_retained_usb_target_needs_a_new_normal_report();
     cold_game_start_keeps_the_current_usb_scope();
+    usb_reopen_between_polls_cancels_refill();
+    usb_reopen_retires_each_adjustment_once();
+    usb_reopen_needs_a_current_live_low_receipt();
     peer_suspend_game_return_requires_fresh_receipts();
     depleted_usb_return_before_low_latency();
 #endif
     live_command_preserves_usb_timing_without_clock_work();
     same_report_uses_the_configured_receiver_target();
     off_recovery_rechecks_the_restarted_stream();
+    batched_receiver_reports();
     usb_restore_has_one_recheck();
     recheck_requires_a_fresh_positive_report();
     recheck_stays_on_the_original_usb_stream();
@@ -1511,6 +1775,8 @@ static void exercise_game_buffer(void) {
     cancellation_and_missing_receipts_are_bounded();
 }
 int main(void) {
+    interrupted_restore_keeps_its_own_deadline();
+    cold_restore_replacement_is_bounded();
     exercise_game_buffer();
 #if PLAYBACK_GAME_STEADY_PACING
     game_buffer_ms=30;

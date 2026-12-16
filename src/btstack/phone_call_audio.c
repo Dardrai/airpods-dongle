@@ -85,6 +85,14 @@ bool phone_call_audio_reset(uint32_t sample_rate) {
 }
 void phone_call_audio_set_gain(uint8_t speaker, uint8_t microphone) {
     speaker_gain = speaker > 15 ? 15 : speaker;
+    if ((microphone_gain == 0) != (microphone == 0)) {
+        // A mute boundary invalidates speech and the FIR tail, not the downlink.
+        audio.up.read = audio.up.used = 0;
+        memset(audio.history, 0, sizeof(audio.history));
+        audio.history_write = audio.mic_phase = 0;
+        audio.uplink_fraction = 0;
+        uplink_clock_reset();
+    }
     microphone_gain = microphone > 15 ? 15 : microphone;
 }
 bool phone_call_audio_downlink(const int16_t *mono, uint16_t frames, bool bad_frame) {
@@ -111,6 +119,7 @@ void phone_call_audio_read(int16_t *stereo48, uint16_t frames) {
 void phone_call_audio_mic(const int16_t *mono_source, uint16_t frames) {
     if (!audio.mic_ratio || !mono_source || frames > PHONE_CALL_AUDIO_MAX_INPUT) return;
     microphone_samples += frames;
+    if (!microphone_gain) return; // Keep measuring source progress while muted.
     const int16_t *filter = audio.rate == 8000 ? filter8 : filter16;
     unsigned taps = audio.rate == 8000 ? sizeof(filter8)/sizeof(*filter8) : sizeof(filter16)/sizeof(*filter16);
     for (unsigned i = 0; i < frames; ++i) {

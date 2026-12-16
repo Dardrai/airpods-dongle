@@ -6,6 +6,11 @@
 
 // AVRCP-facing part of the volume bridge (bluetooth_volume.c). The USB/host
 // facing functions stay declared in btstack_avdtp_source.h and phone_sink.h.
+// The USB service can read these atomics without calling the Bluetooth stack.
+// A channel replacement retires undrained USB requests even on CID reuse.
+uint32_t bt_volume_channel_epoch(void);
+uint8_t bt_volume_resume_gain(void); // UINT8_MAX until confirmed on this route
+
 // Main/Bluetooth context only.
 
 // Follow the currently selected AirPods; a peer change drops relay state.

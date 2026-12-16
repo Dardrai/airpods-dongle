@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#define AVDTP_SI_SUSPEND 9
 #include "playback_restart_state.inc"
 static void playback_restart_program_sent(bool warm) {(void)warm;}
 static bool playback_restart_automatic(void) {return false;}
@@ -73,6 +74,7 @@ static uint8_t last_configuration;
 static uint16_t aaceld_frame_sequence;
 static bool aaceld_variable_allowed;
 static uint32_t now, consumed, emitted, frame_size, sample_frames, send_failures;
+static uint16_t sbc_frame_bytes;
 static unsigned encode_calls, eld_packets, eld_units;
 static unsigned rtp_skipped_numbers;
 static uint16_t eld_sequence;
@@ -241,6 +243,7 @@ static void pipeline_render_q31(const playback_resample_t *work,int32_t *dst) {
 #define playback_pcm_render_q31 pipeline_render_q31
 static void playback_prepare_packet(a2dp_media_sending_context_t *,uint32_t);
 static bool playback_encoder_scope_current(void);
+static bool playback_eld_steady_route(void);
 static void playback_transport_recover(a2dp_media_sending_context_t *);
 #include "playback_pipeline.inc"
 static void pipeline_encode(AACENC_BufDesc *,AACENC_InArgs *);
@@ -463,6 +466,7 @@ static void initialize(unsigned codec, unsigned samples, unsigned bytes, unsigne
     cur_codec = codec; sample_frames = acc_num_simples = samples;
     scheduled_interval=interval; source_consumed=0;
     frame_size = bytes; audio_timer_interval = interval;
+    sbc_frame_bytes = (uint16_t)bytes;
     endpoint.remote_configuration.media_codec.media_codec_type =
         codec == 1 ? AVDTP_CODEC_SBC : codec == 2 ? AVDTP_CODEC_MPEG_2_4_AAC : AVDTP_CODEC_NON_A2DP;
     media_tracker.streaming = true;

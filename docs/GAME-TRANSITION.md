@@ -21,6 +21,13 @@ existing two-second window. Zero, `0xffff`, stale revisions and pre-write
 reports remain invalid. The 500 ms correction limit still applies to the
 legacy pacing build and normal-buffer restoration.
 
+Several reports can arrive before the next playback poll. The latest
+valid reply within the window confirms that write even if a zero or an
+invalid value follows. A different plausible reading after the deadline
+cancels the pending clock adjustment. The raw diagnostic still shows the
+latest reading. Opening the microphone during a USB buffer check requires
+a fresh 150 ms write and a reply for that capture.
+
 When Game Mode is already requested and the first owned USB stream has no
 confirmed target, the Pico prepares normal buffering after the opening
 silent packets. It finishes the measured refill before counting the 500 ms
@@ -30,8 +37,15 @@ playback still uses the direct switch.
 An accepted AVDTP Suspend retires the previous delay report. If the buds
 had already received the low target, the Pico restores 150 ms on the resumed
 stream. A short pause that leaves AVDTP running retains a confirmed low
-target. If USB stops during the initial refill, the Pico measures again
+target. If USB stops during the initial refill, the Pico can measure again
 on resume. Bluetooth relay still prepares its target while suspended.
+
+On the same running Bluetooth stream, replacing a sent warm-up request
+uses the one automatic retry. Cancelling an unsent request leaves that
+retry available. A USB reopen retires evidence from the previous input.
+An interrupted final write keeps its two-second reply window, timed from
+transmission, before Restart Audio becomes available. A real Suspend and
+Start allow fresh recovery.
 
 If Suspend interrupts a switch to Off, the Pico cancels the queued write
 or retires the outstanding report. It lets USB playback start and warm up
@@ -56,9 +70,18 @@ restore. The Pico checks again on the same live stream. See
 [USB return and recovery](AUDIO-CONTINUITY.md#usb-return-and-recovery).
 
 Restart Audio gives a failed 150 ms restore one more opportunity after
-a confirmed media stop. On Bluetooth relay the Pico prepares the selected
-Game Mode target while suspended, before Start. This preparation has an
-eight-second deadline. Switching Game Mode off cancels the low target.
+a confirmed media stop. If Start fails on USB, a [same-channel retry](USB-CONTROL.md#restart-audio)
+can resume the sender before the deferred restore. The Pico still needs a
+fresh 150 ms reply on the warm stream before reapplying Game Mode. If a
+late Start succeeds and the input then changes, the Pico confirms another
+Suspend before starting the replacement input on that channel.
+
+On Bluetooth relay the Pico prepares the selected Game Mode target while
+suspended. After settling, it allows two seconds to queue the low target.
+If the queue stays busy, playback can start with Game Mode marked failed.
+Restart Audio has an eight-second overall deadline for relay preparation.
+Switching Game Mode off cancels the low target.
+
 On USB, a sustained deficit after the catch-up interval while settling, or
 a fresh zero when verifying a retained target after Start, can request one
 more normal-buffer measurement before Game Mode. This uses the current
@@ -440,6 +463,15 @@ the 60 ms transport budget. Repeated, distinct waits like this can lower the bit
 one step even when they straddle a one-second observation boundary. An
 isolated wait still allows the stream to keep its current bitrate.
 
+When USB recovery cancels a queued AAC-ELD packet, the trace records
+`usb_cancelled_grant` with the pending Bluetooth wait and the transport
+budget in milliseconds. This stops the clock before waiting for Suspend.
+On a warm, steady stream with no USB loss, a backlog restart counts a
+wait over 20 ms once. A wait beyond the transport budget also feeds the
+same bitrate fallback as a late successful send. Time spent waiting for
+the encoder alone does not count. The 20 ms USB reserve remains 960
+stereo frames at 48 kHz.
+
 The audio trace records long gaps between controller credit returns on the
 selected AirPods connection. Use the timestamps and batch sizes alongside
 the sender trace and a listening check. A returned credit cannot establish
@@ -452,14 +484,21 @@ reduced controller credit gaps of 40 ms or longer from 295 to 17 in about
 90 seconds. Restoring scanning brought the count back to 307. In a separate
 three-minute run the listener reported clean playback until scanning resumed.
 
-The dongle defers background scanning while Game Mode audio plays. Switching
-Game Mode off mid-track keeps the scan deferred until playback pauses. Case
-battery and Nearby Finder can receive fresh advertisements again during the
-pause if the radio is available. A microphone session or device search can
-independently keep the scan paused.
+The dongle defers background scanning while Game Mode audio plays. With
+Game Mode off, ordinary USB AAC-ELD playback keeps scanning unless a ready
+packet waits at least 30 ms for a send grant during active music. A gap
+between controller credit reports alone cannot trigger the pause. The radio
+can return several credits together while the sender keeps up.
+
+Once deferred, scanning stays off until playback pauses or the route changes,
+even if Game Mode switches off or the grant arrives. This avoids starting
+the scanner again mid-track. Case battery and Nearby Finder can receive
+fresh advertisements again during the pause if the radio is available.
+A microphone session or device search can independently keep the scan paused.
 
 A closed USB audio stream releases the deferral immediately. If the host
 keeps the stream open, one second of digital silence counts as a pause.
+Outside Game Mode, samples at or below 4/32768 also count as silence.
 An equally long silent passage in a track has the same effect. The Bluetooth
 relay uses its input stream's start and suspend events.
 

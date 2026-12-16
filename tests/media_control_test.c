@@ -27,6 +27,9 @@ static bool transfer_pending;
 static uint8_t transfer_report[3];
 static bool audio_available;
 static bool streaming = true, owned = true, mic;
+static uint32_t visit, capture;
+uint32_t aacp_audio_ownership_epoch(void) { return visit; }
+uint32_t usb_mic_request_generation(void) { return capture; }
 bool get_usb_streaming(void) { return streaming; }
 bool usb_mic_requested(void) { return mic; }
 bool aacp_audio_owned(void) { return owned; }
@@ -105,10 +108,10 @@ static void test_shared_motion_interface(void) {
     rate = 0;
     assert(tud_hid_get_report_cb(0, USB_MOTION_RATE_ID, HID_REPORT_TYPE_FEATURE, &rate, 1) == 1);
     assert(rate == 50 && motion_reports == 0);
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));
+    assert(usb_media_enqueue(USB_MEDIA_PREVIOUS));
     tick(); // Press.
     tick(); // Release.
-    assert(count == 2 && reports[0] == 0xea && reports[1] == 0 && motion_reports == 0);
+    assert(count == 2 && reports[0] == 0xb6 && reports[1] == 0 && motion_reports == 0);
     tick(); // Motion can use the endpoint once media is done.
     assert(motion_reports == 1);
     uint8_t motion_id = USB_MOTION_INPUT_ID;
@@ -123,152 +126,42 @@ static void test_shared_motion_interface(void) {
     assert(count == 2 && motion_reports == 2);
 }
 
-static void test_volume_queue(void) {
-    fresh_host();test_time_us=100;
-    uint32_t sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));
-    assert(usb_media_volume_sent()==sent); // Enqueue is not a delivered key.
-    reject_report=true;tick();assert(!count && usb_media_volume_sent()==sent);
-    reject_report=false;tick();assert(count==1 && reports[0]==0xe9 && usb_media_volume_sent()==sent);
-    tick();assert(count==2 && reports[1]==0 && usb_media_volume_sent()==sent+1);
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));tick();tick();
-    assert(reports[2]==0xea && reports[3]==0 && usb_media_volume_sent()==sent+2);
-
-    // Cancellation removes only unsent volume keys, preserving ordinary media.
-    fresh_host();sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));
-    assert(usb_media_enqueue(USB_MEDIA_NEXT));
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));
-    usb_media_cancel_volume();tick();tick();tick();
-    assert(count==2 && reports[0]==0xb5 && reports[1]==0 && usb_media_volume_sent()==sent);
-    fresh_host();sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));usb_media_cancel_volume();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));tick();tick();
-    assert(count==2 && reports[0]==0xea && reports[1]==0 && usb_media_volume_sent()==sent+1);
-
-    // An already sent key must still be released even if its epoch is cancelled.
-    fresh_host();sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));
-    assert(usb_media_enqueue(USB_MEDIA_PLAY));tick();
-    assert(count==1 && reports[0]==0xe9 && usb_media_volume_sent()==sent);
-    usb_media_cancel_volume();reject_report=true;tick();assert(count==1);
-    reject_report=false;tick();assert(count==2 && reports[1]==0);
-    tick();tick();assert(count==4 && reports[2]==0xcd && reports[3]==0);
-
-    // Opposite and repeated gestures retain their press/release order.
-    fresh_host();sent=usb_media_volume_sent();
-    const enum usb_media_command burst[]={USB_MEDIA_VOLUME_UP,USB_MEDIA_VOLUME_DOWN,
-        USB_MEDIA_VOLUME_UP,USB_MEDIA_VOLUME_UP,USB_MEDIA_VOLUME_DOWN,
-        USB_MEDIA_VOLUME_DOWN,USB_MEDIA_VOLUME_UP,USB_MEDIA_VOLUME_DOWN};
-    for(unsigned i=0;i<8;++i)assert(usb_media_enqueue(burst[i]));
-    assert(!usb_media_enqueue(USB_MEDIA_VOLUME_UP));
-    for(unsigned i=0;i<16;++i)tick();
-    assert(count==16 && usb_media_volume_sent()==sent+8);
-    for(unsigned i=0;i<8;++i)
-        assert(reports[2*i]==(burst[i]==USB_MEDIA_VOLUME_UP?0xe9:0xea) && reports[2*i+1]==0);
-
-    // An endpoint stall expires volume intent without expiring ordinary media.
-    fresh_host();sent=usb_media_volume_sent();test_time_us=1000;
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));
-    assert(usb_media_enqueue(USB_MEDIA_PREVIOUS));
-    ready=false;usb_media_task();assert(!count);
-    test_time_us+=5000000u;tick();tick();
-    assert(count==2 && reports[0]==0xb6 && reports[1]==0 && usb_media_volume_sent()==sent);
-
-    // Deadline comparison remains exact across the uint32 microsecond wrap.
-    fresh_host();test_time_us=UINT32_MAX-100u;
-    uint32_t deadline=test_time_us+5000000u;
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));
-    test_time_us=deadline-1u;tick();tick();assert(count==2 && reports[0]==0xe9 && reports[1]==0);
-    fresh_host();sent=usb_media_volume_sent();test_time_us=UINT32_MAX-100u;
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));
-    test_time_us=deadline;tick();assert(!count && usb_media_volume_sent()==sent);
-
-    // Bus ownership changes invalidate queued volume and force a clean release.
-    fresh_host();test_time_us=0;sent=usb_media_volume_sent();
-    uint32_t generation=usb_media_generation();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));
-    usb_media_set_available(false);tick();assert(!count);
-    usb_media_set_available(true);assert(usb_media_generation()!=generation);
-    tick();tick();assert(count==1 && reports[0]==0 && usb_media_volume_sent()==sent);
-    fresh_host();sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));tick();assert(reports[0]==0xe9);
-    usb_media_set_available(false);tick();assert(count==1);
-    usb_media_set_available(true);tick();
-    assert(count==2 && reports[1]==0 && usb_media_volume_sent()==sent);
-}
-
-static void test_volume_completion(void) {
-    fresh_host();uint32_t sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));tick();
-    assert(count==1 && reports[0]==0xea && usb_media_volume_sent()==sent);
-    // A queued/stalled IN report must never authorize physical gain restoration.
-    test_time_us+=200000u;usb_media_task();
-    assert(count==1 && usb_media_volume_sent()==sent);
-    const uint8_t wrong[]={1,0xe9,0};
-    tud_hid_report_complete_cb(1,transfer_report,3);
-    tud_hid_report_complete_cb(0,transfer_report,2);
-    tud_hid_report_complete_cb(0,wrong,3);
-    assert(usb_media_volume_sent()==sent);
-    complete_transfer(false);usb_media_task();
-    assert(count==2 && reports[1]==0 && usb_media_volume_sent()==sent);
-    tick();assert(usb_media_enqueue(USB_MEDIA_PLAY));tick();tick();
-    assert(reports[2]==0xcd && reports[3]==0 && usb_media_volume_sent()==sent);
-
-    fresh_host();sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));tick();
-    uint8_t old_report[3];memcpy(old_report,transfer_report,sizeof(old_report));
-    usb_media_set_available(false);usb_media_set_available(true);
-    tud_hid_report_complete_cb(0,old_report,3);
-    assert(usb_media_volume_sent()==sent);
-    transfer_pending=false;tick();complete_transfer(true);
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));tick();
-    tud_hid_report_complete_cb(0,old_report,3);
-    assert(usb_media_volume_sent()==sent);
-    complete_transfer(true);assert(usb_media_volume_sent()==sent+1);
-    tud_hid_report_complete_cb(0,transfer_report,3);
-    assert(usb_media_volume_sent()==sent+1); // Duplicate completion is not another key.
-    usb_media_task();assert(reports[count-1]==0);tick();
-
-    // The RP2350 DCD queues old completions before reset/setup; no new HID
-    // transfer can overtake that queue. Repeat the same usage across reset.
-    fresh_host();sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));tick();
-    memcpy(old_report,transfer_report,sizeof(old_report));
-    usb_media_set_available(false);usb_media_set_available(true);
-    tud_hid_report_complete_cb(0,old_report,3);
-    assert(usb_media_volume_sent()==sent);
-    transfer_pending=false;tick();complete_transfer(true);
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));tick();
-    assert(usb_media_volume_sent()==sent);
-    complete_transfer(true);assert(usb_media_volume_sent()==sent+1);
-    usb_media_task();tick();
-
-    fresh_host();sent=usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));tick();
-    usb_media_cancel_volume();complete_transfer(true);usb_media_task();
-    assert(usb_media_volume_sent()==sent && reports[1]==0);
-    tick();
+static void test_media_deadline_wrap(void) {
+    // At the deadline the automatic command expires, but a manual track key survives.
+    for (unsigned expired = 0; expired <= 1; ++expired) {
+        fresh_host();
+        test_time_us = UINT32_MAX - 100u;
+        uint32_t played = usb_media_play_sent();
+        assert(usb_media_enqueue(USB_MEDIA_AUTO_PLAY));
+        assert(usb_media_enqueue(USB_MEDIA_PREVIOUS));
+        ready = false;
+        usb_media_task();
+        assert(!count);
+        test_time_us += 4999999u + expired;
+        tick(); tick(); tick(); tick();
+        assert(count == (expired ? 2 : 4));
+        if (!expired) assert(reports[0] == 0xb0 && !reports[1]);
+        assert(reports[count-2] == 0xb6 && !reports[count-1]);
+        assert(usb_media_play_sent() == played + !expired);
+    }
+    test_time_us = 0;
 }
 
 static void test_failed_release_is_retried(void) {
     fresh_host();
-    uint32_t sent = usb_media_volume_sent();
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_UP));
+    assert(usb_media_enqueue(USB_MEDIA_NEXT));
+    assert(usb_media_enqueue(USB_MEDIA_NEXT));
     tick();
     tick();
-    assert(count == 2 && reports[0] == 0xe9 && reports[1] == 0);
+    assert(count == 2 && reports[0] == 0xb5 && reports[1] == 0);
     for (unsigned i = 0; i < 2; ++i) {
         complete_transfer(false);
         usb_media_task();
         assert(count == 3 + i && reports[count - 1] == 0);
-        assert(usb_media_volume_sent() == sent + 1);
     }
     tick();
     tick();
-    assert(count == 6 && reports[4] == 0xe9 && reports[5] == 0);
-    assert(usb_media_volume_sent() == sent + 2);
+    assert(count == 6 && reports[4] == 0xb5 && reports[5] == 0);
 }
 
 static void test_automatic_pause_is_not_a_toggle(void) {
@@ -299,6 +192,30 @@ static void test_automatic_pause_is_not_a_toggle(void) {
     usb_media_set_available(false);
 }
 
+static void test_fast_handoff(void) {
+    for (unsigned change=0; change<2; ++change) {
+        fresh_host();
+        assert(usb_media_enqueue(USB_MEDIA_AUTO_PLAY));
+        assert(usb_media_enqueue(USB_MEDIA_AUTO_PAUSE));
+        assert(usb_media_enqueue(USB_MEDIA_NEXT));
+        if (change) ++visit;
+        else capture+=2;
+        tick();tick();tick();
+        if (change) assert(!count);
+        else assert(count==2 && reports[0]==0xb5 && !reports[1]);
+
+        fresh_host();
+        uint32_t receipt=usb_media_pause_sent();
+        assert(usb_media_enqueue(USB_MEDIA_AUTO_PAUSE));
+        tick();assert(count==1 && reports[0]==0xb1);
+        if (change) ++visit;
+        else capture+=2;
+        tick();assert(count==2 && !reports[1] && usb_media_pause_sent()==receipt);
+        assert(usb_media_enqueue(USB_MEDIA_AUTO_PAUSE));
+        tick();tick();assert(usb_media_pause_sent()==receipt+1);
+    }
+}
+
 static void test_automatic_media_completion(void) {
     // The USB service can process interface changes before draining queued media keys.
     fresh_host();
@@ -320,7 +237,7 @@ static void test_automatic_media_completion(void) {
     const uint16_t usages[]={0xb1,0xb0};
     for(unsigned i=0;i<2;++i) {
         fresh_host();test_time_us=100;
-        uint32_t paused=usb_media_pause_sent(),played=usb_media_play_sent(),volume=usb_media_volume_sent();
+        uint32_t paused=usb_media_pause_sent(),played=usb_media_play_sent();
         assert(usb_media_enqueue(commands[i]));
         reject_report=true;tick();
         assert(!count && usb_media_pause_sent()==paused && usb_media_play_sent()==played);
@@ -336,7 +253,6 @@ static void test_automatic_media_completion(void) {
         tud_hid_report_complete_cb(0,saved,3);
         assert(usb_media_pause_sent()==paused+(i==0) && usb_media_play_sent()==played+(i==1));
         usb_media_task();assert(count==2 && reports[1]==0);tick();
-        assert(usb_media_volume_sent()==volume);
 
         // Failed, cancelled or reset transfers cannot authorize automatic resume.
         fresh_host();paused=usb_media_pause_sent();played=usb_media_play_sent();
@@ -364,15 +280,15 @@ static void test_automatic_media_completion(void) {
         assert(!count && usb_media_pause_sent()==paused && usb_media_play_sent()==played);
     }
 
-    // Cancelling automatic intent preserves stem toggles, track changes and gain keys.
-    fresh_host();uint32_t paused=usb_media_pause_sent(),played=usb_media_play_sent(),volume=usb_media_volume_sent();
+    // Cancelling automatic intent preserves stem toggles, track changes and takeover pauses.
+    fresh_host();uint32_t paused=usb_media_pause_sent(),played=usb_media_play_sent();
     assert(usb_media_enqueue(USB_MEDIA_AUTO_PAUSE));assert(usb_media_enqueue(USB_MEDIA_AUTO_PLAY));
     assert(usb_media_enqueue(USB_MEDIA_PAUSE_ONLY));
-    assert(usb_media_enqueue(USB_MEDIA_VOLUME_DOWN));assert(usb_media_enqueue(USB_MEDIA_NEXT));
+    assert(usb_media_enqueue(USB_MEDIA_PREVIOUS));assert(usb_media_enqueue(USB_MEDIA_NEXT));
     assert(usb_media_enqueue(USB_MEDIA_PLAY));usb_media_cancel_automatic();
     for(unsigned i=0;i<8;++i)tick();
-    assert(count==8 && reports[0]==0xb1 && reports[2]==0xea && reports[4]==0xb5 && reports[6]==0xcd);
-    assert(usb_media_pause_sent()==paused && usb_media_play_sent()==played && usb_media_volume_sent()==volume+1);
+    assert(count==8 && reports[0]==0xb1 && reports[2]==0xb6 && reports[4]==0xb5 && reports[6]==0xcd);
+    assert(usb_media_pause_sent()==paused && usb_media_play_sent()==played);
 
     // Takeover has its original independent epoch and never credits a wear Pause.
     fresh_host();paused=usb_media_pause_sent();played=usb_media_play_sent();
@@ -451,11 +367,11 @@ int main(void) {
     reject_report = false;
     tick();
     assert(reports[count - 1] == 0);
-    test_volume_queue();
-    test_volume_completion();
+    test_media_deadline_wrap();
     test_failed_release_is_retried();
     test_automatic_pause_is_not_a_toggle();
     test_automatic_media_completion();
+    test_fast_handoff();
     test_shared_motion_interface();
-    puts("media controls: bounded queue, ordered releases, volume and absolute Play/Pause completion receipts/epochs/expiry, suspend/reset and retry passed");
+    puts("media controls: bounded queue, ordered releases, absolute Play/Pause completion receipts/epochs/expiry, suspend/reset and retry passed");
 }

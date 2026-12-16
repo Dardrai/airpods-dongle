@@ -10,6 +10,48 @@ headroom. Pause, resume and readback alone must not send a gain adjustment.
 Master volume does not scale PCM except for explicit mute. Conversation
 Awareness can separately reduce playback amplitude without changing gain.
 
+At USB startup, a host can read the cached 0 dB maximum before the first
+AirPods gain report and immediately echo it. The dongle acknowledges that
+unchanged echo locally until playback opens, a different level arrives or
+the physical gain is known. A direct host setting of maximum still works.
+
+An explicit disconnect cancels queued volume writes immediately, even
+when the control connection stays open to restore the normal audio buffer.
+Only a fresh USB request can wait for the first volume channel, for up to
+five seconds from receipt at the USB interface, including time queued
+before the Bluetooth task runs. A replacement channel cannot inherit
+an old request. When Bluetooth grants permission to send, the dongle
+rechecks the selected headset, USB session and latest volume request.
+A USB suspend, unmount or newer volume request
+can therefore cancel an older command before the next firmware poll. A
+command that has already left the dongle cannot be recalled. The one-second
+acknowledgement window starts at the send grant. A delayed grant does not
+extend the original five-second limit on sending or retrying the request.
+
+During standby, a new USB request may wait for takeover. A later native
+volume change cancels that request, even if USB has queued it and the
+Bluetooth loop has yet to see it. The dongle keeps waiting for the
+AirPods' fresh reading across standby polls. A new explicit USB change
+after the gesture still works. A host that reads back and echoes an
+unconfirmed request cannot renew it or override the gesture.
+
+For a phone paired to the Pico as a music source, a volume request may
+arrive before playback starts. Its five-second limit runs from the original
+phone request through the final Bluetooth send grant. Waiting for playback
+or retrying a busy command does not renew it. This rule applies only to
+the Pico's music relay. A phone connected directly to AirPods controls
+its own volume.
+
+The five seconds start when the USB control request arrives. Each request
+records the current Bluetooth volume channel generation, so even a reused
+channel ID cannot revive an earlier request.
+
+USB can reconnect while the Bluetooth volume channel stays open. The
+dongle discards obsolete host requests but keeps track of which Bluetooth
+replies are still outstanding. A late reply cannot undo a more recent stem
+adjustment. If the readback times out, the gain remains unknown until a
+fresh observation arrives.
+
 Windows advertises hardware volume and mute for this endpoint. On the PC test
 host, `IAudioEndpointVolume::QueryHardwareSupport` returned 3. This identifies
 the hardware-control path; it is not a measurement of arbitrary application
@@ -84,6 +126,18 @@ physical-gain request. Native stem gain remains native; its fresh readback is
 available to the host bridge. Accepted physical writes and device observations
 advance the revision. Host notifications must update the host's state without
 echoing another adjustment back to the dongle.
+
+On the standalone USB route, a native volume change starts a fresh AirPods
+readback. A Windows SET already queued in the USB task waits for that readback.
+The firmware compares the USB revision at the native change with the queued
+revision, so a newer stem change wins while a later deliberate Windows SET
+still applies. An old SET echo does not cancel a newer host request. The
+Bluetooth loop publishes the confirmed gain separately from pending requests.
+USB resume uses that snapshot for the first GET_CUR, even when Windows wakes
+the bus before another control poll or a previous host lease has ended.
+If the gain is unknown, the dongle ignores an echoed read until it receives
+a different request or a fresh gain report. Phone relay volume registration
+receives the same confirmed gain even when the exact USB dB value is retained.
 
 Release or uncertain loss cancels unsent authority writes and retains actual
 gain. An already transmitted AVRCP command may finish; it must not be retried

@@ -21,6 +21,5 @@ void usb_mic_take_losses(uint32_t *zero_samples, uint32_t *short_bytes, uint32_t
 bool usb_host_active(void);
 uint32_t usb_volume_set_revision(void);
 uint32_t usb_volume_set_generation(void);
-uint32_t usb_volume_set_receipt(void);
 
 #endif

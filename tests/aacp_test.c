@@ -2162,6 +2162,57 @@ static void test_short_phone_sound_return_crosses_tick(void) {
     }
 }
 
+static void test_short_sound_across_notification_refresh(void) {
+    const uint8_t phone[]={20,21,22,23,24,25},other[]={30,31,32,33,34,35};
+    enum { SNAPSHOT, NEWER_MEDIA, NEW_CALL, OTHER_HOST, BUSY_AT_SUBSCRIPTION, NO_MATCH };
+    for (unsigned kind=SNAPSHOT;kind<=NO_MATCH;++kind) {
+        fixture();ready();route_devices(true);standby_watch=true;
+        if (kind==NO_MATCH) route_owned(false);
+        else route_source(phone,kind==BUSY_AT_SUBSCRIPTION ? 1 : 2);
+        route_steps();pc_play_for(300);
+        assert(source_read.subscribed && !source_read.count && source_read.awaiting);
+        now+=18;route_source(phone,kind==BUSY_AT_SUBSCRIPTION ? 1 : 2);
+        if (kind==NEWER_MEDIA) route_source(phone,2);
+        if (kind==NEW_CALL) route_source(phone,1);
+        if (kind==OTHER_HOST) route_source(other,2);
+        now+=90;route_source(NULL,0);
+        pc_play_for(AUTO_IDLE_SETTLE_MS-1);assert(!route_claims);
+        pc_play_for(1);
+        if (kind==SNAPSHOT) {
+            assert(route_claims==1 && !aacp_audio_owned() && !route_media && !route_hijacks);
+            route_owned(true);route_steps();
+            assert(aacp_audio_owned() && handoff_completions==1);
+        } else {
+            assert(!route_claims && !routing.pending && !aacp_audio_owned());
+            if (kind==NEW_CALL || kind==BUSY_AT_SUBSCRIPTION) assert(foreign_call);
+        }
+    }
+}
+
+static void test_named_media_precedes_host_list(void) {
+    const uint8_t phone[]={20,21,22,23,24,25},other[]={30,31,32,33,34,35};
+    enum { MEDIA, CALL, OTHER_PHONE, LOCAL_IDLE, NEWER_CALL, NEW_SESSION };
+    for (unsigned kind=MEDIA;kind<=NEW_SESSION;++kind) {
+        fixture();ready();
+        route_source(kind==OTHER_PHONE ? other : phone,kind==CALL ? 1 : 2);
+        if (kind==NEW_SESSION) { aacp_disconnect();ready();route_owned(false); }
+        ++now;route_devices(true);
+        pc_play_for(400);assert(!route_claims && !aacp_audio_owned());
+        if (kind==NEWER_CALL) route_source(other,1);
+        route_source(kind==LOCAL_IDLE ? local_host : NULL,0);
+        pc_play_for(AUTO_IDLE_SETTLE_MS-1);assert(!route_claims);
+        pc_play_for(1);
+        if (kind==MEDIA || kind==CALL) {
+            assert(route_claims==1 && !aacp_audio_owned() && !aacp_other_host_audio_active());
+            route_owned(true);route_steps();
+            assert(aacp_audio_owned() && handoff_completions==1);
+        } else {
+            assert(!route_claims && !routing.pending && !aacp_audio_owned());
+            if (kind==NEWER_CALL) assert(foreign_call);
+        }
+    }
+}
+
 static void test_pause_soon_after_same_phone_media_snapshot(void) {
     const uint8_t phone[]={20,21,22,23,24,25}, other[]={30,31,32,33,34,35};
     for (unsigned interrupt=0;interrupt<4;++interrupt) {
@@ -2841,6 +2892,8 @@ int main(void) {
     test_case_information_is_current_and_read_only();
     test_phone_takeover_after_media_keeps_release_evidence();
     test_short_phone_sound_return_crosses_tick();
+    test_short_sound_across_notification_refresh();
+    test_named_media_precedes_host_list();
     test_pause_soon_after_same_phone_media_snapshot();
     test_solicited_source_snapshot_and_topology();
     test_cold_bud_idle();

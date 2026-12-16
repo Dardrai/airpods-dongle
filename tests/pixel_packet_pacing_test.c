@@ -221,6 +221,35 @@ static void refill_requires_current_history(void) {
     }
 }
 
+static void refill_pause_preserves_wrapped_tail_and_next_attack(void) {
+    // Exercise both an overlap and an inserted pause wrapping the ring. Left
+    // alone is silent throughout. A single stereo zero should still crossfade.
+    const unsigned starts[] = {1024 - 32, 96, 256};
+    for (unsigned n = 0; n < sizeof(starts)/sizeof(starts[0]); ++n)
+    for (unsigned pause = 1; pause <= 8; pause *= 8) {
+        float samples[2*REFILL_OVERLAP];
+        for (unsigned i = 0; i < REFILL_OVERLAP; ++i) {
+            samples[2*i] = 0;
+            samples[2*i+1] = i >= 76 && i < 76 + pause ? 0 : (float)(i+1)/256;
+        }
+        assert(playback_pcm_reset(&playback_pcm, 1024, false));
+        playback_pcm.read = starts[n];
+        playback_pcm.usb_valid_past = REFILL_AU;
+        playback_pcm_push_float(&playback_pcm, samples, REFILL_OVERLAP);
+        bool blend;
+        unsigned lag = refill_rewind(&playback_pcm, &encoder_resample, REFILL_AU, &blend);
+        assert(blend == (pause == 1));
+        assert(lag == (blend ? REFILL_AU : REFILL_AU - REFILL_OVERLAP));
+        assert(playback_pcm.usb_valid_past == REFILL_AU - lag && playback_pcm.used == REFILL_OVERLAP + lag);
+        if (blend) continue;
+        for (unsigned i = 0; i < REFILL_AU; ++i) {
+            unsigned index = (playback_pcm.read + i) % playback_pcm.capacity;
+            float expected = i < 76 ? samples[2*i+1] : i < 76 + lag ? 0 : samples[2*(i-lag)+1];
+            assert(playback_pcm.samples[2*index] == 0 && playback_pcm.samples[2*index+1] == expected);
+        }
+    }
+}
+
 static void short_usb_queue_waits_one_deadline(void) {
     for (unsigned starved = 0; starved != 2; ++starved) {
         fixture(0);
@@ -435,9 +464,11 @@ int main(void) {
     low_usb_reserve_game_off(15);
     cancel_low_usb_reserve_game_off();
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
+    game_off_preserves_one_burst();
     usb_feedback_preserves_playback_after_normal_refill();
 #endif
     refill_requires_current_history();
+    refill_pause_preserves_wrapped_tail_and_next_attack();
     short_usb_queue_waits_one_deadline();
     reserve_cancel_across_timer_tick();
     retained_queue_lifetime();

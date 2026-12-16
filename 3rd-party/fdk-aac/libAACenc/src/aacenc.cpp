@@ -92,6 +92,9 @@ www.iis.fraunhofer.de/amm
 amm-info@iis.fraunhofer.de
 ----------------------------------------------------------------------------- */
 
+/* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for
+   Android. AirPods Dongle, 2026-12-15. Limit single-line AAC-ELD gain. */
+
 /**************************** AAC encoder library ******************************
 
    Author(s):   M. Schug / A. Groeschel
@@ -759,6 +762,44 @@ bail:
   return ErrorStatus;
 }
 
+#if defined(FDK_AIRPODS_PROFILE) && defined(FDK_DONGLE_PCM32)
+/* A lone quantized +/-1 can overshoot a faint tone. Its reconstructed power
+   is 2^((globalGain - scf)/2). Correct overshoots of two or more gain
+   steps without changing quantized coefficients or consuming extra bits. */
+static void limitQuietLineGain(const PSY_OUT_CHANNEL *psy, QC_OUT_CHANNEL *qc) {
+  if (qc->sectionData.noiseNrgBits) return;
+  INT band = -1;
+  FIXP_DBL nextPeak = MINVAL_DBL;
+  for (INT i = 0; i < psy->maxSfbPerGroup; ++i) {
+    if (qc->sfbEnergy[i] || psy->isBook[i]) return;
+    if (qc->maxValueInSfb[i]) {
+      if (band >= 0 || qc->maxValueInSfb[i] != 1) return;
+      band = i;
+    } else {
+      nextPeak = fixMax(nextPeak, qc->sfbEnergyLdData[i]);
+    }
+  }
+  if (band < 0) return;
+  const FIXP_DBL energy = qc->sfbEnergyLdData[band];
+  // Require a dominant band, at least twice as energetic as any other.
+  if (energy >= 0 || energy <= FL2FXCONST_DBL(-45.0f / 64) ||
+      nextPeak > energy - FL2FXCONST_DBL(1.0f / 64)) return;
+
+  INT lines = 0;
+  for (INT j = psy->sfbOffsets[band]; j < psy->sfbOffsets[band + 1]; ++j)
+    lines += qc->quantSpec[j] != 0;
+  if (lines != 1) return;
+
+  // Energy is Q31 log2(power)/64. Round twice log2(power) to an integer.
+  const INT gain = (energy + (1 << 23)) >> 24;
+  const INT target = gain + qc->scf[band];
+  if (qc->globalGain <= target + 1) return;
+  const INT encoded = target - qc->scf[qc->sectionData.firstScf] +
+                      100 - 4 * (LOG_NORM_PCM - psy->mdctScale);
+  if ((UINT)encoded <= 255) qc->globalGain = target;
+}
+#endif
+
 /*---------------------------------------------------------------------------
 
     functionname: FDKaacEnc_EncodeFrame
@@ -977,6 +1018,16 @@ AAC_ENCODER_ERROR FDKaacEnc_EncodeFrame(
                                      cm->nChannelsEff)) {
       return AAC_ENC_UNKNOWN;
     }
+
+#if defined(FDK_AIRPODS_PROFILE) && defined(FDK_DONGLE_PCM32)
+    if (hAacEnc->psyKernel->psyConf[0].sparseStereo &&
+        cm->nElements == 1 && cm->elInfo[0].elType == ID_CPE &&
+        psyOut->psyOutElement[0]->toolsInfo.msDigest == MS_NONE) {
+      for (INT ch = 0; ch < 2; ++ch)
+        limitQuietLineGain(psyOut->psyOutElement[0]->psyOutChannel[ch],
+                           qcOut->qcElement[0]->qcOutChannel[ch]);
+    }
+#endif
 
     /* write bitstream */
     ErrorStatus = FDKaacEnc_WriteBitstream(

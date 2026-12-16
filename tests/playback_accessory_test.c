@@ -10,10 +10,13 @@
 #include "../src/tinyusb/media_control.h"
 
 static uint32_t now, session, host, pause_receipt;
+static uint32_t owner_visit, mic_generation;
+uint32_t aacp_audio_ownership_epoch(void) {return owner_visit;}
+uint32_t usb_mic_request_generation(void) {return mic_generation;}
 static bool is_usb_streaming, phone_opened, phone_active, a2dp_is_connected_flag, ready, owned, model_known;
 static bool call_active, call_opened, mic, mic_prepare_open, mic_recovery_pending;
 static bool profile_pending, playback_released, playback_peer_suspended, queue_ok;
-static struct {uint16_t avdtp_cid;bool streaming;} media_tracker;
+static struct {uint16_t avdtp_cid;bool streaming;uint8_t codec_ready_to_send;uint32_t send_wait_start;} media_tracker;
 static struct test_endpoint {uint16_t l2cap_media_cid;} endpoint;
 static struct {struct test_endpoint *local_stream_endpoint;} sc;
 static playback_game_t playback_game;
@@ -143,6 +146,21 @@ static void test_cached_startup_presence(void) {
     }
 }
 static void test_owner_and_manual_fences(void) {
+    for(unsigned change=0;change<2;++change) {
+        fixture();paused();stage(1);
+        assert(dongle_playback_conversation_duck(now));
+        unsigned old=cancellations, epoch=playback_accessory.epoch;
+        // Same channel and input at both polls. A complete capture or owner
+        // change in between must end the old wear pause and speech attenuation.
+        if(change) ++owner_visit;
+        else mic_generation+=2;
+        assert(!dongle_playback_conversation_duck(now));
+        ear(0,0);
+        assert(!plays && cancellations>old && playback_accessory.epoch!=epoch);
+        assert(!playback_accessory_duck());
+        signal();ear(0,1);++pause_receipt;now+=200;ear(0,0);
+        assert(plays==1);
+    }
     for(unsigned reason=0;reason<10;++reason) {
         fixture();paused();unsigned old=cancellations;
         if(reason==0)++session;
@@ -302,6 +320,48 @@ static void test_scan_follows_real_usb_playback(void) {
     assert(!dongle_playback_defer_scan()); // Explicit endpoint close takes effect immediately.
 }
 
+static void test_normal_scan_waits_for_real_sender_pressure(void) {
+    fixture();
+    cur_codec=4;
+    game_eligible=media_tracker.streaming=true;
+    playback_game=(playback_game_t){0};
+    now=UINT32_MAX-10u;
+    media_tracker.send_wait_start=now;
+    media_tracker.codec_ready_to_send=1;
+    now+=29u;
+    signal();
+    assert(!dongle_playback_defer_scan());
+    ++now;
+    media_tracker.codec_ready_to_send=0;
+    assert(!dongle_playback_defer_scan()); // No outstanding grant.
+    media_tracker.codec_ready_to_send=1;
+    owned=false;
+    assert(!dongle_playback_defer_scan());
+    owned=true;
+    assert(dongle_playback_defer_scan());
+    media_tracker.codec_ready_to_send=0;
+    now+=500u;
+    assert(dongle_playback_defer_scan()); // Don't start the scanner mid-track.
+    now+=500u;
+    playback_accessory_signal((const int16_t[]){1,-1},1,false);
+    assert(!dongle_playback_defer_scan()); // Quiet USB dither after pause.
+    signal();
+    assert(!dongle_playback_defer_scan()); // New clean playback keeps discovery.
+
+    // A phone can take audio and give it back between scan polls.
+    media_tracker.codec_ready_to_send=1;
+    assert(dongle_playback_defer_scan());
+    media_tracker.codec_ready_to_send=0;
+    ++owner_visit;
+    signal();
+    assert(!dongle_playback_defer_scan());
+    media_tracker.codec_ready_to_send=1;
+    assert(dongle_playback_defer_scan()); // Fresh pressure can start a new hold.
+    media_tracker.codec_ready_to_send=0;
+    ++owner_visit;
+    assert(!dongle_playback_defer_scan());
+}
+
 static void test_scan_relay_and_route_loss(void) {
     fixture();
     cur_codec=4;
@@ -352,6 +412,7 @@ int main(void) {
     test_program_excludes_dither_and_nonfinite_pcm();
     test_priority_scope();
     test_wear_and_signal();test_cached_startup_presence();test_owner_and_manual_fences();test_conversation_scope();
-    test_scan_follows_real_usb_playback();test_scan_relay_and_route_loss();
+    test_scan_follows_real_usb_playback();test_normal_scan_waits_for_real_sender_pressure();
+    test_scan_relay_and_route_loss();
     puts("driverless accessory bridge: actual event/poll wiring, scope, signal, manual controls and relay duck passed");
 }

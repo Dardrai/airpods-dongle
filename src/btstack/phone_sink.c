@@ -7,6 +7,7 @@
 #include "phone_codec.h"
 #include "phone_worker.h"
 #include "phone_sink.h"
+#include "volume_sync.h"
 #include "phone_call.h"
 #include "btstack_aacp.h"
 #include "btstack_avdtp_source.h"
@@ -20,6 +21,9 @@
 #endif
 
 #define PHONE_START_TIMEOUT_MS 3000u
+// A verified relay Game Mode preparation can spend two report windows before
+// the AirPods complete their ten silent startup frames.
+#define PHONE_GAME_START_TIMEOUT_MS 5000u
 #define PHONE_OPEN_TIMEOUT_MS 3000u
 #define PHONE_LHDC_DECODE_FAILURE_LIMIT 3u
 #define PHONE_CONTROL_TIMEOUT_MS 2000u
@@ -77,7 +81,7 @@ static struct {
     uint32_t next_timestamp, timestamp_discontinuities;
     uint8_t volume, requested_volume;
     uint8_t controls[PHONE_CONTROL_QUEUE], control_head, control_count;
-    uint32_t control_since_ms;
+    uint32_t control_since_ms, volume_since_ms;
     bool takeover_pause_pending, takeover_pause_sent, takeover_pause_done;
     uint16_t takeover_media_cid, takeover_control_cid;
     uint32_t takeover_session, takeover_since_ms;
@@ -123,8 +127,13 @@ static void cancel_takeover_pause(void) {
 }
 
 static void apply_phone_volume_intent(void) {
-    if (!phone.requested_volume_valid || !phone.controls_owned || phone.disconnecting) return;
-    if (!bridge_phone_volume(phone.requested_volume)) return;
+    if (!phone.requested_volume_valid) return;
+    if ((uint32_t)(btstack_run_loop_get_time_ms()-phone.volume_since_ms)>=BT_VOLUME_REQUEST_MS) {
+        phone.requested_volume_valid=false;
+        return;
+    }
+    if (!phone.controls_owned || phone.disconnecting ||
+        !bridge_phone_volume(phone.requested_volume,phone.volume_since_ms)) return;
     phone.requested_volume_valid = false;
     phone.volume_valid = phone.volume_notification_pending = false;
     uint8_t confirmed;
@@ -851,7 +860,8 @@ void phone_sink_poll(void) {
     }
     if (phone.start_pending) {
         uint32_t now = btstack_run_loop_get_time_ms();
-        if ((uint32_t)(now - phone.pending_since_ms) >= PHONE_START_TIMEOUT_MS) {
+        uint32_t budget = bridge_phone_game_preparing() ? PHONE_GAME_START_TIMEOUT_MS : PHONE_START_TIMEOUT_MS;
+        if ((uint32_t)(now - phone.pending_since_ms) >= budget) {
             printf("[PHONE] AirPods priming timed out\n");
             reject_start();
         } else if (!phone_media_session_current()) {
@@ -1097,6 +1107,7 @@ bool phone_sink_handle_target(uint8_t type, uint16_t channel, uint8_t *packet, u
         if (phone.disconnecting) return true;
         // This target event represents an explicit phone SET_ABSOLUTE_VOLUME.
         phone.requested_volume = packet[6];
+        phone.volume_since_ms = btstack_run_loop_get_time_ms();
         phone.requested_volume_valid = true;
         apply_phone_volume_intent();
     }

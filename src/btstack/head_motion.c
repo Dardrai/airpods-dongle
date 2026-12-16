@@ -21,6 +21,11 @@ static uint8_t frame[1024];
 static uint16_t used;
 static uint32_t fragment_ms, generation, active_lease, probe_ms, last_sample_ms, last_bad_clock_ms;
 static uint64_t announcement, last_timestamp;
+static struct {
+    uint64_t candidate;
+    uint32_t since, candidate_ms;
+    enum { RATE_STABLE, RATE_WAITING, RATE_CHECKING, RATE_REBASED } phase;
+} rate_change;
 static uint16_t tx_sequence, role_wait_ms;
 static uint8_t role[4], service, probes, applied_rate;
 static bool receive_enabled, rediscover_after_stop, retried, at_sequence_wrap;
@@ -46,6 +51,7 @@ static void put32(uint8_t *p, uint32_t n) {
 static void new_source(void) {
     ++generation;
     last_timestamp = 0;
+    rate_change.phase = RATE_STABLE;
     at_sequence_wrap = false;
     probes = 0;
     rediscover_after_stop = false;
@@ -282,6 +288,48 @@ static void observe_invalid_time(bytes_t record) {
 
 static head_motion_result_t sample(const uint8_t *p, bool long_report, uint64_t timestamp, uint32_t now) {
     if (!timestamp) return MOTION_TIME;
+    // A slow rate switch may deliver an old packet before the sensor clock
+    // resets. Time the check from the first report, then allow an in-progress
+    // pair to finish even if it straddles the 250 ms boundary.
+    if (rate_change.phase != RATE_STABLE) {
+        uint32_t age = now - rate_change.since;
+        bool finishing = rate_change.candidate && now - rate_change.candidate_ms <= 100u;
+        if (age >= 3000u || (rate_change.phase == RATE_CHECKING && age >= 250u && !finishing))
+            rate_change.phase = RATE_STABLE;
+    }
+    if (rate_change.phase != RATE_STABLE) {
+        if (!le32(p + 20) && !p[24] && !p[25]) {
+            rate_change.candidate = 0;
+            return MOTION_STALE;
+        }
+        uint64_t elapsed = (uint32_t)(now - last_sample_ms);
+        if (rate_change.phase == RATE_WAITING) {
+            rate_change.phase = RATE_CHECKING;
+            rate_change.since = now;
+            // Do not publish a queued pose already a quarter second behind.
+            if (last_timestamp && timestamp > last_timestamp &&
+                timestamp - last_timestamp + 250000000u <= elapsed * 1000000u) return MOTION_STALE;
+        }
+        if (rate_change.phase == RATE_REBASED) {
+            // A late packet on the former clock would block all newer samples.
+            if (timestamp > last_timestamp + (elapsed + 250u) * 1000000u) return MOTION_STALE;
+        } else if (timestamp + 250000000u < last_timestamp) {
+            // Require two nonzero readings advancing at a plausible interval.
+            uint64_t step = timestamp - rate_change.candidate;
+            if (!rate_change.candidate || now - rate_change.candidate_ms > 100u ||
+                step < 1000000u || step > 100000000u) {
+                if (now - rate_change.since >= 250u) rate_change.phase = RATE_STABLE;
+                rate_change.candidate_ms = now;
+                rate_change.candidate = timestamp;
+                return MOTION_STALE;
+            }
+            ++generation;
+            last_timestamp = 0;
+            rate_change.phase = RATE_REBASED;
+            rate_change.since = now;
+            usb_motion_invalidate();
+        } else rate_change.candidate = 0;
+    }
     if (timestamp <= last_timestamp) return MOTION_STALE;
     last_timestamp = timestamp;
     last_sample_ms = now;
@@ -595,6 +643,13 @@ void head_motion_poll(uint32_t now, uint8_t max_rate, bool (*send)(uint8_t *, ui
             if (stream == START_FIFO_SET) {
                 last_sample_ms = now;
                 bad_clock_in_run = false;
+                rate_change.phase = RATE_STABLE;
+            } else {
+                used = 0;
+                usb_motion_invalidate();
+                rate_change.phase = RATE_WAITING;
+                rate_change.candidate = 0;
+                rate_change.since = now;
             }
             stream = RUNNING;
             applied_rate = rate;

@@ -170,6 +170,54 @@ class UarpTests(unittest.TestCase):
             self.assertEqual([(0, struct.pack('>HH', 0, 19))], f.writes(0x18))
             self.assertFalse(f.writes(5) or f.writes(10))
 
+    def test_install_replaces_silent_previous_route_but_keeps_answering_peer(self):
+        old = Fixture()
+        with old.clock():
+            previous = u.UarpSession(old).discover()
+        self.assertEqual(9, previous['A3063'].route)
+        for silent in (True, False):
+            with self.subTest(silent=silent):
+                f = Fixture()
+                f.announced = True
+                f.routes[19], f.protocol[19] = f.routes[9], f.protocol[9]
+                f.state['A3063'] = f.state['A3064'] = TARGET, ZERO
+                send = f.send
+
+                def announce(raw):
+                    send(raw)
+                    if f.tx[-1][:2] == (9, 0):
+                        if silent:
+                            f.queue.pop()  # No reply from the previous route.
+                        for route in (17, 19):
+                            f.queue.append(frame(0, 0x17, struct.pack('>H', route)))
+
+                f.send = announce
+                with f.clock():
+                    result = u.UarpSession(f, family=c.PRO3, previous=previous).install(image(), '9B47')
+                self.assertEqual(19 if silent else 9, result['A3063'].route)
+                self.assertEqual([(0, 17), (0 if silent else 11, 19)],
+                                 [struct.unpack('>HH', body) for _, body in f.writes(0x18)])
+                self.assertFalse(f.writes(5) or f.writes(10))
+
+    def test_live_route_cannot_displace_an_active_firmware_transfer(self):
+        old = Fixture()
+        with old.clock():
+            previous = u.UarpSession(old).discover()
+        f = Fixture()
+        f.announced = True
+        f.state['A3064'] = TARGET, ZERO
+
+        def on_offer(route, handle):
+            for new_route in (17, 19):
+                f.queue.append(frame(0, 0x17, struct.pack('>H', new_route)))
+            f.range_after_offer(route, handle)
+
+        f.on_offer = on_offer
+        with f.clock():
+            u.UarpSession(f, family=c.PRO3, previous=previous).install(image(), '9B47')
+        self.assertEqual([(0, 17), (11, 19)], [struct.unpack('>HH', body) for _, body in f.writes(0x18)])
+        self.assertEqual([9], [route for route, _ in f.writes(10)])
+
     def test_inventory_and_verify_distinguish_active_staged_and_case(self):
         for verify in (True, False):
             f = Fixture()

@@ -96,9 +96,9 @@ typedef struct {
 typedef struct {
     bool requested, changed, failed, restore_failed, active;
     bool waiting_tx, waiting_report, low_latency_confirmed, restore_admitting, initial_normal;
-    bool low_sent, repairing_receiver, zero_restart_used, live_repair_used;
+    bool low_sent, repairing_receiver, zero_restart_used, live_repair_used, receipt_obsolete, report_retired;
     uint8_t phase, handoff, restore_zero_reports;
-    uint16_t target;
+    uint16_t target, receipt_delay;
     uint32_t active_since, sent_since, tx_revision, report_revision, usb_start_revision;
     playback_restore_check_t restore_check;
 } playback_game_t;
@@ -158,6 +158,9 @@ static inline void playback_game_queued(playback_game_t *s, uint16_t target,
     }
     s->restore_admitting=false;
     s->target=target; s->changed=true; s->waiting_tx=true; s->waiting_report=false;
+    s->receipt_delay=0;
+    s->receipt_obsolete=false;
+    s->report_retired=false;
     if (!playback_game_low_target(target)) s->low_latency_confirmed=false;
     s->sent_since=now; s->tx_revision=tx_revision;
     s->phase=playback_game_low_target(target) ? GAME_PENDING : GAME_RESTORING;
@@ -192,7 +195,8 @@ static inline void playback_game_session_lost(playback_game_t *s) {
 }
 static inline bool playback_game_report_current(const playback_game_t *s, uint32_t revision,
                                                 uint32_t arrival) {
-    return s->waiting_report && revision!=s->report_revision && (uint32_t)(arrival-s->sent_since)<2000u;
+    return s->waiting_report && !s->report_retired && revision!=s->report_revision &&
+        (uint32_t)(arrival-s->sent_since)<2000u;
 }
 static inline bool playback_game_plausible_delay(const playback_game_t *s, uint16_t delay) {
     if (!delay || delay==UINT16_MAX) return false;
@@ -213,7 +217,7 @@ static inline void playback_game_observe_restore(playback_game_t *s, uint32_t re
                                                   uint16_t delay, uint32_t arrival) {
     // At most one explicit zero per actual send. It neither confirms the
     // target nor extends the two-second report deadline.
-    if (!s->restore_check.zero_seen && !delay && playback_game_report_current(s,revision,arrival)) {
+    if (!s->receipt_delay && !s->restore_check.zero_seen && !delay && playback_game_report_current(s,revision,arrival)) {
         s->restore_check.zero_seen=true;
         // The callback records evidence. Only the playback loop can check
         // the live sender and consume this one opportunity for a refill.
@@ -229,6 +233,7 @@ static inline void playback_game_observe_restore(playback_game_t *s, uint32_t re
 }
 static inline void playback_game_restore_failed(playback_game_t *s) {
     s->waiting_tx=s->waiting_report=s->restore_admitting=false;
+    s->receipt_delay=0;
     s->failed=s->restore_failed=true;
     s->handoff=GAME_HANDOFF_NONE;
     s->phase=GAME_FAILED;
@@ -248,6 +253,7 @@ static inline uint16_t playback_game_step(playback_game_t *s, bool available,
     s->active=active;
     if (fresh_report) {
         s->waiting_report=false;
+        s->receipt_delay=0;
         s->low_latency_confirmed=playback_game_low_target(s->target);
         if (s->target==150) {
             playback_game_clear_check(s);

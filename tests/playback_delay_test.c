@@ -12,7 +12,7 @@
 #include "../src/btstack/a2dp_codec_configuration.h"
 #include "../src/btstack/a2dp_codec_configuration_internal.h"
 
-static avdtp_stream_endpoint_t endpoint;
+static avdtp_stream_endpoint_t endpoint, sbc_endpoint;
 static struct { avdtp_stream_endpoint_t *local_stream_endpoint; } sc;
 static struct { unsigned avdtp_cid, local_seid, remote_seid; } media_tracker={2,0,0};
 static uint16_t peer_cap_len=14;
@@ -20,6 +20,8 @@ static uint8_t cur_codec=4;
 static bool a2dp_is_connected_flag=true, model_supported=true;
 static playback_options_t playback_options;
 static uint16_t configured_services;
+static uint8_t configured_sbc_mode;
+static unsigned configured_sbc_count;
 static playback_game_t playback_game;
 static uint32_t delay_revision, delay_arrived_ms;
 static uint16_t reported_delay;
@@ -41,20 +43,78 @@ static uint8_t avdtp_subevent_signaling_delay_report_get_local_seid(const uint8_
 static uint16_t avdtp_subevent_signaling_delay_report_get_delay_100us(const uint8_t *p) { return p[6]|(uint16_t)p[7]<<8; }
 avdtp_stream_endpoint_t *a2dp_source_create_stream_endpoint(avdtp_media_type_t type, avdtp_media_codec_type_t codec,
         const uint8_t *cap, uint16_t cap_len, uint8_t *config, uint16_t config_len) {
+    if (codec==AVDTP_CODEC_SBC) {
+        assert(type==AVDTP_AUDIO && cap && config && cap_len==4 && config_len==4);
+        return &sbc_endpoint;
+    }
     assert(type==AVDTP_AUDIO && codec==AVDTP_CODEC_NON_A2DP);
     assert(cap && config && cap_len==14 && config_len==14); return &endpoint;
 }
-void avdtp_source_register_delay_reporting_category(uint8_t seid) { assert(seid==3); }
-uint8_t avdtp_local_seid(const avdtp_stream_endpoint_t *ep) { assert(ep==&endpoint); return 3; }
+void avdtp_source_register_delay_reporting_category(uint8_t seid) { assert(seid==3 || seid==6); }
+uint8_t avdtp_local_seid(const avdtp_stream_endpoint_t *ep) {
+    assert(ep==&endpoint || ep==&sbc_endpoint); return ep==&endpoint ? 3 : 6;
+}
+uint8_t avdtp_subevent_signaling_media_codec_sbc_capability_get_sampling_frequency_bitmap(const uint8_t *p) {return p[0];}
+uint8_t avdtp_subevent_signaling_media_codec_sbc_capability_get_channel_mode_bitmap(const uint8_t *p) {return p[1];}
+uint8_t avdtp_subevent_signaling_media_codec_sbc_capability_get_block_length_bitmap(const uint8_t *p) {(void)p;return 0x80;}
+uint8_t avdtp_subevent_signaling_media_codec_sbc_capability_get_subbands_bitmap(const uint8_t *p) {(void)p;return 0x08;}
+uint8_t avdtp_subevent_signaling_media_codec_sbc_capability_get_allocation_method_bitmap(const uint8_t *p) {(void)p;return 1;}
+uint8_t avdtp_subevent_signaling_media_codec_sbc_capability_get_min_bitpool_value(const uint8_t *p) {return p[2];}
+uint8_t avdtp_subevent_signaling_media_codec_sbc_capability_get_max_bitpool_value(const uint8_t *p) {return p[3];}
+uint8_t avdtp_choose_sbc_block_length(avdtp_stream_endpoint_t *e,uint8_t v) {(void)e;(void)v;return 16;}
+uint8_t avdtp_choose_sbc_subbands(avdtp_stream_endpoint_t *e,uint8_t v) {(void)e;(void)v;return 8;}
+uint8_t avdtp_choose_sbc_allocation_method(avdtp_stream_endpoint_t *e,uint8_t v) {(void)e;(void)v;return 1;}
+uint8_t avdtp_choose_sbc_min_bitpool_value(avdtp_stream_endpoint_t *e,uint8_t v) {(void)e;return v;}
+uint8_t avdtp_choose_sbc_max_bitpool_value(avdtp_stream_endpoint_t *e,uint8_t v) {(void)e;return v;}
+uint8_t avdtp_config_sbc_store(uint8_t *bytes,const avdtp_configuration_sbc_t *c) {
+    if(c->min_bitpool_value>c->max_bitpool_value)return 48;
+    bytes[0]=c->channel_mode;bytes[1]=(uint8_t)c->sampling_frequency;
+    bytes[2]=c->min_bitpool_value;bytes[3]=c->max_bitpool_value;
+    return ERROR_CODE_SUCCESS;
+}
 const uint8_t *avdtp_subevent_signaling_media_codec_other_capability_get_media_codec_information(const uint8_t *event) { return event; }
 uint16_t avdtp_subevent_signaling_media_codec_other_capability_get_media_codec_information_len(const uint8_t *event) { (void)event; return peer_cap_len; }
 uint8_t avdtp_source_set_configuration(uint16_t cid, uint8_t local, uint8_t remote,
         uint16_t services, avdtp_capabilities_t configuration) {
+    if (local==6) {
+        assert(cid==2 && remote==4 && sc.local_stream_endpoint==&sbc_endpoint &&
+               configuration.media_codec.media_codec_information_len==4);
+        configured_sbc_mode=configuration.media_codec.media_codec_information[0];
+        ++configured_sbc_count;
+        return 0;
+    }
     assert(cid==2 && local==3 && remote==4);
     assert(configuration.media_codec.media_codec_information_len==14);
     assert(playback_eld_configuration(configuration.media_codec.media_codec_information,14));
     configured_services=endpoint.remote_configuration_bitmap=services;
     return 0;
+}
+static void sbc_offer_intersection_and_serialization(void) {
+    const uint8_t offers[]={AVDTP_SBC_STEREO,AVDTP_SBC_JOINT_STEREO,
+                            AVDTP_SBC_DUAL_CHANNEL,0x08,0x06};
+    const uint8_t modes[]={AVDTP_CHANNEL_MODE_STEREO,AVDTP_CHANNEL_MODE_JOINT_STEREO,
+                           AVDTP_CHANNEL_MODE_DUAL_CHANNEL,0,AVDTP_CHANNEL_MODE_STEREO};
+    num_remote_seps=1;remote_seps[0].seid=4;
+    remote_seps[0].codec_type=AVDTP_CODEC_SBC;
+    remote_seps[0].have_media_codec_capabilities=true;
+    for(unsigned i=0;i<sizeof(offers);++i) {
+        remote_seps[0].media_codec_event[0]=0x10;
+        remote_seps[0].media_codec_event[1]=offers[i];
+        remote_seps[0].media_codec_event[2]=2;
+        remote_seps[0].media_codec_event[3]=53;
+        configured_sbc_count=0;configured_sbc_mode=0;
+        assert((setup_sbc_configuration()==0)==(modes[i]!=0));
+        assert(configured_sbc_count==(unsigned)(modes[i]!=0));
+        if(modes[i])assert(configured_sbc_mode==modes[i]);
+    }
+    remote_seps[0].media_codec_event[0]=0x08; // No 48 kHz overlap.
+    configured_sbc_count=0;
+    assert(setup_sbc_configuration()<0 && !configured_sbc_count);
+    remote_seps[0].media_codec_event[0]=0x10;
+    remote_seps[0].media_codec_event[1]=AVDTP_SBC_STEREO;
+    remote_seps[0].media_codec_event[2]=54;
+    remote_seps[0].media_codec_event[3]=53; // Serialization rejects the range.
+    assert(setup_sbc_configuration()<0 && !configured_sbc_count);
 }
 bool aacp_model_game_supported(void) { return model_supported; }
 
@@ -153,5 +213,6 @@ int main(void) {
     receive_report(2,3,8); assert(delay_revision==1 && reported_delay==600 && delay_arrived_ms==100);
     incoming_eld_configuration_checks_current_endpoint_and_known_peer();
     incoming_configuration_binds_before_open_and_late_catalog_enables_game();
+    sbc_offer_intersection_and_serialization();
     puts("playback delay: negotiated category required for Game Mode");
 }

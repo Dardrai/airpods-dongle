@@ -443,6 +443,8 @@ static inline bool playback_pcm_read_adjusted(playback_pcm_t *pcm, int16_t *dst,
     return playback_pcm_read_scaled(pcm,dst,frames,(uint32_t)interval*65536u);
 }
 
+// A USB generation change can defer a read under either pacing policy.
+enum { REFILL_WAIT_USB = UINT16_MAX };
 #if AIRPODS_PIXEL_PACKET_PACING
 #include "playback_refill.h"
 #endif

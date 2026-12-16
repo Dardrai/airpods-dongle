@@ -194,10 +194,15 @@ from that exact host during the same session, or after an explicit source read
 returns idle naming that host. A directed reply can precede its matching device
 list. The dongle holds it for up to 800 ms from the request and discards it on a
 newer source, takeover, invalid list or session change. An idle report naming
-the dongle cannot release another host's audio. A source read that confirms
-music on the same already-active phone leaves its next idle notification
-eligible, including inside the read's 800 ms response window. A new active
-source or a call still fences ambiguous late idle replies in that window.
+the dongle cannot release another host's audio.
+
+Music or a call can be announced before the host list arrives. The list
+must identify that same active phone before a subsequent anonymous idle
+can release it. The list alone never ends playback. The first matching music
+snapshot after a notification refresh or source read can also repeat the
+already active phone. Its next idle notification remains eligible within
+the 800 ms response window. Further playback events, a different source
+or a call still block ambiguous idle replies during that window.
 On a standby link the notification subscription is rearmed once, 300 ms after
 control readiness. A live PC Pro 3 returned source and topology 18 and 20 ms
 after a late subscription. The dongle leaves this response window clear before

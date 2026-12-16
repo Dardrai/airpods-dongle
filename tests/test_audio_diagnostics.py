@@ -17,6 +17,8 @@ profile_spec.loader.exec_module(profile)
 
 
 class FakeHid:
+    generation = 42
+
     def __init__(self, payload, busy=False, unsupported=False):
         self.payload = payload
         self.report = bytearray(64)
@@ -31,7 +33,7 @@ class FakeHid:
             return self.report[:]
         output = bytearray(64)
         output[:7] = bytes((2,)) + diagnostics.HEADER
-        struct.pack_into('<I', output, 8, 42)
+        struct.pack_into('<I', output, 8, self.generation)
         return output
 
     def set(self, data):
@@ -64,7 +66,7 @@ class AudioDiagnosticsTests(unittest.TestCase):
         struct.pack_into('<I', perf, 28, 1234)
         struct.pack_into('<4I', perf, 48, 253968, 0xffffffff, 0xffffffff, 0xffffffff)
         with patch.object(diagnostics, 'feature', side_effect=[audio, perf]):
-            data = diagnostics.sample(None, trace=False)['performance']
+            data = diagnostics.sample(FakeHid(b""), trace=False)['performance']
         self.assertEqual((data['encoded_units'], data['heap_capacity']), (1234, 253968))
         for field in ('heap_allocated', 'heap_remaining', 'heap_arena'):
             self.assertIsNone(data[field])
@@ -151,8 +153,9 @@ class AudioDiagnosticsTests(unittest.TestCase):
              patch.object(diagnostics,'Hid') as hid, \
              patch.object(diagnostics,'sample',side_effect=RuntimeError('lost audio')), \
              patch.object(diagnostics,'_transaction') as transact, patch('builtins.open',mock_open()):
+            hid.return_value.get.return_value = FakeHid(b'').get(2)
             with self.assertRaisesRegex(RuntimeError,'lost audio'):diagnostics.main()
-            self.assertEqual([c.args[1] for c in transact.call_args_list],[bytes((14,1)),bytes((14,0))])
+            self.assertEqual([c.args[1:] for c in transact.call_args_list], [(bytes((14, 1)), 42), (bytes((14, 0)), 42)])
             hid.return_value.close.assert_called_once()
     def test_audio_inspect_layout(self):
         data=bytearray(400);data[:4]=bytes((1,3,0,4));data[68:72]=b'ABCD'
@@ -208,6 +211,14 @@ class AudioDiagnosticsTests(unittest.TestCase):
         self.assertEqual((loss['kind'], loss['accepted_audio_deficit_us']), ('usb_zero_restore_restart', 20000))
         self.assertEqual((origin['previous_timestamp'], origin['previous_au']), (19200, 41))
         self.assertEqual((refill['stop'], refill['goal_frames'], refill['gained_frames']), ('reserve', 5328, -48))
+
+    def test_cancelled_grant_is_measured_before_suspend(self):
+        data = bytearray(512)
+        data[:3] = bytes((1, 16, 1))
+        struct.pack_into('<4I', data, 128, 82100, 20, 66, 60)
+        self.assertEqual(diagnostics.decode_trace(data)['events'], [
+            dict(time_us_wrapped=82100, kind='usb_cancelled_grant', a=66, b=60,
+                 grant_wait_ms=66, transport_budget_ms=60)])
 
     def test_trace_layout_and_bounds(self):
         data = bytearray(512)
@@ -308,10 +319,74 @@ class AudioDiagnosticsTests(unittest.TestCase):
              patch.object(profile, 'Hid') as hid, \
              patch.object(profile, 'sample', side_effect=[original, RuntimeError('lost USB'), original]), \
              patch.object(profile, '_transaction') as transact, patch('builtins.open', mock_open()):
+            hid.return_value.get.return_value = FakeHid(b'').get(2)
             with self.assertRaisesRegex(RuntimeError, 'lost USB'):
                 profile.main()
             self.assertEqual([call.args[1] for call in transact.call_args_list], [bytes((4, 0)), bytes((4, 1))])
             hid.return_value.close.assert_called_once()
+
+    def test_sample_rejects_mixed_sessions(self):
+        def replace(device, payload, generation, operation):
+            self.assertEqual((payload, generation), (bytes([9]), 42))
+            device.generation = 43
+            return bytes([1]) + bytes(19)
+
+        with patch.object(diagnostics, '_rpc_locked', side_effect=replace) as tx:
+            with self.assertRaises(diagnostics.SessionChanged):
+                diagnostics.sample(FakeHid(b''))
+            self.assertEqual(1, tx.call_count)
+
+    def test_profile_writes_and_recovery_stay_on_original_connection(self):
+        for command in (4, 12):
+            for fault in ('reconnect', 'commit_timeout', 'unchanged_timeout', 'busy', 'restore_ignored', 'restore_timeout'):
+                with self.subTest(command=command, fault=fault):
+                    f = FakeHid(b'')
+                    f.enabled = True
+                    changes = []
+
+                    def rpc(device, payload, generation, operation):
+                        self.assertEqual(42, generation)
+                        if payload == bytes([9]):
+                            data = bytearray(20)
+                            data[0], data[12] = 1, f.enabled
+                            return data
+                        if payload == bytes([5]):
+                            return bytes([1]) + bytes(63)
+                        if payload == bytes([11]):
+                            data = bytearray(512)
+                            data[:2] = bytes([1, 16])
+                            data[32 + 4 * diagnostics.TRACE_STATS.index('ble_scan_requested')] = f.enabled
+                            return data
+                        self.assertEqual(payload[0], command)
+                        changes.append((generation, payload[1]))
+                        if fault == 'busy':
+                            raise diagnostics.RequestRejected(2)
+                        if fault == 'reconnect':
+                            f.generation += 1
+                        if fault != 'unchanged_timeout' and not (fault == 'restore_ignored' and payload[1]):
+                            f.enabled = bool(payload[1])
+                        if (payload[1] and fault == 'restore_timeout') or (
+                                not payload[1] and fault in ('unchanged_timeout', 'commit_timeout')):
+                            raise TimeoutError('no reply')
+                        return b''
+
+                    args = SimpleNamespace(game='off' if command == 4 else None,
+                                           scan='off' if command == 12 else None, seconds=1)
+                    events = []
+                    error = {'busy': diagnostics.RequestRejected, 'reconnect': diagnostics.SessionChanged,
+                             'restore_ignored': RuntimeError}.get(fault, TimeoutError)
+                    with patch.object(diagnostics, '_rpc_locked', side_effect=rpc), \
+                         patch.object(profile.time, 'monotonic', side_effect=[0, 0, 0, 1, 1]), \
+                         patch.object(profile.time, 'sleep'), patch('sys.stderr') as err:
+                        if fault == 'restore_timeout':
+                            profile.capture(f, args, events.append)
+                        else:
+                            with self.assertRaises(error):
+                                profile.capture(f, args, events.append)
+                    repaired = fault in ('commit_timeout', 'restore_ignored', 'restore_timeout')
+                    self.assertEqual([(42, 0)] + ([(42, 1)] if repaired else []), changes)
+                    self.assertEqual(fault.endswith('timeout'), any(e.get('event') == 'restored' for e in events))
+                    self.assertEqual(fault in ('reconnect', 'restore_ignored'), err.write.called)
 
     def test_phone_counters_and_invalid_layouts(self):
         data = bytearray((1, 3, 0xff, 12)) + bytearray(48)
@@ -333,7 +408,7 @@ class AudioDiagnosticsTests(unittest.TestCase):
     def test_phone_feature_is_read_only(self):
         with patch.object(diagnostics, '_transaction', return_value=b'phone') as transact:
             self.assertEqual(diagnostics.feature(None, 15), b'phone')
-            transact.assert_called_once_with(None, b'\x0f')
+            transact.assert_called_once_with(None, b'\x0f', None)
         with self.assertRaises(ValueError):
             diagnostics.feature(None, 16)
 
@@ -359,10 +434,11 @@ class AudioDiagnosticsTests(unittest.TestCase):
     def test_phone_capture_handles_older_firmware(self):
         audio, perf = bytearray(20), bytearray(64)
         audio[0] = perf[0] = 1
-        def read(_device, command):
+        def read(_device, command, generation):
+            self.assertEqual(generation, 42)
             if command == 15:
                 raise diagnostics.Unsupported('Old firmware')
             return {9: audio, 5: perf}[command]
         with patch.object(diagnostics, 'feature', side_effect=read):
-            result = diagnostics.sample(None, trace=False, phone=True)
+            result = diagnostics.sample(FakeHid(b""), trace=False, phone=True)
         self.assertIs(result['phone_supported'], False)

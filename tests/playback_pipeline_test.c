@@ -31,6 +31,7 @@ static bool phone_decoding,phone_output_ready;
 static unsigned phone_priming_left,phone_priming_encoded;
 static bool precise_input_fixture;
 static bool waveform_fixture,waveform_float,waveform_antiphase,waveform_sub_lsb;
+static unsigned waveform_burst_end;
 static double waveform_hz[2];
 static float waveform_output[48000*10][2];
 static unsigned waveform_frames;
@@ -78,6 +79,8 @@ static void ingress(unsigned frames) {
                 (float)(0.3*sin(phase*waveform_hz[0]));
             samples[2*i+1]=waveform_antiphase?-samples[2*i]:
                 (float)(0.3*sin(phase*waveform_hz[1]));
+            if (waveform_burst_end && (generated > waveform_burst_end || generated <= waveform_burst_end - 30u*48u))
+                samples[2*i] = samples[2*i+1] = 0;
             input[2*i]=playback_pcm_quantize(samples[2*i]);
             input[2*i+1]=playback_pcm_quantize(samples[2*i+1]);
         }
@@ -249,6 +252,7 @@ static void fixture(int ppm) {
     for(unsigned i=0;i<20;++i)ingress(48);
     media_tracker.audio_timer.context=&media_tracker;
     media_tracker.audio_timer.timeout=10;
+    playback_encoder_stamp();
 }
 static void step(void) {
     uint32_t started=now*1000u;
@@ -1106,7 +1110,7 @@ static void usb_normal_burst_stays_bounded(void) {
     }
 }
 static void usb_late_grant_replays_captured_restart(void) {
-    enum { GRANT_RETURNS, GRANT_STALLS, LOW_RECEIVER };
+    enum { GRANT_RETURNS, GRANT_STALLS, AT_FLOOR, BELOW_FLOOR, LOW_RECEIVER };
     for (unsigned scenario=GRANT_RETURNS;scenario<=LOW_RECEIVER;++scenario) {
         fixture(0);
         allow_recovery=true;
@@ -1116,12 +1120,13 @@ static void usb_late_grant_replays_captured_restart(void) {
         while (!send_requested) step();
         assert(media_tracker.codec_ready_to_send==1 && media_tracker.codec_storage_count);
         media_last_sent_us=time_us_32()-79000u;
-        for (unsigned remaining=4773-playback_pcm.used; remaining;) {
+        unsigned retained=scenario==AT_FLOOR ? 3408u+840u : scenario==BELOW_FLOOR ? 3408u+839u : 4773u;
+        for (unsigned remaining=retained-playback_pcm.used; remaining;) {
             unsigned count=remaining<48 ? remaining : 48;
             ingress(count);
             remaining-=count;
         }
-        assert(playback_pcm.used==4773 && !usb_recovery_drops);
+        assert(playback_pcm.used==retained && !usb_recovery_drops);
         media_tracker.samples_ready=3408;
         media_tracker.time_audio_data_sent=now;
         media_last_sent_us=time_us_32()-80000u;
@@ -1133,7 +1138,7 @@ static void usb_late_grant_replays_captured_restart(void) {
         reported_delay=scenario==LOW_RECEIVER ? 200 : 1500;
         playback_audio_work(now);
         reported_delay=1500;
-        if (scenario==LOW_RECEIVER) {
+        if (scenario==LOW_RECEIVER || scenario==BELOW_FLOOR) {
             assert(suspend_recovery_pending && playback_metrics.recoveries==1 && eld_packets==sent);
             continue;
         }
@@ -1150,6 +1155,195 @@ static void usb_late_grant_replays_captured_restart(void) {
         }
     }
 }
+static void usb_normal_replays_overdue_grants(void) {
+    // Two live Off restarts. The first grant had just returned. The second
+    // packet was still waiting with all its following PCM and reserve intact.
+    enum { JUST_SENT, PENDING, AT_FLOOR, ONE_SHORT, AT_TARGET, STUCK, NOT_REPAYING, TOO_LATE, TOO_MUCH, LOW_REPORT,
+           UNKNOWN_REPORT, LOW_RESERVE, GAME, TRANSITION, REFUSED, LOST, NO_OWNER };
+    for (unsigned scenario=JUST_SENT; scenario<=NO_OWNER; ++scenario) {
+        fixture(0);
+        allow_recovery=true;
+        playback_game=(playback_game_t){.target=150};
+        reported_delay=1000;
+#ifdef PLAYBACK_SDK_RTP
+        sdk_check_sequence=true;
+#endif
+        while (eld_packets<110) step();
+        assert(media_tracker.usb_trim_credit==480 && !media_tracker.codec_ready_to_send);
+        bool pending=scenario!=JUST_SENT;
+        if (pending) {
+            blocked_until=now+200;
+            while (!send_requested) step();
+            assert(media_tracker.codec_ready_to_send==1 && media_tracker.codec_storage_count);
+            packet_oldest_us=time_us_32()-46000u;
+            media_tracker.send_wait_start=now-43;
+            // The next credit was observed 13.34 ms later. Grant availability
+            // at 14 ms is a test input, not a reconstruction of radio delivery.
+            if (scenario!=STUCK) blocked_until=now+14;
+        }
+        media_last_sent_us=time_us_32()-(pending ? 46000u : 2000u);
+        media_tracker.samples_ready=scenario==TOO_MUCH ? 4321u : pending ? 4032u : 4080u;
+        media_tracker.time_audio_data_sent=now;
+        media_tracker.audio_timer.timeout=now+10;
+        unsigned retained=scenario==LOW_RESERVE ? 4032u+839u : scenario==AT_FLOOR ? 4032u+840u :
+                          scenario==ONE_SHORT ? 4032u+959u : scenario==AT_TARGET ? 4032u+960u :
+                          scenario==TOO_MUCH ? 5281u :
+                          pending ? 5135u : 5216u;
+        for (unsigned left=retained-playback_pcm.used; left;) {
+            unsigned n=left<48 ? left : 48;
+            ingress(n);
+            left-=n;
+        }
+        assert(playback_pcm.used==retained && !usb_recovery_drops);
+        if (scenario==TOO_LATE) packet_oldest_us=time_us_32()-90000u;
+        if (scenario==LOW_REPORT) reported_delay=899;
+        if (scenario==UNKNOWN_REPORT) reported_delay=UINT16_MAX;
+        if (scenario==GAME) {
+            playback_game=(playback_game_t){.requested=true,.changed=true,.target=60,
+                .phase=GAME_CONFIRMED,.low_sent=true,.low_latency_confirmed=true};
+            receiver_buffer_ms=60;
+        }
+        if (scenario==TRANSITION) playback_game.waiting_report=true;
+        if (scenario==REFUSED) media_tracker.codec_ready_to_send=2;
+        if (scenario==LOST) usb_recovery_drops=1;
+        if (scenario==NO_OWNER) audio_owned=false;
+        unsigned start=now, sent=eld_packets;
+        uint32_t timestamp=media_tracker.rtp_timestamp;
+        encode_cost=4;
+        step();
+        if (scenario>=TOO_LATE) {
+            assert(!media_tracker.streaming && playback_metrics.recoveries==1 && eld_packets==sent);
+            continue;
+        }
+        assert(media_tracker.streaming && !playback_metrics.recoveries && !playback_metrics.pcm_drops);
+        while (media_tracker.streaming && now-start<250) {
+            unsigned packets=eld_packets;
+            step();
+            if (scenario==NOT_REPAYING && packets!=eld_packets)
+                blocked_until=media_last_sent_us/1000u+10;
+        }
+        if (scenario==STUCK || scenario==NOT_REPAYING) {
+            assert(!media_tracker.streaming && playback_metrics.recoveries==1 && now-start<=45);
+            if (scenario==STUCK) assert(eld_packets==sent);
+            else assert(eld_packets>sent && now-start>=40);
+        } else {
+            assert(media_tracker.streaming && !playback_metrics.recoveries && !playback_metrics.pcm_drops);
+            assert(!playback_metrics.pcm_underflows && !playback_trace.stats[TRACE_DEBT_DROP]);
+            assert(eld_packets>=sent+32 && media_tracker.samples_ready<480 && playback_pcm.used<1920);
+            assert(eld_units==eld_packets && media_tracker.rtp_timestamp-timestamp==(eld_packets-sent)*480);
+        }
+    }
+    audio_owned=true;
+    reported_delay=1500;
+}
+
+static void usb_normal_overdue_grant_with_trim(void) {
+    // Recorded Off decision: 5,280 retained, 4,224 due, 19 lost, 480 credit.
+    // Exercise both orders of the USB push and the latest 480-frame timer tick.
+    enum { TICK_FIRST, USB_FIRST, PUSH_TICK_PUSH, PUSH_PUSH_TICK, NO_CREDIT };
+    for (unsigned scenario=TICK_FIRST; scenario<=NO_CREDIT; ++scenario) {
+        fixture(0);
+        allow_recovery=true;
+        playback_game=(playback_game_t){.target=150};
+        reported_delay=1000;
+#ifdef PLAYBACK_SDK_RTP
+        sdk_check_sequence=true;
+#endif
+        while (eld_packets<110) step();
+        blocked_until=now+200;
+        while (!send_requested) step();
+        media_last_sent_us=time_us_32()-24000u;
+        packet_oldest_us=time_us_32()-22000u;
+        media_tracker.send_wait_start=now-18;
+        media_tracker.samples_ready=scenario==TICK_FIRST ? 4224 : 3744;
+        for (unsigned left=5299-playback_pcm.used; left;) {
+            unsigned n=left<48 ? left : 48;
+            ingress(n);
+            left-=n;
+        }
+        unsigned lost=scenario==TICK_FIRST ? 0u : 19u;
+        assert(playback_pcm.used==5299-lost && usb_recovery_drops==lost);
+        if (lost) {
+            // The samples already retired cannot satisfy a lossless PCM oracle.
+            waveform_fixture=true;
+            waveform_frames=0;
+            waveform_hz[0]=440;
+            waveform_hz[1]=997;
+        }
+        // Another 1 ms callback can arrive before the worker spends the trim.
+        // The timer can make the ninth unit due on either side of that push.
+        if (scenario==PUSH_TICK_PUSH || scenario==PUSH_PUSH_TICK) {
+            media_tracker.time_audio_data_sent=now-9;
+            ++now;
+            media_tracker.audio_timer.timeout=now;
+            if (scenario==PUSH_TICK_PUSH) avdtp_audio_timeout_handler(&media_tracker.audio_timer);
+            ingress(48);
+            if (scenario==PUSH_PUSH_TICK) {
+                avdtp_audio_timeout_handler(&media_tracker.audio_timer);
+                lost+=48;
+            }
+            assert(media_tracker.samples_ready==4224);
+            assert(playback_pcm.used==5347-lost && usb_recovery_drops==lost);
+        }
+        if (scenario==NO_CREDIT) media_tracker.usb_trim_credit=18;
+        media_tracker.samples_ready=4224;
+        media_tracker.time_audio_data_sent=now;
+        media_tracker.audio_timer.timeout=now+10;
+        unsigned sent=eld_packets, start=now;
+        blocked_until=now+14;
+        encode_cost=4;
+        step();
+        if (scenario==NO_CREDIT) {
+            assert(!media_tracker.streaming && playback_metrics.recoveries==1);
+            assert(playback_trace.usb_decision.lost==19 && playback_trace.usb_decision.credit==18);
+            continue;
+        }
+        assert(media_tracker.streaming && !usb_recovery_drops && media_tracker.usb_trim_credit==480-lost);
+        while (media_tracker.streaming && now-start<250) step();
+        assert(media_tracker.streaming && !playback_metrics.recoveries && !playback_metrics.pcm_underflows);
+        assert(playback_metrics.pcm_drops==lost && playback_trace.stats[TRACE_ACTIVE_DROP]==lost);
+        assert(!playback_trace.stats[TRACE_DEBT_DROP] && media_tracker.samples_ready<480);
+        assert(eld_packets>=sent+32 && eld_units==eld_packets && media_tracker.rtp_timestamp==emitted);
+    }
+    reported_delay=1500;
+}
+
+static void usb_normal_consecutive_send_gaps(int ppm) {
+    // Let the real timer, PCM producer and sender build the entire backlog.
+    // Model the 52.957 ms submitted gap, then 52.845+13.34 ms to the next credit.
+    // At +250 ppm the ninth tick's USB packet arrives first with 14 extra
+    // frames. On a slow clock a healthy reserve can be slightly below
+    // 960 frames. Both sides of the feedback deadband must keep the PCM.
+    fixture(ppm);
+    check_sequence=true;
+    allow_recovery=true;
+    playback_game=(playback_game_t){.target=150};
+    reported_delay=1000;
+    encode_cost=4;
+#ifdef PLAYBACK_SDK_RTP
+    sdk_check_sequence=true;
+#endif
+    while (eld_packets<110) step();
+    unsigned sent=eld_packets, start=media_last_sent_us/1000u;
+    sink_frames=150*48;
+    blocked_until=start+53;
+    while (media_tracker.streaming && now-start<450) {
+        unsigned packets=eld_packets;
+        step();
+        if (packets==eld_packets) continue;
+        if (packets==sent) {
+            assert(media_last_sent_us/1000u==start+53);
+            blocked_until=start+119;
+        } else if (packets==sent+1) assert(media_last_sent_us/1000u==start+119);
+    }
+    assert(playback_metrics.pcm_peak>5280 && playback_metrics.pcm_peak<=6240);
+    assert(media_tracker.streaming && !playback_metrics.recoveries && !playback_metrics.pcm_drops);
+    assert(!playback_metrics.pcm_underflows && !playback_trace.stats[TRACE_DEBT_DROP] && !sink_underruns);
+    assert(eld_packets>=sent+44 && eld_units==eld_packets && media_tracker.rtp_timestamp==emitted);
+    assert(media_tracker.samples_ready<480 && playback_pcm.used<1920);
+    reported_delay=1500;
+}
+
 static void usb_trim_preserves_progressing_eld(void) {
     enum { ONE_FRAME, ONE_MS, RETAINED_DEBT, OPTIONAL_NORMAL, TOO_LARGE, DEBT,
            OLD_SEND, FAILED_SEND, EXHAUSTED, ADJUSTING, HANDOFF_REFILL };
@@ -1409,6 +1603,7 @@ static void phone_overflow_reconciles_source_time(void) {
     assert(playback_trace.stats[TRACE_DEBT_DROP]==320 && playback_trace.stats[TRACE_ACTIVE_DROP]==320);
     playback_audio_work(now); // A physical loss retires its matching deadline exactly once.
     assert(playback_metrics.pcm_drops==320 && media_tracker.samples_ready==3180);
+    playback_encoder_stamp();
     audio_pcm_read(480);
     for(unsigned i=0;i<480;++i) {
         assert(encoder_sample_s16(2*i)==signal(320+i));
@@ -1485,6 +1680,7 @@ static void phone_reprime_then_fresh_pcm(void) {
     fixture(0);
     is_usb_streaming=false;phone_active=phone_opened=true;phone_buffer_started=false;
     assert(playback_pcm_reset(&playback_pcm,8192,true));generated=encoded=0;
+    playback_encoder_stamp();
     for(unsigned unit=0;unit<10;++unit) {
         audio_pcm_read(480);
         for(unsigned i=0;i<960;++i)assert(encoder_sample_s16(i)==0);
@@ -1562,6 +1758,40 @@ static void waveform_start(double left,double right,bool antiphase,bool floating
     for(unsigned i=0;i<20;++i)ingress(48);
     while(now<600)step();
 }
+
+#if AIRPODS_PIXEL_PACKET_PACING && AIRPODS_USB_EXPLICIT_FEEDBACK
+static void game_off_preserves_one_burst(void) {
+    // At the first splice the burst has either ended or has a 64-frame tail.
+    // Both used to repeat the whole 30 ms sound after a short silent gap.
+    const unsigned offsets[] = {156, 161};
+    for (unsigned n = 0; n < sizeof(offsets)/sizeof(offsets[0]); ++n) {
+        waveform_burst_end = (620u + offsets[n]) * 48u;
+        waveform_start(401, 997, false, true);
+        sink_started = true;
+        sink_frames = 70 * 48;
+        playback_game.target = 150;
+        playback_adjust_request(&playback_adjust, 700, 150);
+        unsigned start = now;
+        while (now - start < 1200) step();
+        assert(!playback_adjust_busy(&playback_adjust) && !playback_game.failed);
+        assert(transition_jobs && sink_frames >= 140 * 48 && sink_frames <= 160 * 48);
+        assert(eld_packets == eld_units && media_tracker.rtp_timestamp == eld_packets * 480);
+        assert(!playback_metrics.pcm_underflows && !playback_metrics.pcm_drops &&
+               !playback_metrics.recoveries && !sink_underruns && !rtp_skipped_numbers);
+        for (unsigned i = 0; i < waveform_frames; ++i) {
+            unsigned sample = i - PLAYBACK_FILTER_DELAY;
+            bool burst = sample >= waveform_burst_end - 30u*48u && sample < waveform_burst_end;
+            for (unsigned ch = 0; ch < 2; ++ch) {
+                double phase = (double)sample*6.2831853071795864769/48000.0;
+                double expected = burst ? 0.3*sin(phase*waveform_hz[ch]) : 0;
+                assert(fabs(waveform_output[i][ch] - expected) < 1e-6);
+            }
+        }
+        waveform_burst_end = 0;
+        waveform_fixture = false;
+    }
+}
+#endif
 
 // In either direction the receiver hears continuous PCM at a temporarily changed pitch.
 static void waveform_check_pitch_level(unsigned first,unsigned end,double gain,double rate) {
@@ -1978,6 +2208,12 @@ static void losing_restore_returns_to_normal_before_receiver_underrun(bool initi
 #endif
 
 int main(void) {
+    usb_normal_replays_overdue_grants();
+    usb_normal_overdue_grant_with_trim();
+    usb_normal_consecutive_send_gaps(0);
+    usb_normal_consecutive_send_gaps(250);
+    usb_normal_consecutive_send_gaps(-50);
+    usb_normal_consecutive_send_gaps(-500);
     deferred_timer_retains_rtp_sequence();
     compare_eld_waits();
 #ifdef PLAYBACK_SDK_RTP

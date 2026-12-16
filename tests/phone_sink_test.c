@@ -135,11 +135,14 @@ bool bridge_phone_open(void) {opens++;return open_allowed;}
 void bridge_phone_start_requested(void) {++start_requests;}
 bool bridge_phone_ready(void) {return output_ready;}
 bool bridge_phone_recovering(void) {return output_recovering;}
+static bool game_preparing;
+bool bridge_phone_game_preparing(void) {return game_preparing;}
 bool bridge_phone_start(void) {claims++;return claim_allowed;}
 void bridge_phone_stop(void) {stops++;}
 void bridge_phone_pcm_push(const int16_t*pcm,uint16_t frames) {assert(pcm);pcm_frames+=frames;}
 void bridge_phone_drop_pcm(void) {pcm_frames=0;pcm_drops++;}
-bool bridge_phone_volume(uint8_t volume) {
+bool bridge_phone_volume(uint8_t volume,uint32_t requested_at) {
+    assert((uint32_t)(now-requested_at)<BT_VOLUME_REQUEST_MS);
     ++bridge_volume_attempts;
     if (!volume_request_ok) return false;
     if (confirmed_volume_known && confirmed_volume==volume) return true;
@@ -975,6 +978,25 @@ static void test_timeouts_and_stale_events(void) {
     stream_event(A2DP_SUBEVENT_START_STREAM_REQUESTED,phone.seid);phone_sink_poll();
     now=PHONE_START_TIMEOUT_MS;phone_sink_poll();assert(disconnected==1 && !phone_sink_active());
 }
+static void test_game_preparation_start_budget(void) {
+    fixture(true);signaling(0x40,phone_address);configure(false);opened();
+    game_preparing=true;
+    stream_event(A2DP_SUBEVENT_START_STREAM_REQUESTED,phone.seid);
+    now=PHONE_START_TIMEOUT_MS;
+    phone_sink_poll();
+    assert(phone.start_pending && !rejected && !accepted);
+    now=3020;output_ready=true;
+    phone_sink_poll();
+    assert(accepted==1 && !rejected && !phone.start_pending);
+
+    fixture(true);signaling(0x40,phone_address);configure(false);opened();
+    game_preparing=true;
+    stream_event(A2DP_SUBEVENT_START_STREAM_REQUESTED,phone.seid);
+    now=PHONE_GAME_START_TIMEOUT_MS;
+    phone_sink_poll();
+    assert(rejected==1 && !phone.start_pending);
+    game_preparing=false;
+}
 static void test_avrcp_ownership_controls_and_volume(void) {
     fixture(true);playing(false);
     uint8_t p[14]={HCI_EVENT_AVRCP_META,12,AVRCP_SUBEVENT_CONNECTION_ESTABLISHED,0,0x50,0};
@@ -1121,6 +1143,17 @@ static void test_unknown_phone_volume_is_not_intent(void) {
     assert(phone.volume_valid && phone.volume==0 && target_support_attempts==1);
 }
 static void test_explicit_phone_volume_survives_readback_until_start(void) {
+    for(unsigned scenario=0;scenario<4;++scenario) {
+        fixture(true);phone_avrcp_connected(0x50);now=UINT32_MAX-50;
+        assert(phone_volume_set(0x50,127));
+        now+=scenario==0?BT_VOLUME_REQUEST_MS-1:scenario==1?BT_VOLUME_REQUEST_MS:60000u;
+        confirm_volume(23);
+        if(scenario==3)assert(phone_volume_set(0x50,15));
+        playing(false);
+        assert(!phone.requested_volume_valid);
+        if(scenario==0 || scenario==3)assert(bridge_volume_requests==1 && last_bridge_volume==(scenario==0?127:15));
+        else assert(!bridge_volume_attempts && phone.volume_valid && phone.volume==23);
+    }
     fixture(true);confirmed_volume_known=false;phone_avrcp_connected(0x50);
     assert(phone_volume_set(0x50,41) && phone.requested_volume_valid);
     assert(!phone.volume_valid && bridge_volume_attempts==0);
@@ -1584,7 +1617,7 @@ int main(void) {
     test_phone_volume_disconnect_and_stale_cid();
     test_roles_and_start_priming();test_configuration_and_security();test_aptx_raw_and_fallback();
     test_codec_selection();test_raw_boundaries_and_yield();test_worker_wait_and_release();
-    test_rtp_bounds_sequence_and_faults();test_timeouts_and_stale_events();test_avrcp_ownership_controls_and_volume();
+    test_rtp_bounds_sequence_and_faults();test_timeouts_and_stale_events();test_game_preparation_start_budget();test_avrcp_ownership_controls_and_volume();
     test_lhdc_availability_and_configuration();test_lhdc_preference_and_classic_fallbacks();
     test_lhdc_media_bounds_sequence_and_cancellation();
     test_open_failure_fallbacks();test_open_deadline_and_cancellation();test_lhdc_runtime_failure_recovery();

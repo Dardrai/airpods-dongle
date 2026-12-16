@@ -289,7 +289,7 @@ TRACE_EVENTS = {1: 'drop', 2: 'zero_fill', 3: 'timer_late', 4: 'send_wait',
                 8: 'format', 9: 'game', 10: 'airpods_credit_gap', 11: 'usb_eld_gap',
                 12: 'usb_rtp_skip', 13: 'usb_duplex_catchup', 14: 'usb_phase_deficit',
                 15: 'usb_zero_restore_restart', 16: 'usb_refill', 17: 'usb_rtp_restart',
-                18: 'buffer_write', 19: 'delay_report'}
+                18: 'buffer_write', 19: 'delay_report', 20: 'usb_cancelled_grant'}
 
 
 def decode_trace(data):
@@ -344,6 +344,8 @@ def decode_trace(data):
             event.update(target_ms=a, previous_report_revision=b)
         elif kind == 19:
             event.update(pending_target_ms=a or None, delay_tenths_ms=b)
+        elif kind == 20:
+            event.update(grant_wait_ms=a, transport_budget_ms=b)
         result['events'].append(event)
     return result
 
@@ -372,12 +374,16 @@ def decode_late_packet(data):
                 longest_work_start_us=work_start if data[64] else None, longest_work_us=work_us)
 
 
-def _transaction(device, payload):
+def connection_generation(device):
+    return struct.unpack_from('<I', device.get(2), 8)[0]
+
+
+def _transaction(device, payload, generation=None):
     read = (len(payload) == 1 and payload[0] in (5, 9, 11, 13, 15, 19)) or payload in (b'\x0b\x01', b'\x0b\x02')
     profile = len(payload) == 2 and payload[0] in (4, 12, 14, 18) and payload[1] in (0, 1)
     if not (read or profile):
         raise ValueError('Only diagnostic reads and explicit audio profiling controls are allowed')
-    response = typed_request(device, payload)
+    response = typed_request(device, payload, generation)
     if read and not response:
         raise RuntimeError('Invalid diagnostic length')
     return response
@@ -394,7 +400,7 @@ def rpc_request(device, payload, generation=None, operation=7):
     """One settings RPC, including fragmented ATT/AACP; commit exactly once."""
     if operation not in (1, 2, 3, 7) or not 1 <= len(payload) <= 512:
         raise ValueError('Invalid settings RPC operation or payload length')
-    current = struct.unpack_from('<I', device.get(2), 8)[0]
+    current = connection_generation(device)
     if generation is not None and generation != current:
         raise SessionChanged('Pico session changed; reconnect before issuing another command')
     with getattr(device, 'transaction', nullcontext)():
@@ -407,7 +413,7 @@ def _rpc_locked(device, payload, generation, operation):
     first_page = None
     page_changed = False
     while True:
-        if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
+        if connection_generation(device) != generation:
             raise SessionChanged('Pico session changed before request')
         initial = device.get(3)
         if struct.unpack_from('<I', initial, 8)[0] != generation:
@@ -430,7 +436,7 @@ def _rpc_locked(device, payload, generation, operation):
     sequence = (struct.unpack_from('<I', initial, 12)[0] + 1) & 0xffffffff or 1
 
     def send(op, total=0, offset=0, payload=b''):
-        if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
+        if connection_generation(device) != generation:
             raise SessionChanged('Pico session changed during request')
         data = bytearray(64)
         data[:7] = bytes((3,)) + HEADER
@@ -442,7 +448,7 @@ def _rpc_locked(device, payload, generation, operation):
     def wait(phase, offset):
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
-            if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
+            if connection_generation(device) != generation:
                 raise SessionChanged('Pico session changed during request')
             data = device.get(3)
             if data[7] == operation and struct.unpack_from('<II', data, 8) == (generation, sequence):
@@ -478,15 +484,15 @@ def _rpc_locked(device, payload, generation, operation):
             break
         send(4, offset=len(output))
         page = wait(3, len(output))
-    if struct.unpack_from('<I', device.get(2), 8)[0] != generation:
+    if connection_generation(device) != generation:
         raise SessionChanged('Pico session changed during read')
     return output
 
 
-def feature(device, command):
+def feature(device, command, generation=None):
     if command not in (5, 9, 11, 13, 15, 19):
         raise ValueError('Collector permits audio/performance/trace reads only')
-    return _transaction(device, bytes((command,)))
+    return _transaction(device, bytes((command,)), generation)
 
 
 def decode_inspect(data):
@@ -557,10 +563,12 @@ def decode_radio(data):
         completed_packets=struct.unpack_from('<I', data, 56)[0], adaptive=adaptive)
 
 
-def sample(device, trace=True, inspect=False, phone=False, radio=False):
+def sample(device, trace=True, inspect=False, phone=False, radio=False, generation=None):
+    if generation is None:
+        generation = connection_generation(device)
     if radio:
-        return dict(time=time.time(), radio=decode_radio(feature(device, 19)))
-    audio, perf = feature(device, 9), feature(device, 5)
+        return dict(time=time.time(), radio=decode_radio(feature(device, 19, generation)))
+    audio, perf = feature(device, 9, generation), feature(device, 5, generation)
     if len(audio) != 20 or len(perf) != 64 or audio[0] != 1 or perf[0] != 1:
         raise RuntimeError('Unsupported audio/performance layout')
     names = ('uptime_ms', 'pcm_used', 'pcm_capacity', 'pcm_peak', 'underflows', 'drops',
@@ -574,14 +582,14 @@ def sample(device, trace=True, inspect=False, phone=False, radio=False):
             result['performance'][name] = None
     if trace:
         try:
-            result['trace'] = decode_trace(feature(device, 11))
+            result['trace'] = decode_trace(feature(device, 11, generation))
         except Unsupported:
             result['trace_supported'] = False
     if inspect:
-        result['inspect']=decode_inspect(feature(device,13))
+        result['inspect']=decode_inspect(feature(device, 13, generation))
     if phone:
         try:
-            result['phone']=decode_phone(feature(device,15))
+            result['phone']=decode_phone(feature(device, 15, generation))
         except Unsupported:
             result['phone_supported']=False
     return result
@@ -611,24 +619,25 @@ def main():
     device = Hid(args.serial)
     inspecting=False
     try:
+        generation = connection_generation(device)
         if args.late_packet:
             selector = 2 if args.late_packet == 'arm' else 1
-            print(json.dumps(decode_late_packet(_transaction(device, bytes((11, selector))))), file=output)
+            print(json.dumps(decode_late_packet(_transaction(device, bytes((11, selector)), generation))), file=output)
             return
         if args.inspect:
-            _transaction(device,bytes((14,1)));inspecting=True
+            _transaction(device, bytes((14, 1)), generation);inspecting=True
         renewed=time.monotonic()
         end = time.monotonic() + args.seconds
         while time.monotonic() < end:
             started = time.monotonic()
             if inspecting and started-renewed>=10:
-                _transaction(device,bytes((14,1)));renewed=started
-            print(json.dumps(sample(device, not args.legacy, args.inspect, args.phone, args.radio)), file=output, flush=True)
+                _transaction(device, bytes((14, 1)), generation);renewed=started
+            print(json.dumps(sample(device, not args.legacy, args.inspect, args.phone, args.radio, generation)), file=output, flush=True)
             time.sleep(max(0, (2 if args.radio else 1) - (time.monotonic() - started)))
     finally:
         if inspecting:
             try:
-                _transaction(device,bytes((14,0)))
+                _transaction(device, bytes((14, 0)), generation)
             except Exception as error:
                 print('Inspection stop failed; firmware expires it after 120 seconds: '+str(error),file=sys.stderr)
         device.close()

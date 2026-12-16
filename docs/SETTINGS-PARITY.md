@@ -17,7 +17,7 @@ Both features work without a companion app or custom driver. They respect
 the current audio owner and stop during known dongle calls or microphone
 use. Neither changes host or AirPods volume.
 
-In 0.1.79, Conversation Awareness adjusts PCM amplitude for both USB and
+Conversation Awareness adjusts PCM amplitude for both USB and
 relay music. Only a complete `04 00 04 00 4B 00 02 00 01 stage` report
 from the current connection can change the speech stage.
 
@@ -36,6 +36,11 @@ Automatic Ear Detection sends USB Consumer Pause and Play on wear changes.
 Support depends on the player. Generic USB cannot track every manual media
 action or identify a call using the host's own mic. Initial wear state can come
 from the current connection's cache without sending a media action.
+An ownership change or USB microphone session cancels the previous wear
+pause, queued automatic commands and speech attenuation, even if playback
+returns to the same USB device between checks. A stem press still waiting
+for USB delivery expires on handoff. A press already sent still gets its
+key release.
 [Earlier Windows checks](releases/0.1.66.md) covered ear pause/resume and the
 original single-level attenuation. The new stages have software regression
 coverage. Windows and Linux listening checks are still pending.

@@ -55,10 +55,20 @@ static INT_PCM reference_sample(uint64_t sample, unsigned channel) {
 
 // One quiet pulse and a much louder partner. Include both channel orders,
 // overlapping bands and broadband controls, with quiet gaps between cases.
-struct StereoMix { unsigned quiet_hz, loud_hz; double quiet_db; };
+struct StereoMix { unsigned quiet_hz, loud_hz; double quiet_db, loud_peak; };
 static constexpr StereoMix mixes[] = {
-    {1000, 1370, -90}, {6000, 1370, -100}, {8000, 1370, -110},
-    {6000, 6000, -100}, {6000, 0, -90}, {0, 1370, -90}
+    {1000, 1370, -90, .25}, {6000, 1370, -100, .25}, {8000, 1370, -110, .25},
+    {6000, 6000, -100, .25}, {6000, 0, -90, .25}, {0, 1370, -90, .25},
+    // At 0.9 peak, broadband noise previously erased the weakest 1 and 4 kHz tones.
+    {1000, 0, -90, .9}, {1000, 0, -95, .9}, {1000, 0, -100, .9},
+    {4000, 0, -110, .9}, {8000, 0, -100, .9},
+    // Keep the difficult 7.5 kHz pulse alongside neighbors that disappear
+    // entirely if the broadband adjustment stops one scale-factor band early.
+    {7250, 0, -110, .9}, {7450, 0, -110, .9}, {7500, 0, -110, .9}, {7650, 0, -110, .9},
+    // At 48 kHz the next band includes both sides of 8 kHz. The old
+    // upper-edge test erased the 7.85 and 8.05 kHz pulses in both ears.
+    {7850, 0, -110, .9}, {7875, 0, -110, .9}, {7900, 0, -110, .9},
+    {8000, 0, -110, .9}, {8050, 0, -110, .9}
 };
 static constexpr unsigned block_frames = 48;
 static constexpr unsigned pulse_frames = 40, pulse_samples = pulse_frames * 480;
@@ -77,7 +87,7 @@ static INT_PCM stereo_sample(unsigned sample, unsigned channel) {
     random ^= random << 13; random ^= random >> 17; random ^= random << 5;
     double wave = hz ? std::sin((2 * 3.14159265358979323846 * hz / 48000) * position)
                      : static_cast<int32_t>(random * 2654435761u) / 2147483648.;
-    double peak = quiet ? std::pow(10., mix.quiet_db / 20) : .25;
+    double peak = quiet ? std::pow(10., mix.quiet_db / 20) : mix.loud_peak;
     return static_cast<INT_PCM>(std::llround(2147483648. * peak * wave * height / ramp));
 }
 
@@ -469,15 +479,29 @@ static void check_stereo(const INT_PCM *pcm, unsigned delay) {
         }
         double snr = 10 * std::log10(power[0] / error[0]);
         double partner = 10 * std::log10(power[1] / error[1]);
-        std::printf("STEREO quiet=%u/%g channel=%u loud=%u snr=%.3f partner=%.3f gain=%.4f gap=%.5f\n",
-                    mix.quiet_hz, mix.quiet_db, ear, mix.loud_hz, snr, partner,
+        std::printf("STEREO quiet=%u/%g channel=%u loud=%u peak=%g snr=%.3f partner=%.3f gain=%.4f gap=%.5f\n",
+                    mix.quiet_hz, mix.quiet_db, ear, mix.loud_hz, mix.loud_peak, snr, partner,
                     projection / power[0], gap / power[0]);
         // A noise partner spreads its budget across the whole spectrum.
         // Quiet noise itself need not be reconstructed like a pure tone.
         require(partner > (mix.loud_hz ? 38. : 3.), "stereo partner lost precision");
         if (mix.quiet_hz) {
             double minimum = !mix.loud_hz ? 22. : mix.quiet_db == -110 ? 19. : 26.;
-            require(snr > minimum && std::abs(projection / power[0] - 1.) < .06,
+            double tolerance = .06;
+            if (mix.loud_peak == .9) {
+                minimum = mix.quiet_hz == 1000 ? 17. : 7.;
+                tolerance = mix.quiet_hz == 1000 ? .12 : .3;
+                if (mix.quiet_db == -110 && mix.quiet_hz >= 7200) {
+                    // Bound overshoot when only one quantized line survives.
+                    minimum = 5.;
+                    tolerance = mix.quiet_hz == 7500 ? .1 : .3;
+                    if (mix.quiet_hz == 7850 || mix.quiet_hz == 8050) {
+                        minimum = 8.;
+                        tolerance = .15;
+                    }
+                }
+            }
+            require(snr > minimum && std::abs(projection / power[0] - 1.) < tolerance,
                     "quiet stereo tone distorted");
             require(gap < power[0] * .02, "excessive residual in quiet gap");
         }

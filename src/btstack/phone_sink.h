@@ -46,11 +46,12 @@ bool bridge_phone_open(void);
 void bridge_phone_start_requested(void);
 bool bridge_phone_ready(void);
 bool bridge_phone_recovering(void);
+bool bridge_phone_game_preparing(void);
 bool bridge_phone_start(void);
 void bridge_phone_stop(void);
 void bridge_phone_pcm_push(const int16_t *stereo, uint16_t frames);
 void bridge_phone_drop_pcm(void);
-bool bridge_phone_volume(uint8_t absolute_volume);
+bool bridge_phone_volume(uint8_t absolute_volume, uint32_t requested_at);
 bool bridge_phone_get_volume(uint8_t *absolute_volume);
 void bt_volume_cancel_phone(void);
 

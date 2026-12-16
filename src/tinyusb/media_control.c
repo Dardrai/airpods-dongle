@@ -20,6 +20,7 @@
 typedef struct {
     uint32_t generation;
     uint32_t intent_epoch, deadline;
+    uint32_t ownership, mic_generation;
     uint16_t usage;
     bool automatic;
 } media_event_t;
@@ -28,10 +29,8 @@ static media_event_t queue[MEDIA_QUEUE_LENGTH];
 static _Atomic uint32_t written;
 static _Atomic uint32_t read;
 static _Atomic uint32_t host_state;
-static _Atomic uint32_t volume_epoch;
 static _Atomic uint32_t pause_epoch;
 static _Atomic uint32_t automatic_epoch;
-static _Atomic uint32_t volume_sent;
 static _Atomic uint32_t pause_sent;
 static _Atomic uint32_t play_sent;
 static bool release_pending;
@@ -40,9 +39,7 @@ static uint16_t last_usage;
 // RP2350 queues completions before reset/setup; tud_task drains them before
 // usb_media_task can submit a report in the next configuration.
 static bool receipt_pending;
-static uint16_t receipt_usage;
-static bool receipt_automatic;
-static uint32_t receipt_generation, receipt_epoch;
+static media_event_t receipt;
 
 bool usb_media_enqueue(enum usb_media_command command) {
     uint16_t usage;
@@ -55,8 +52,6 @@ bool usb_media_enqueue(enum usb_media_command command) {
         case USB_MEDIA_NEXT: usage = 0x00b5; break;
         case USB_MEDIA_PREVIOUS: usage = 0x00b6; break;
         case USB_MEDIA_STOP: usage = 0x00b7; break;
-        case USB_MEDIA_VOLUME_UP: usage = 0x00e9; break;
-        case USB_MEDIA_VOLUME_DOWN: usage = 0x00ea; break;
         default: return false;
     }
     uint32_t state = atomic_load_explicit(&host_state, memory_order_acquire);
@@ -67,7 +62,8 @@ bool usb_media_enqueue(enum usb_media_command command) {
     bool automatic=command==USB_MEDIA_AUTO_PAUSE || command==USB_MEDIA_AUTO_PLAY;
     queue[w % MEDIA_QUEUE_LENGTH] = (media_event_t){
         .generation=state, .usage=usage, .automatic=automatic,
-        .intent_epoch=atomic_load_explicit(automatic ? &automatic_epoch : command==USB_MEDIA_PAUSE_ONLY ? &pause_epoch : &volume_epoch,
+        .ownership=aacp_audio_ownership_epoch(), .mic_generation=usb_mic_request_generation(),
+        .intent_epoch=atomic_load_explicit(automatic ? &automatic_epoch : &pause_epoch,
                                          memory_order_acquire),
         .deadline=time_us_32()+5000000u};
     atomic_store_explicit(&written, w + 1u, memory_order_release);
@@ -78,20 +74,12 @@ uint32_t usb_media_generation(void) {
     return atomic_load_explicit(&host_state, memory_order_acquire);
 }
 
-uint32_t usb_media_volume_sent(void) {
-    return atomic_load_explicit(&volume_sent, memory_order_acquire);
-}
-
 uint32_t usb_media_pause_sent(void) {
     return atomic_load_explicit(&pause_sent, memory_order_acquire);
 }
 
 uint32_t usb_media_play_sent(void) {
     return atomic_load_explicit(&play_sent, memory_order_acquire);
-}
-
-void usb_media_cancel_volume(void) {
-    atomic_fetch_add_explicit(&volume_epoch, 1u, memory_order_acq_rel);
 }
 
 void usb_media_cancel_pause(void) {
@@ -111,7 +99,6 @@ void usb_media_set_available(bool available) {
     uint32_t old = atomic_load_explicit(&host_state, memory_order_relaxed);
     uint32_t next = ((old + 2u) & ~1u) | (uint32_t)available;
     atomic_store_explicit(&host_state, next, memory_order_release);
-    usb_media_cancel_volume();
     receipt_pending = false;
     atomic_store_explicit(&read, atomic_load_explicit(&written, memory_order_acquire),
                           memory_order_release);
@@ -120,13 +107,11 @@ void usb_media_set_available(bool available) {
     release_pending = true;
 }
 
-static bool send_usage(uint16_t usage, uint32_t generation, uint32_t epoch, bool automatic) {
+static bool send_usage(const media_event_t *event) {
+    uint16_t usage = event->usage;
     const uint8_t report[] = {(uint8_t)usage, (uint8_t)(usage >> 8)};
-    receipt_pending = usage == 0x00e9 || usage == 0x00ea || automatic;
-    receipt_usage = usage;
-    receipt_automatic = automatic;
-    receipt_generation = generation;
-    receipt_epoch = epoch;
+    receipt_pending = event->automatic;
+    if (receipt_pending) receipt = *event;
     if (!tud_hid_report(1, report, sizeof(report))) {
         receipt_pending = false;
         return false;
@@ -144,12 +129,14 @@ void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_
     }
 #endif
     if (instance != 0 || report == NULL || length != 3 || report[0] != 1 ||
-        !receipt_pending || (uint16_t)(report[1] | (uint16_t)report[2] << 8) != receipt_usage) return;
+        !receipt_pending || (uint16_t)(report[1] | (uint16_t)report[2] << 8) != receipt.usage) return;
     receipt_pending = false;
-    if (receipt_generation == usb_media_generation() &&
-        receipt_epoch == atomic_load_explicit(receipt_automatic ? &automatic_epoch : &volume_epoch,
-                                               memory_order_acquire))
-        atomic_fetch_add_explicit(receipt_usage == 0x00b0 ? &play_sent : receipt_usage == 0x00b1 ? &pause_sent : &volume_sent,
+    if (receipt.ownership != aacp_audio_ownership_epoch() ||
+        receipt.mic_generation != usb_mic_request_generation()) return;
+    if (receipt.generation == usb_media_generation() &&
+        receipt.intent_epoch == atomic_load_explicit(&automatic_epoch,
+                                                      memory_order_acquire))
+        atomic_fetch_add_explicit(receipt.usage == 0x00b0 ? &play_sent : &pause_sent,
                                   1u, memory_order_release);
 }
 
@@ -167,7 +154,7 @@ void usb_media_task(void) {
     uint32_t state = atomic_load_explicit(&host_state, memory_order_acquire);
     if (!(state & 1u)) return;
     if (release_pending) {
-        if (tud_hid_ready() && send_usage(0, state, 0, false)) release_pending = false;
+        if (tud_hid_ready() && send_usage(&(media_event_t){0})) release_pending = false;
         return;
     }
     // Stale events can be published by a Bluetooth callback interrupted by reset.
@@ -176,19 +163,22 @@ void usb_media_task(void) {
         uint32_t w = atomic_load_explicit(&written, memory_order_acquire);
         if (r == w) break;
         media_event_t event = queue[r % MEDIA_QUEUE_LENGTH];
-        bool volume = event.usage==0x00e9 || event.usage==0x00ea;
         bool takeover_pause = event.usage==0x00b1 && !event.automatic;
-        // A USB close or mic open can beat the next Bluetooth poll. Play still needs to work with OUT closed.
-        bool stale_wear = event.automatic && (!aacp_audio_owned() || usb_mic_requested() ||
+        // A quick handback can leave the same owner visible on both USB ticks.
+        // Only a takeover Pause is meant for the departing playback session.
+        bool stale_owner = !takeover_pause &&
+            (!aacp_audio_owned() || event.ownership != aacp_audio_ownership_epoch());
+        bool stale_wear = event.automatic && (event.mic_generation != usb_mic_request_generation() ||
+                                              usb_mic_requested() ||
                                               (event.usage == 0x00b1 && !get_usb_streaming()));
-        if (event.generation != state || stale_wear || ((volume || event.automatic || takeover_pause) &&
-            (event.intent_epoch != atomic_load_explicit(event.automatic ? &automatic_epoch : takeover_pause ? &pause_epoch : &volume_epoch,
+        if (event.generation != state || stale_owner || stale_wear || ((event.automatic || takeover_pause) &&
+            (event.intent_epoch != atomic_load_explicit(event.automatic ? &automatic_epoch : &pause_epoch,
                                                        memory_order_acquire) ||
              (int32_t)(time_us_32()-event.deadline)>=0))) {
             atomic_store_explicit(&read, r + 1u, memory_order_release);
             continue;
         }
-        if (tud_hid_ready() && send_usage(event.usage, event.generation, event.intent_epoch, event.automatic)) {
+        if (tud_hid_ready() && send_usage(&event)) {
             release_pending = true;
             atomic_store_explicit(&read, r + 1u, memory_order_release);
         }

@@ -61,6 +61,16 @@ int main(void) {
         closed_loop_host(ppm, 32);
     }
     const uint32_t nominal = 48u << 16;
+    playback_usb_clock_reset(&usb_clock);
+    usb_clock.fill_q8 = (PLAYBACK_USB_RESERVE - PLAYBACK_USB_FEEDBACK_BAND) * 256;
+    playback_usb_feedback_publish(&usb_clock, 100000u, true, 0);
+    assert(playback_usb_feedback_read(&usb_clock, 100000u) == nominal);
+    usb_clock.fill_q8 -= 256;
+    playback_usb_feedback_publish(&usb_clock, 101000u, true, 0);
+    assert(playback_usb_feedback_read(&usb_clock, 101000u) == nominal + 3072u);
+    usb_clock.fill_q8 = (PLAYBACK_USB_RESERVE + PLAYBACK_USB_FEEDBACK_BAND + 1u) * 256;
+    playback_usb_feedback_publish(&usb_clock, 102000u, true, 0);
+    assert(playback_usb_feedback_read(&usb_clock, 102000u) == nominal - 3072u);
     static playback_pcm_t reference;
     static playback_resample_t expected;
     playback_q31_t output[480 * 2];
